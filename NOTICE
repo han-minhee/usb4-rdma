@@ -5,3 +5,9 @@ adapts tests/stream_roofline.c from halo-usb4 (revision e245bd8).
 The usb4-rdma adaptation changes the command line and adds latency
 measurement and result reporting, and is distributed under the MIT
 License (see LICENSE).
+
+The chart fonts in benchmarks/fonts/SourceSans3-Regular.otf and
+benchmarks/fonts/SourceSans3-Bold.otf (Source Sans 3 release 3.052R)
+are Copyright 2010-2022 Adobe (http://www.adobe.com/) and are
+redistributed under the SIL Open Font License, Version 1.1 (see
+benchmarks/fonts/LICENSE.md).
