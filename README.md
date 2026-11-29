@@ -12,7 +12,7 @@
 | **Rust SDK (`usb4-rdma-core`)** | Protection domains, shared `memfd` & local memory registration, two-sided tagged `SEND`/`RECV`, and one-sided `RDMA_WRITE` / `RDMA_READ`. |
 | **Libfabric & Open MPI** | `FI_EP_RDM` provider (`usb4`) for host messages, tags, and manual-progress RMA ([MPI guide](docs/MPI.md)). |
 | **NCCL / RCCL plugin** | Net v12 shared library (`librccl-net-usb4.so` / `libnccl-net-usb4.so`) for multi-node PyTorch & SGLang/vLLM collectives ([ROCm guide](docs/ROCM.md)). |
-| **ggml-rpc adapter** | Transactional C byte stream (`libllama_usb4_rpc.so`) for distributed `llama.cpp` ([adapter guide](adapters/llama-rpc/README.md)). |
+| **ggml-rpc adapter** | Transactional C byte stream (`libusb4_rpc.so`) for distributed `llama.cpp` ([adapter guide](adapters/llama-rpc/README.md)). |
 
 [Rust crate guide](crates/README.md) · [Roadmap](docs/ROADMAP.md)
 
