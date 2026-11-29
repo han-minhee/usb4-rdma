@@ -1,5 +1,8 @@
 # usb4-rdma
 
+Use the installed shared rules from agent-rules. Run `agent-workflow start`
+for applicable guidance and `agent-workflow check` for repository checks.
+
 Read `README.md`, `docs/DEVELOPMENT.md`, `docs/PROTOCOL.md`, and `docs/MEMORY.md` before changing code.
 
 - Target Linux across the workspace, examples, and verification.
