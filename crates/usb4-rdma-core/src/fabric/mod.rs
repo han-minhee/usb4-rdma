@@ -1118,12 +1118,11 @@ mod tests {
         );
     }
 
-    fn ready_bonded_pair() -> (Cluster, Fabric, Fabric, Instant) {
-        let c = bonded_pair_cluster(1000);
+    fn ready_bonded_pair(cluster: &Cluster) -> (Fabric, Fabric, Instant) {
         let (a0, b0) = link_pair();
         let (a1, b1) = link_pair();
-        let mut f0 = Fabric::new(&c, 0, vec![Box::new(a0), Box::new(a1)]).unwrap();
-        let mut f1 = Fabric::new(&c, 1, vec![Box::new(b0), Box::new(b1)]).unwrap();
+        let mut f0 = Fabric::new(cluster, 0, vec![Box::new(a0), Box::new(a1)]).unwrap();
+        let mut f1 = Fabric::new(cluster, 1, vec![Box::new(b0), Box::new(b1)]).unwrap();
         let now = Instant::now();
         for _ in 0..10 {
             f0.poll_at(now).unwrap();
@@ -1133,12 +1132,13 @@ mod tests {
             }
         }
         assert!(f0.ready() && f1.ready());
-        (c, f0, f1, now)
+        (f0, f1, now)
     }
 
     #[test]
     fn bond_peer_close_reports_the_local_link_and_stays_terminal() {
-        let (_, mut f0, mut f1, now) = ready_bonded_pair();
+        let cluster = bonded_pair_cluster(1000);
+        let (mut f0, mut f1, now) = ready_bonded_pair(&cluster);
         assert!(f0.link_failure().is_none());
 
         drop(f1.ports.remove(1));
@@ -1156,9 +1156,7 @@ mod tests {
 
     #[test]
     fn observed_bond_eof_takes_precedence_over_the_stop_barrier() {
-        let (cluster, local, mut peer, _) = ready_bonded_pair();
-        // Closing an actual Unix transport delivers EOF before the local stop boundary.
-        drop(peer.ports.remove(1));
+        let cluster = bonded_pair_cluster(1000);
         let path =
             std::env::temp_dir().join(format!("u4rd-stop-boundary-{}.sock", std::process::id()));
         let server = crate::ipc::Server::bind(
@@ -1171,6 +1169,10 @@ mod tests {
             },
         )
         .unwrap();
+        // Binding syncs the epoch journal to disk. Start the heartbeat clock afterward.
+        let (local, mut peer, _) = ready_bonded_pair(&cluster);
+        // Closing an actual Unix transport delivers EOF before the local stop boundary.
+        drop(peer.ports.remove(1));
         let mut failure = None;
         let result = crate::Service::with_max_mr_bytes(local, server, cluster.timeout_ms, 1024)
             .run_with_stop_barrier(
@@ -1179,7 +1181,7 @@ mod tests {
                 |error| failure = Some(error),
                 Some(|| panic!("a terminal peer EOF must prevent PREPARED")),
             );
-        assert!(matches!(result, Err(Error::Disconnected)));
+        assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
         assert_eq!(
             failure,
             Some(LinkFailure {
@@ -1189,6 +1191,7 @@ mod tests {
             })
         );
         assert!(!path.exists());
+        std::fs::remove_file(path.with_extension("sock.lock")).unwrap();
     }
 
     #[test]
