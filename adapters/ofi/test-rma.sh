@@ -2,6 +2,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 target=${CARGO_TARGET_DIR:-"$root/target"}
+target=$(CDPATH= cd -- "$target" && pwd)
 profile=${U4RD_PROFILE:-debug}
 ctl="$target/$profile/usb4-rdma-ctl"
 work=$(mktemp -d)

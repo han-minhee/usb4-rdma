@@ -2,11 +2,15 @@
 
 ## 1. Build or unpack tools
 
-Build with Rust 1.100 and a C11 compiler, or unpack the release tarball:
+Unpack the Linux release tarball and add its `bin` directory to `PATH`, or
+build the daemon from the repository root with Rust 1.100:
 
 ```sh
-cargo build --locked --release --workspace --all-features
+cargo build --locked --release -p usb4-rdma-ctl
+export PATH="$PWD/target/release:$PATH"
 ```
+
+For plugin builds, see the [native prerequisites](DEVELOPMENT.md).
 
 ## 2. Check and provision USB4STREAM endpoints
 
