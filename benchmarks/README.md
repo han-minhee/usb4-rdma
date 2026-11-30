@@ -62,3 +62,16 @@ SGLang `TP=2` (`--disable-custom-all-reduce`, 64 output tokens, 4 USB4 streams):
 | Gemma 4 31B BF16, 24 | 4 | **0.65 s** | 0.69 s | **21.71 tok/s** | 14.46 tok/s |
 
 To regenerate charts: `.venv/bin/pip install matplotlib==3.11.2 && for p in benchmarks/plot*.py; do .venv/bin/python "$p"; done`.
+
+## Single-Cable Userspace Optimization Summary (2 Streams on 1 × 40 Gbit/s Link)
+
+Measured before/after across all four userspace layers on a single Gen3x2 cable (`--streams-per-cable 2 --backend usb4-busy-poll --queue-depth 128`, full dataset and methodology in [docs/PERFORMANCE_GOALS.md](../docs/PERFORMANCE_GOALS.md)):
+
+| Workload | Baseline | Optimized |
+| --- | ---: | ---: |
+| `rdma_send_recv` 64 B half-RTT p50 / p99 | 17.9 / 49.9 µs | **6.0–6.7 / 11.7–14.6 µs** |
+| `rdma_duplex` 16 MiB (`qd=128`) | 4.651 GB/s (37.20 Gb/s) | **5.250 GB/s (42.00 Gb/s)** |
+| OFI / MPI 8 B half-RTT p50 / 64 MiB uni | 24.43 µs / 2.115 GB/s | **11.08 µs / 2.34–2.46 GB/s** |
+| OFI Host RMA 4 MiB write / read | 0.394 / 0.419 GB/s | **1.69–1.70 / 1.69–1.92 GB/s** |
+| Host Net v12 64 B p50 / 16 MiB uni | 15.75 µs / 1.823 GB/s | **6.09 µs / 2.10–2.27 GB/s** |
+| `ggml-rpc` 64 B after-idle / 16 MiB tensor | 177.0 µs / 1.941 GB/s | **27.3–46.0 µs / 1.97–2.06 GB/s** |
