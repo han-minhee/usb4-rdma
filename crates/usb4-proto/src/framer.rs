@@ -61,4 +61,18 @@ impl Framer {
             self.start = 0;
         }
     }
+
+    /// Copy any incomplete tail from `from` into the start of `to` and reset cursors.
+    pub fn move_tail_to(&mut self, from: &[u8], to: &mut [u8]) -> Result<()> {
+        let tail = self.end.saturating_sub(self.start);
+        if to.len() < tail || from.len() < self.end {
+            return Err(Error::Protocol("receive buffer range"));
+        }
+        if tail > 0 {
+            to[..tail].copy_from_slice(&from[self.start..self.end]);
+        }
+        self.start = 0;
+        self.end = tail;
+        Ok(())
+    }
 }
