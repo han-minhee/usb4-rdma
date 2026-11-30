@@ -1,8 +1,9 @@
 //! Daemon-side bounded registry of client shared-memory MRs for one-sided RDMA.
 
+use crate::fast_hash::FastMap;
 use crate::ipc::{MAX_CLIENT_MRS, mr::SharedRegion};
 use crate::{Error, Result, rdma::AccessFlags};
-use std::{collections::HashMap, io::Read, os::fd::OwnedFd};
+use std::{cell::Cell, io::Read, os::fd::OwnedFd};
 
 pub const DEFAULT_MAX_MR_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
 
@@ -15,9 +16,10 @@ pub struct MappedMr {
 }
 
 pub struct MrTable {
-    mrs: HashMap<(usize, u64), MappedMr>,
-    rkeys: HashMap<u64, (usize, u64)>,
-    client_counts: HashMap<usize, usize>,
+    mrs: FastMap<(usize, u64), MappedMr>,
+    rkeys: FastMap<u64, (usize, u64)>,
+    client_counts: FastMap<usize, usize>,
+    last_rkey: Cell<Option<(u64, usize, u64)>>,
     total_mapped_bytes: usize,
     max_total_bytes: usize,
     next_mr_id: u64,
@@ -26,13 +28,26 @@ pub struct MrTable {
 impl MrTable {
     pub fn new(max_total_bytes: usize) -> Self {
         Self {
-            mrs: HashMap::with_capacity(64),
-            rkeys: HashMap::with_capacity(64),
-            client_counts: HashMap::with_capacity(16),
+            mrs: FastMap::with_capacity_and_hasher(64, Default::default()),
+            rkeys: FastMap::with_capacity_and_hasher(64, Default::default()),
+            client_counts: FastMap::with_capacity_and_hasher(16, Default::default()),
+            last_rkey: Cell::new(None),
             total_mapped_bytes: 0,
             max_total_bytes,
             next_mr_id: 1,
         }
+    }
+
+    #[inline]
+    fn resolve_rkey(&self, rkey: u64) -> Option<(usize, u64)> {
+        if let Some((cached_key, owner, mr_id)) = self.last_rkey.get()
+            && cached_key == rkey
+        {
+            return Some((owner, mr_id));
+        }
+        let &(owner, mr_id) = self.rkeys.get(&rkey)?;
+        self.last_rkey.set(Some((rkey, owner, mr_id)));
+        Some((owner, mr_id))
     }
 
     fn gen_rkey(&self) -> Result<u64> {
@@ -101,6 +116,9 @@ impl MrTable {
             return Err(Error::Stale);
         };
         if mr.rkey != 0 {
+            if self.last_rkey.get().is_some_and(|(k, _, _)| k == mr.rkey) {
+                self.last_rkey.set(None);
+            }
             self.rkeys.remove(&mr.rkey);
             mr.rkey = 0;
         }
@@ -115,6 +133,9 @@ impl MrTable {
     fn remove_now(&mut self, client: usize, mr_id: u64) {
         if let Some(mr) = self.mrs.remove(&(client, mr_id)) {
             if mr.rkey != 0 {
+                if self.last_rkey.get().is_some_and(|(k, _, _)| k == mr.rkey) {
+                    self.last_rkey.set(None);
+                }
                 self.rkeys.remove(&mr.rkey);
             }
             self.total_mapped_bytes = self
@@ -193,7 +214,7 @@ impl MrTable {
         if rkey == 0 {
             return Err(Error::AccessViolation);
         }
-        let &(owner, mr_id) = self.rkeys.get(&rkey).ok_or(Error::AccessViolation)?;
+        let (owner, mr_id) = self.resolve_rkey(rkey).ok_or(Error::AccessViolation)?;
         if owner != target_client {
             return Err(Error::AccessViolation);
         }
@@ -227,7 +248,7 @@ impl MrTable {
         if rkey == 0 {
             return Err(Error::AccessViolation);
         }
-        let &(owner, mr_id) = self.rkeys.get(&rkey).ok_or(Error::AccessViolation)?;
+        let (owner, mr_id) = self.resolve_rkey(rkey).ok_or(Error::AccessViolation)?;
         if owner != target_client {
             return Err(Error::AccessViolation);
         }

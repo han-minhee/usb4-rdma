@@ -97,7 +97,7 @@ pub(crate) struct ContextInner {
     pub qp_send_seq: BTreeMap<u64, u64>,
     pub qp_send_active: BTreeMap<u64, u64>,
     pub qp_send_queued: BTreeMap<u64, VecDeque<u64>>,
-    pub ops: BTreeMap<u64, PendingOp>,
+    pub ops: Vec<PendingOp>,
     finished_ops: Vec<(u64, WorkCompletion)>,
     pub op_timeout: Duration,
 }
@@ -127,7 +127,7 @@ impl ContextInner {
         let id = op.id;
         let qp_id = op.qp_id;
         let ordered_send = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
-        self.ops.insert(id, op);
+        self.ops.push(op);
         if ordered_send {
             if let std::collections::btree_map::Entry::Vacant(e) = self.qp_send_active.entry(qp_id)
             {
@@ -143,7 +143,8 @@ impl ContextInner {
         self.failed = true;
         self.qp_send_active.clear();
         self.qp_send_queued.clear();
-        for (_, op) in std::mem::take(&mut self.ops) {
+        let ops = std::mem::take(&mut self.ops);
+        for op in ops {
             self.push_wc(
                 op.cq_id,
                 WorkCompletion {
@@ -165,7 +166,7 @@ impl ContextInner {
             return Ok(());
         }
         let now = Instant::now();
-        if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(2) {
+        if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(20) {
             if self.client.alive().is_err() {
                 self.fail_pending();
                 return Ok(());
@@ -175,7 +176,8 @@ impl ContextInner {
         let mut ops = std::mem::take(&mut self.ops);
         let mut finished = std::mem::take(&mut self.finished_ops);
         let result = (|| {
-            for (&id, op) in &mut ops {
+            for op in &mut ops {
+                let id = op.id;
                 let ordered = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
                 if ordered && self.qp_send_active.get(&op.qp_id) != Some(&id) {
                     continue;
@@ -204,7 +206,8 @@ impl ContextInner {
         })();
 
         for (id, wc) in finished.drain(..) {
-            if let Some(op) = ops.remove(&id) {
+            if let Some(pos) = ops.iter().position(|o| o.id == id) {
+                let op = ops.remove(pos);
                 self.push_wc(op.cq_id, wc);
                 if self.qp_send_active.get(&op.qp_id) == Some(&id) {
                     if matches!(op.kind, OpKind::RdmaWrite { .. }) && wc.status != WcStatus::Success
@@ -213,7 +216,8 @@ impl ContextInner {
                         if let Some(queued) = self.qp_send_queued.remove(&op.qp_id) {
                             let mut canceled_sends = 0;
                             for queued_id in queued {
-                                if let Some(dependent) = ops.remove(&queued_id) {
+                                if let Some(qpos) = ops.iter().position(|o| o.id == queued_id) {
+                                    let dependent = ops.remove(qpos);
                                     canceled_sends +=
                                         usize::from(matches!(dependent.kind, OpKind::Send { .. }));
                                     self.push_wc(
@@ -496,7 +500,10 @@ impl ContextInner {
                             qp_id: op.qp_id,
                         }));
                     }
-                    if op.completed == op.total_len && (op.total_len > 0 || op.posted_zero) {
+                    if op.completed == op.total_len
+                        && (op.total_len > 0 || op.posted_zero)
+                        && (imm.is_none() || op.posted_zero)
+                    {
                         return Ok(Some(WorkCompletion {
                             wr_id: op.wr_id,
                             status: WcStatus::Success,
@@ -516,32 +523,44 @@ impl ContextInner {
                 } else {
                     1
                 };
-                while op.in_flight.len() < max_inflight
-                    && (op.cursor < op.total_len || (op.total_len == 0 && !op.posted_zero))
-                {
-                    let win = (op.total_len - op.cursor).min(WINDOW);
-                    let is_last = op.cursor + win == op.total_len;
-                    if imm.is_some() && is_last && !op.in_flight.is_empty() {
+                while op.in_flight.len() < max_inflight {
+                    let post_imm_fence = imm.is_some()
+                        && op.total_len > WINDOW
+                        && op.cursor == op.total_len
+                        && op.in_flight.is_empty()
+                        && !op.posted_zero;
+                    let post_zero = op.total_len == 0 && !op.posted_zero;
+                    if op.cursor >= op.total_len && !post_imm_fence && !post_zero {
                         break;
                     }
+                    let win = if post_imm_fence || post_zero {
+                        0
+                    } else {
+                        (op.total_len - op.cursor).min(WINDOW)
+                    };
+                    let attach_imm =
+                        imm.is_some() && (post_imm_fence || post_zero || op.total_len <= WINDOW);
                     let wire_req = self.alloc_wire_request();
-                    let (local_mr_id, local_offset, inline): (u64, u64, &[u8]) = match op.target {
-                        LocalTarget::SharedMr { mr_id, base_offset } => {
-                            (mr_id, base_offset + op.cursor as u64, &[])
+                    let (local_mr_id, local_offset, inline): (u64, u64, &[u8]) = if win == 0 {
+                        match op.target {
+                            LocalTarget::SharedMr { mr_id, .. } => (mr_id, 0, &[]),
+                            LocalTarget::RawPtr { .. } => (0, 0, &[]),
                         }
-                        LocalTarget::RawPtr { addr } => {
-                            let slice = if win == 0 {
-                                &[]
-                            } else {
+                    } else {
+                        match op.target {
+                            LocalTarget::SharedMr { mr_id, base_offset } => {
+                                (mr_id, base_offset + op.cursor as u64, &[])
+                            }
+                            LocalTarget::RawPtr { addr } => {
                                 // SAFETY: caller's `BorrowedMr` remains valid and readable until completion.
-                                unsafe {
+                                let slice = unsafe {
                                     std::slice::from_raw_parts(
                                         (addr as *const u8).add(op.cursor),
                                         win,
                                     )
-                                }
-                            };
-                            (0, 0, slice)
+                                };
+                                (0, 0, slice)
+                            }
                         }
                     };
                     let d = Descriptor {
@@ -557,18 +576,16 @@ impl ContextInner {
                         local_mr_id,
                         local_offset,
                         length: win as u32,
-                        tag_or_imm: if is_last { imm.unwrap_or(0) } else { 0 },
-                        flags: if is_last && imm.is_some() {
-                            FLAG_IPC_WITH_IMM
-                        } else {
-                            0
-                        },
+                        tag_or_imm: if attach_imm { imm.unwrap_or(0) } else { 0 },
+                        flags: if attach_imm { FLAG_IPC_WITH_IMM } else { 0 },
                         ..Default::default()
                     };
                     if let Some(slot) = self.client.post(d, inline)? {
                         op.in_flight.push_back((slot, op.cursor, win));
                         op.cursor += win;
-                        op.posted_zero = true;
+                        if attach_imm || post_zero {
+                            op.posted_zero = true;
+                        }
                         op.started = now;
                     } else {
                         break;
@@ -747,7 +764,7 @@ impl Context {
                 qp_send_seq: BTreeMap::new(),
                 qp_send_active: BTreeMap::new(),
                 qp_send_queued: BTreeMap::new(),
-                ops: BTreeMap::new(),
+                ops: Vec::with_capacity(MAX_PENDING_OPS),
                 finished_ops: Vec::with_capacity(MAX_PENDING_OPS),
                 op_timeout: DEFAULT_OP_TIMEOUT,
             })),
@@ -947,13 +964,18 @@ impl CompletionQueue {
     pub fn poll_blocking(&self, timeout: Duration) -> Result<WorkCompletion> {
         let start = Instant::now();
         let spin_budget = Duration::from_micros(500);
+        let mut spins: u32 = 0;
+        let mut elapsed = Duration::ZERO;
         loop {
             if let Some(wc) = self.poll_one()? {
                 return Ok(wc);
             }
-            let elapsed = start.elapsed();
-            if elapsed >= timeout {
-                return Err(Error::Timeout);
+            spins = spins.wrapping_add(1);
+            if (spins & 31) == 0 {
+                elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(Error::Timeout);
+                }
             }
             if elapsed < spin_budget {
                 std::hint::spin_loop();

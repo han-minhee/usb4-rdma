@@ -1,4 +1,4 @@
-use super::{ERR_OP_SEND, Job, ServiceState};
+use super::{ERR_OP_SEND, Job, PipeRecvState, PipeRecvWin, PipeSendState, ServiceState};
 use crate::Fabric;
 use crate::ipc::{
     BUSY, FLAG_IPC_INLINE_READY, FLAG_IPC_RECV_IMM, FLAG_IPC_SEND_REGISTERED, READY,
@@ -6,7 +6,7 @@ use crate::ipc::{
 };
 use crate::{
     Error, Result,
-    protocol::{CHUNK, Kind},
+    protocol::{CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, Kind},
     rdma::AccessFlags,
 };
 use std::time::Instant;
@@ -43,12 +43,61 @@ impl ServiceState {
         };
         if j.phase == 0 {
             if d.offset == 0 {
-                let conn = self.connections.get_mut(&(d.peer, d.connection)).unwrap();
-                if d.listener != 0 && d.listener != conn.next_send {
+                let expected_seq = self
+                    .connections
+                    .get(&(d.peer, d.connection))
+                    .unwrap()
+                    .next_send;
+                if d.listener != 0 && d.listener != expected_seq {
                     return Ok(false);
                 }
+                if send_len <= EAGER_INLINE_MAX {
+                    let mut h = self.header(Kind::Rts, d);
+                    h.flags |= FLAG_EAGER;
+                    h.remote_offset = d.listener;
+                    h.aux = WINDOW as u64;
+                    h.total = send_len as u64;
+                    h.length = send_len as u32;
+                    let sent = if d.local_mr_id != 0 {
+                        let mrs = &self.mrs;
+                        let mut fill =
+                            |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, d.local_offset, out);
+                        match fabric.try_send_direct_at(h, send_len, now, &mut fill) {
+                            Ok(b) => b,
+                            Err(
+                                Error::AccessViolation | Error::UnsupportedAccess | Error::Stale,
+                            ) => {
+                                self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
+                                return Ok(true);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        let ipc = &self.clients[ci].as_ref().unwrap().ipc;
+                        let mut fill = |out: &mut [u8]| ipc.read_range(si, 0, out);
+                        fabric.try_send_direct_at(h, send_len, now, &mut fill)?
+                    };
+                    if !sent {
+                        return Ok(false);
+                    }
+                    if d.listener != 0 {
+                        self.connections
+                            .get_mut(&(d.peer, d.connection))
+                            .unwrap()
+                            .next_send += 1;
+                    }
+                    j.phase = 3;
+                    j.limit = send_len;
+                    j.cursor = 0;
+                    j.started = now;
+                    self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+                    return Ok(true);
+                }
                 if d.listener != 0 {
-                    conn.next_send += 1;
+                    self.connections
+                        .get_mut(&(d.peer, d.connection))
+                        .unwrap()
+                        .next_send += 1;
                 }
                 if registered {
                     if self
@@ -66,6 +115,9 @@ impl ServiceState {
                         return Ok(true);
                     }
                     j.mr_pinned = true;
+                    if send_len > WINDOW {
+                        self.pipe_sends.insert((ci, si), PipeSendState::new());
+                    }
                 }
                 let mut h = self.header(Kind::Rts, d);
                 h.remote_offset = d.listener;
@@ -78,6 +130,8 @@ impl ServiceState {
             }
             j.phase = 1;
             progressed = true;
+        } else if j.phase == 1 && self.pipe_sends.contains_key(&(ci, si)) {
+            return self.advance_pipe_send(fabric, ci, si, j, send_len, now);
         } else if j.phase == 1 {
             let key = (d.peer, d.connection, d.request, d.offset + j.cursor as u64);
             if let Some(grant) = self.grants.remove(&key) {
@@ -98,9 +152,6 @@ impl ServiceState {
                 let n = (j.limit - j.progress).min(CHUNK);
                 let mut h = self.header(Kind::Data, d);
                 h.offset += (j.cursor + j.progress) as u64;
-                if !fabric.can_send_data(&h)? {
-                    break;
-                }
                 let sent = if d.local_mr_id != 0 {
                     let read_off = d.local_offset + (j.cursor + j.progress) as u64;
                     let mrs = &self.mrs;
@@ -121,6 +172,9 @@ impl ServiceState {
                 progressed = true;
                 if j.progress == j.limit {
                     j.phase = 3;
+                    break;
+                }
+                if j.limit == 0 {
                     break;
                 }
             }
@@ -146,6 +200,96 @@ impl ServiceState {
             } else {
                 return Ok(false);
             }
+        }
+        if progressed {
+            self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+        }
+        Ok(progressed)
+    }
+
+    fn advance_pipe_send(
+        &mut self,
+        fabric: &mut Fabric,
+        ci: usize,
+        si: usize,
+        mut j: Job,
+        send_len: usize,
+        now: Instant,
+    ) -> Result<bool> {
+        let d = j.d;
+        let mut progressed = false;
+        {
+            let ps = self.pipe_sends.get_mut(&(ci, si)).unwrap();
+            for w in &mut ps.windows {
+                if w.active
+                    && let Some(ack) =
+                        self.acks
+                            .remove(&(d.peer, d.connection, d.request, w.offset as u64))
+                {
+                    if ack.aux != w.len as u64 {
+                        return Err(Error::Protocol("ACK size"));
+                    }
+                    w.active = false;
+                    ps.completed_bytes += w.len;
+                    progressed = true;
+                }
+            }
+            while ps.next_grant_off < send_len {
+                let Some(w_idx) = ps.windows.iter().position(|w| !w.active) else {
+                    break;
+                };
+                let key = (d.peer, d.connection, d.request, ps.next_grant_off as u64);
+                let Some(grant) = self.grants.remove(&key) else {
+                    break;
+                };
+                let remaining = send_len - ps.next_grant_off;
+                if grant.aux > remaining.min(WINDOW) as u64 || grant.aux == 0 {
+                    return Err(Error::Protocol("grant window"));
+                }
+                let win_len = grant.aux as usize;
+                ps.windows[w_idx] = super::PipeSendWin {
+                    offset: ps.next_grant_off,
+                    len: win_len,
+                    sent: 0,
+                    active: true,
+                };
+                ps.next_grant_off += win_len;
+                progressed = true;
+            }
+            if ps.completed_bytes == send_len {
+                self.pipe_sends.remove(&(ci, si));
+                let mut reply = d;
+                reply.offset = d.total;
+                reply.length = 0;
+                self.complete(ci, si, reply, STATUS_OK)?;
+                return Ok(true);
+            }
+        }
+        let header_base = self.header(Kind::Data, d);
+        for _ in 0..64 {
+            let next_chunk = {
+                let ps = self.pipe_sends.get(&(ci, si)).unwrap();
+                ps.windows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.active && w.sent < w.len)
+                    .min_by_key(|(_, w)| w.offset + w.sent)
+                    .map(|(idx, w)| (idx, w.offset + w.sent, (w.len - w.sent).min(CHUNK)))
+            };
+            let Some((w_idx, data_off, n)) = next_chunk else {
+                break;
+            };
+            let mut h = header_base;
+            h.offset = data_off as u64;
+            let read_off = d.local_offset + data_off as u64;
+            let mrs = &self.mrs;
+            let mut fill = |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
+            if !fabric.try_send_direct_at(h, n, now, &mut fill)? {
+                break;
+            }
+            self.pipe_sends.get_mut(&(ci, si)).unwrap().windows[w_idx].sent += n;
+            j.started = now;
+            progressed = true;
         }
         if progressed {
             self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
@@ -193,14 +337,15 @@ impl ServiceState {
                 .rts
                 .iter()
                 .enumerate()
-                .filter(|(_, h)| {
-                    h.source == d.peer
-                        && h.connection == d.connection
-                        && h.tag_or_imm == d.tag_or_imm
+                .filter(|(_, r)| {
+                    r.header.source == d.peer
+                        && r.header.connection == d.connection
+                        && r.header.tag_or_imm == d.tag_or_imm
                 })
-                .min_by_key(|&(idx, h)| (h.remote_offset, idx))
+                .min_by_key(|&(idx, r)| (r.header.remote_offset, idx))
             {
-                let h = self.rts.remove(i).unwrap();
+                let entry = self.rts.remove(i).unwrap();
+                let h = entry.header;
                 if h.total > d.total
                     || (d.local_mr_id != 0
                         && self
@@ -214,6 +359,7 @@ impl ServiceState {
                             )
                             .is_err())
                 {
+                    self.release_eager(entry.eager_data);
                     self.send_op_error(
                         d.peer,
                         d.connection,
@@ -222,6 +368,55 @@ impl ServiceState {
                         STATUS_LOCAL_LEN_ERR,
                     )?;
                     self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
+                    return Ok(true);
+                }
+                if let Some(buf) = entry.eager_data {
+                    j.mr_pinned = d.local_mr_id != 0;
+                    j.limit = WINDOW;
+                    j.d.total = h.total;
+                    j.d.request = h.request;
+                    j.d.offset = 0;
+                    j.d.length = buf.len() as u32;
+                    j.started = now;
+                    if d.local_mr_id != 0 {
+                        let wres = self
+                            .mrs
+                            .write_local(ci, d.local_mr_id, d.local_offset, &buf);
+                        self.release_eager(Some(buf));
+                        wres?;
+                        let mut ack = self.header(Kind::Ack, j.d);
+                        ack.aux = j.d.total;
+                        Self::push(&mut self.outgoing, ack)?;
+                        j.d.offset = j.d.total;
+                        self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        return Ok(true);
+                    }
+                    if (d.flags & FLAG_IPC_INLINE_READY) != 0 {
+                        let wres = self.clients[ci]
+                            .as_mut()
+                            .unwrap()
+                            .ipc
+                            .write_range(si, 0, &buf);
+                        self.release_eager(Some(buf));
+                        wres?;
+                        let mut ack = self.header(Kind::Ack, j.d);
+                        ack.aux = j.d.total;
+                        Self::push(&mut self.outgoing, ack)?;
+                        j.d.offset = j.d.total;
+                        self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        return Ok(true);
+                    }
+                    let pres = self.clients[ci]
+                        .as_mut()
+                        .unwrap()
+                        .ipc
+                        .publish(si, j.d, &buf, READY);
+                    self.release_eager(Some(buf));
+                    pres?;
+                    j.phase = 2;
+                    self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
                     return Ok(true);
                 }
                 let recv_cap = if (d.flags & !FLAG_IPC_INLINE_READY) == CHUNK as u32 {
@@ -236,13 +431,44 @@ impl ServiceState {
                 j.d.request = h.request;
                 j.d.offset = 0;
                 j.d.length = 0;
-                j.phase = 1;
                 j.started = now;
                 self.recv_index
                     .insert((d.peer, d.connection, h.request), (ci, si));
-                let mut grant = self.header(Kind::Grant, j.d);
-                grant.aux = (j.limit as u64).min(j.d.total - j.d.offset);
-                Self::push(&mut self.outgoing, grant)?;
+                if d.local_mr_id != 0 && h.total > WINDOW as u64 && ceiling == WINDOW {
+                    let total = h.total as usize;
+                    let mut ps = PipeRecvState {
+                        total,
+                        granted_until: 0,
+                        completed_bytes: 0,
+                        windows: [PipeRecvWin::default(); 4],
+                    };
+                    for w_idx in 0..4 {
+                        if ps.granted_until >= total {
+                            break;
+                        }
+                        let off = ps.granted_until;
+                        let len = WINDOW.min(total - off);
+                        ps.windows[w_idx] = PipeRecvWin {
+                            offset: off,
+                            len,
+                            received: 0,
+                            bitmap: 0,
+                            active: true,
+                        };
+                        ps.granted_until += len;
+                        let mut grant = self.header(Kind::Grant, j.d);
+                        grant.offset = off as u64;
+                        grant.aux = len as u64;
+                        Self::push(&mut self.outgoing, grant)?;
+                    }
+                    self.pipe_recvs.insert((ci, si), ps);
+                    j.phase = 3;
+                } else {
+                    j.phase = 1;
+                    let mut grant = self.header(Kind::Grant, j.d);
+                    grant.aux = (j.limit as u64).min(j.d.total - j.d.offset);
+                    Self::push(&mut self.outgoing, grant)?;
+                }
             } else {
                 return Ok(false);
             }

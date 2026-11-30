@@ -90,6 +90,11 @@ pub trait StreamTransport: Send {
         })
     }
 
+    /// Drain completed TX frame bytes tracked atomically outside `Event::Sent`.
+    fn drain_completed_bytes(&mut self) -> u64 {
+        0
+    }
+
     fn set_consumer_sleeping(&self, _sleeping: bool) {}
 }
 

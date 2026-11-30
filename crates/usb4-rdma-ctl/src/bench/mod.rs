@@ -512,7 +512,6 @@ fn handle_client(
                 let local_vals = vec![2.0f32; elems];
                 let send_bytes: Vec<u8> = local_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
                 r.mr.write_bytes(0, &send_bytes)?;
-                let mut recv_bytes = vec![0u8; bytes];
                 let mut out_vals = vec![0.0f32; elems];
                 send_json(&mut writer, &ControlResp::Ready)?;
                 for i in 0..(warmup + iters) {
@@ -540,9 +539,17 @@ fn handle_client(
                             other => anyhow::bail!("unexpected opcode {other:?}"),
                         }
                     }
-                    r.mr.read_bytes(bytes, &mut recv_bytes)?;
-                    for (j, chunk) in recv_bytes.as_chunks::<4>().0.iter().enumerate() {
-                        out_vals[j] = local_vals[j] + f32::from_le_bytes(*chunk);
+                    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
+                    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
+                    // has been written to the shared MR before this read; range checked above.
+                    let recv_slice =
+                        unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
+                    for ((out, &local), chunk) in out_vals
+                        .iter_mut()
+                        .zip(&local_vals)
+                        .zip(recv_slice.as_chunks::<4>().0.iter())
+                    {
+                        *out = local + f32::from_le_bytes(*chunk);
                     }
                 }
                 ensure!(
@@ -1193,9 +1200,17 @@ fn run_client(
                             other => anyhow::bail!("unexpected opcode {other:?}"),
                         }
                     }
-                    r.mr.read_bytes(bytes, &mut recv_bytes)?;
-                    for (j, chunk) in recv_bytes.as_chunks::<4>().0.iter().enumerate() {
-                        out_vals[j] = local_vals[j] + f32::from_le_bytes(*chunk);
+                    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
+                    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
+                    // has been written to the shared MR before this read; range checked above.
+                    let recv_slice =
+                        unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
+                    for ((out, &local), chunk) in out_vals
+                        .iter_mut()
+                        .zip(&local_vals)
+                        .zip(recv_slice.as_chunks::<4>().0.iter())
+                    {
+                        *out = local + f32::from_le_bytes(*chunk);
                     }
                     let us = t0.elapsed().as_secs_f64() * 1e6;
                     if i >= ar_warmup {

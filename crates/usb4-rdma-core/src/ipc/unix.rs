@@ -15,7 +15,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -29,7 +29,8 @@ const CTRL_MSG_BYTES: usize = 24;
 #[repr(C, align(64))]
 struct ArenaHeader {
     doorbell: AtomicU64,
-    _pad: [u8; 56],
+    daemon_sleeping: AtomicBool,
+    _pad: [u8; 55],
 }
 
 #[repr(C, align(64))]
@@ -126,6 +127,11 @@ impl Mapping {
         unsafe { &(*self.ptr.as_ptr()).header.doorbell }
     }
 
+    fn daemon_sleeping(&self) -> &AtomicBool {
+        // SAFETY: mmap is page-aligned and ArenaHeader begins with zero-initialized atomic fields.
+        unsafe { &(*self.ptr.as_ptr()).header.daemon_sleeping }
+    }
+
     fn slot(&self, i: usize) -> Result<&Slot> {
         if i >= SLOTS {
             return Err(Error::Stale);
@@ -200,6 +206,7 @@ impl ControlReply {
 pub struct Client {
     map: Mapping,
     socket: UnixStream,
+    wake_fd: OwnedFd,
     pub welcome: Welcome,
     leased: [bool; SLOTS],
     next_slot: usize,
@@ -210,12 +217,13 @@ impl Client {
         let socket = UnixStream::connect(path)?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let (fd, welcome) = receive_welcome_fd(&socket)?;
+        let (fd, wake_fd, welcome) = receive_welcome_fds(&socket)?;
         let map = Mapping::map(fd)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
             map,
             socket,
+            wake_fd,
             welcome,
             leased: [false; SLOTS],
             next_slot: 0,
@@ -337,7 +345,10 @@ impl Client {
                 (&mut *s.data.get())[..data.len()].copy_from_slice(data);
             }
             s.state.store(POSTED, Ordering::Release);
-            self.map.doorbell().fetch_add(1, Ordering::Release);
+            self.map.doorbell().fetch_add(1, Ordering::SeqCst);
+            if self.map.daemon_sleeping().load(Ordering::SeqCst) {
+                wake_eventfd(self.wake_fd.as_raw_fd());
+            }
             return Ok(Some(i));
         }
         Ok(None)
@@ -410,7 +421,10 @@ impl Client {
             return Err(Error::Protocol("consume state"));
         }
         self.map.slot(i)?.state.store(CONSUMED, Ordering::Release);
-        self.map.doorbell().fetch_add(1, Ordering::Release);
+        self.map.doorbell().fetch_add(1, Ordering::SeqCst);
+        if self.map.daemon_sleeping().load(Ordering::SeqCst) {
+            wake_eventfd(self.wake_fd.as_raw_fd());
+        }
         Ok(())
     }
 
@@ -429,6 +443,7 @@ impl Client {
 pub struct ServerClient {
     map: Mapping,
     socket: UnixStream,
+    wake_fd: OwnedFd,
     pub namespace: u64,
     seen_doorbell: u64,
 }
@@ -436,6 +451,22 @@ pub struct ServerClient {
 impl ServerClient {
     pub fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
+    }
+
+    pub fn wake_fd(&self) -> RawFd {
+        self.wake_fd.as_raw_fd()
+    }
+
+    pub fn set_daemon_sleeping(&self, sleeping: bool) {
+        self.map.daemon_sleeping().store(sleeping, Ordering::SeqCst);
+    }
+
+    pub fn drain_wake(&self) {
+        drain_eventfd(self.wake_fd.as_raw_fd());
+    }
+
+    pub fn has_doorbell(&self) -> bool {
+        self.map.doorbell().load(Ordering::SeqCst) != self.seen_doorbell
     }
 
     /// Returns true once whenever the client has published new slot activity.
@@ -789,21 +820,45 @@ impl Server {
         }
         socket.set_write_timeout(Some(Duration::from_secs(3)))?;
         let map = Mapping::new()?;
+        let wake_fd = create_wake_eventfd()?;
         let mut welcome = self.welcome;
         welcome.client = self.next.fetch_add(1, Ordering::Relaxed);
         if welcome.client > u32::MAX as u64 {
             return Err(Error::Exhausted);
         }
         let b = welcome_bytes(welcome);
-        send_bytes_with_fd(&socket, &b, map._fd.as_raw_fd())?;
+        send_bytes_with_two_fds(&socket, &b, [map._fd.as_raw_fd(), wake_fd.as_raw_fd()])?;
         socket.set_nonblocking(true)?;
         Ok(ServerClient {
             map,
             socket,
+            wake_fd,
             namespace: welcome.client,
             seen_doorbell: 0,
         })
     }
+}
+
+fn create_wake_eventfd() -> Result<OwnedFd> {
+    // SAFETY: valid eventfd arguments; returns a newly owned FD if non-negative.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: raw is a valid newly allocated file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn wake_eventfd(fd: RawFd) {
+    let val: u64 = 1;
+    // SAFETY: val is initialized 8-byte buffer written to a live eventfd.
+    let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
+}
+
+fn drain_eventfd(fd: RawFd) {
+    let mut val: u64 = 0;
+    // SAFETY: val is an 8-byte stack buffer read from a nonblocking eventfd.
+    let _ = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), 8) };
 }
 
 fn welcome_bytes(w: Welcome) -> [u8; 64] {
@@ -851,7 +906,39 @@ fn send_bytes_with_fd(socket: &UnixStream, bytes: &[u8], fd: RawFd) -> Result<()
     Ok(())
 }
 
-fn receive_welcome_fd(socket: &UnixStream) -> Result<(OwnedFd, Welcome)> {
+fn send_bytes_with_two_fds(socket: &UnixStream, bytes: &[u8], fds: [RawFd; 2]) -> Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    let mut control = [0usize; 8];
+    // SAFETY: zero is the documented initialization for msghdr.
+    let mut msg: libc::msghdr = unsafe { zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: CMSG_SPACE computes size for two RawFds.
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<[RawFd; 2]>() as u32) } as _;
+    // SAFETY: aligned control buffer has sufficient CMSG_SPACE; pointers remain live.
+    let n = unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(size_of::<[RawFd; 2]>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<[RawFd; 2]>(), fds);
+        libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (n as usize) < bytes.len() {
+        let mut s = socket;
+        s.write_all(&bytes[n as usize..])?;
+    }
+    Ok(())
+}
+
+fn receive_welcome_fds(socket: &UnixStream) -> Result<(OwnedFd, OwnedFd, Welcome)> {
     let mut b = [0u8; 64];
     let mut iov = libc::iovec {
         iov_base: b.as_mut_ptr().cast(),
@@ -876,15 +963,17 @@ fn receive_welcome_fd(socket: &UnixStream) -> Result<(OwnedFd, Welcome)> {
         || unsafe {
             (*c).cmsg_level != libc::SOL_SOCKET
                 || (*c).cmsg_type != libc::SCM_RIGHTS
-                || (*c).cmsg_len as usize != libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
+                || (*c).cmsg_len as usize != libc::CMSG_LEN(size_of::<[RawFd; 2]>() as u32) as usize
         }
     {
-        return Err(Error::Protocol("missing arena FD"));
+        return Err(Error::Protocol("missing arena FDs"));
     }
-    // SAFETY: validated SCM_RIGHTS payload contains one kernel-owned newly received FD.
-    let fd = unsafe {
-        OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>()))
-    };
+    // SAFETY: validated SCM_RIGHTS payload contains two kernel-owned newly received FDs.
+    let raw_fds = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<[RawFd; 2]>()) };
+    // SAFETY: each descriptor is newly received and owned once here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fds[0]) };
+    // SAFETY: each descriptor is newly received and owned once here.
+    let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_fds[1]) };
     if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return Err(Error::Protocol("truncated IPC handshake"));
     }
@@ -898,8 +987,12 @@ fn receive_welcome_fd(socket: &UnixStream) -> Result<(OwnedFd, Welcome)> {
     {
         return Err(Error::Protocol("IPC version/layout"));
     }
-    // SAFETY: FD is newly received and owned; setting close-on-exec preserves ownership.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+    // SAFETY: both descriptors are newly received and owned once here; FD_CLOEXEC preserves ownership.
+    let err = unsafe {
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
+    };
+    if err {
         return Err(std::io::Error::last_os_error().into());
     }
     let w = Welcome {
@@ -908,7 +1001,7 @@ fn receive_welcome_fd(socket: &UnixStream) -> Result<(OwnedFd, Welcome)> {
         digest: b[24..56].try_into().unwrap(),
         client: u64::from_le_bytes(b[56..64].try_into().unwrap()),
     };
-    Ok((fd, w))
+    Ok((fd, wake_fd, w))
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 compile_error!("usb4-rdma requires eventfd and memfd host interfaces");
 
 pub mod config;
+pub(crate) mod fast_hash;
 pub mod pool;
 pub mod rdma;
 

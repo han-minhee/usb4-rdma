@@ -425,3 +425,109 @@ fn bidirectional_small_messages_and_large_writes_recover_credits() {
         assert_eq!(stats.rx_payload_bytes, expected);
     }
 }
+
+#[test]
+fn rdma_write_with_imm_zero_and_multi_window() {
+    const LARGE: usize = 2 * 1024 * 1024 + 512 * 1024;
+    let pair = Pair::new(2);
+    let [(left, left_tx, _), (right, _, right_rx)] = pair.qps();
+    let [src, dst] = pair.memory(LARGE, true);
+    let dummy = pair.memory(64, false);
+
+    // 0-byte RDMA_WRITE_WITH_IMM
+    right.post_recv(1, &dummy[1], 0..16, 0).unwrap();
+    left.post_rdma_write_imm(10, &src, 0..0, dst.rkey(), 128, 0xCAFE_BABE)
+        .unwrap();
+    let sw = left_tx.poll_blocking(LIMIT).unwrap();
+    let rw = right_rx.poll_blocking(LIMIT).unwrap();
+    assert_eq!(
+        (sw.wr_id, sw.status, sw.byte_len, sw.has_imm, sw.tag_or_imm),
+        (10, WcStatus::Success, 0, true, 0xCAFE_BABE)
+    );
+    assert_eq!(
+        (rw.wr_id, rw.status, rw.byte_len, rw.has_imm, rw.tag_or_imm),
+        (1, WcStatus::Success, 0, true, 0xCAFE_BABE)
+    );
+
+    // Multi-window (> 1 MiB) pipelined RDMA_WRITE_WITH_IMM
+    let payload: Vec<u8> = (0..LARGE)
+        .map(|i| (i.wrapping_mul(31) ^ 0xA5) as u8)
+        .collect();
+    src.write_bytes(0, &payload).unwrap();
+    right.post_recv(2, &dummy[1], 0..16, 0).unwrap();
+    left.post_rdma_write_imm(11, &src, 0..LARGE, dst.rkey(), 0, 0xDEAD_BEEF)
+        .unwrap();
+    let sw = left_tx.poll_blocking(LIMIT).unwrap();
+    let rw = right_rx.poll_blocking(LIMIT).unwrap();
+    assert_eq!(
+        (sw.wr_id, sw.status, sw.byte_len, sw.has_imm, sw.tag_or_imm),
+        (11, WcStatus::Success, LARGE as u64, true, 0xDEAD_BEEF)
+    );
+    assert_eq!(
+        (rw.wr_id, rw.status, rw.byte_len, rw.has_imm, rw.tag_or_imm),
+        (2, WcStatus::Success, LARGE as u64, true, 0xDEAD_BEEF)
+    );
+    let mut actual = vec![0u8; LARGE];
+    dst.read_bytes(0, &mut actual).unwrap();
+    assert_eq!(actual, payload);
+}
+
+#[test]
+fn eager_and_pipelined_two_sided_preserve_fifo_and_integrity() {
+    const LARGE: usize = 2 * 1024 * 1024 + 512 * 1024;
+    const MED: usize = 64 * 1024;
+    let pair = Pair::new(2);
+    let [(left, left_tx, _), (right, _, right_rx)] = pair.qps();
+    let [src, dst] = pair.memory(LARGE, false);
+
+    // Send 64 KiB standard Rts immediately followed by 64 B FLAG_EAGER with identical tag:
+    // FIFO matching must prevent eager from overtaking the queued 64 KiB message.
+    let med_payload: Vec<u8> = (0..MED).map(|i| (i & 0xFF) as u8).collect();
+    let eager_payload = [0x7Eu8; 64];
+    src.write_bytes(0, &med_payload).unwrap();
+    src.write_bytes(MED, &eager_payload).unwrap();
+    left.post_send(1, &src, 0..MED, 7).unwrap();
+    left.post_send(2, &src, MED..MED + 64, 7).unwrap();
+    right.post_recv(101, &dst, 0..MED, 7).unwrap();
+    right.post_recv(102, &dst, MED..MED + 64, 7).unwrap();
+
+    for wr in [1, 2] {
+        let wc = left_tx.poll_blocking(LIMIT).unwrap();
+        assert_eq!((wc.wr_id, wc.status), (wr, WcStatus::Success));
+    }
+    let r1 = right_rx.poll_blocking(LIMIT).unwrap();
+    let r2 = right_rx.poll_blocking(LIMIT).unwrap();
+    assert_eq!(
+        (r1.wr_id, r1.status, r1.byte_len),
+        (101, WcStatus::Success, MED as u64)
+    );
+    assert_eq!(
+        (r2.wr_id, r2.status, r2.byte_len),
+        (102, WcStatus::Success, 64)
+    );
+    let mut actual_med = vec![0u8; MED];
+    let mut actual_eager = [0u8; 64];
+    dst.read_bytes(0, &mut actual_med).unwrap();
+    dst.read_bytes(MED, &mut actual_eager).unwrap();
+    assert_eq!(actual_med, med_payload);
+    assert_eq!(actual_eager, eager_payload);
+
+    // Multi-window (> 1 MiB) pipelined registered OP_SEND/OP_RECV
+    let big_payload: Vec<u8> = (0..LARGE).map(|i| ((i * 17) ^ 0x3C) as u8).collect();
+    src.write_bytes(0, &big_payload).unwrap();
+    right.post_recv(201, &dst, 0..LARGE, 99).unwrap();
+    left.post_send(3, &src, 0..LARGE, 99).unwrap();
+    let s3 = left_tx.poll_blocking(LIMIT).unwrap();
+    let r3 = right_rx.poll_blocking(LIMIT).unwrap();
+    assert_eq!(
+        (s3.wr_id, s3.status, s3.byte_len),
+        (3, WcStatus::Success, LARGE as u64)
+    );
+    assert_eq!(
+        (r3.wr_id, r3.status, r3.byte_len),
+        (201, WcStatus::Success, LARGE as u64)
+    );
+    let mut actual_big = vec![0u8; LARGE];
+    dst.read_bytes(0, &mut actual_big).unwrap();
+    assert_eq!(actual_big, big_payload);
+}
