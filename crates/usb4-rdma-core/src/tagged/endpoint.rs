@@ -1,7 +1,7 @@
-use super::rma::{self, Job as RmaJob, Request as RmaRequest};
+use super::rma::{self, Job as RmaJob, RMA_MAX_CHUNK, Request as RmaRequest};
 use super::wire::{
     ADDRESS_BYTES, Address, EAGER_LIMIT, HELLO_BYTES, Header, Kind, Link, MAX_MESSAGE, Transport,
-    Usb, invalid, sdk,
+    USB_BULK_CHUNK, Usb, invalid, sdk,
 };
 use crate::{
     AccessFlags, CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
@@ -155,9 +155,10 @@ struct Peer {
     connected: bool,
     removed: bool,
     last_offer: u64,
+    pending_eager_acks: usize,
     control: VecDeque<Header>,
     rma_reply: Option<Header>,
-    reply_bytes: Box<[u8; EAGER_LIMIT]>,
+    reply_bytes: Vec<u8>,
 }
 
 struct Connection {
@@ -188,7 +189,7 @@ pub struct Endpoint {
     sends: VecDeque<Send>,
     memory: HostMemory,
     rma: VecDeque<RmaJob>,
-    rma_scratch: Box<[u8; EAGER_LIMIT]>,
+    rma_scratch: Vec<u8>,
     posted: VecDeque<Recv>,
     offers: VecDeque<Offer>,
     eager_bytes: Box<[u8]>,
@@ -221,7 +222,7 @@ impl Endpoint {
             sends: VecDeque::with_capacity(REQUESTS),
             memory: HostMemory::new(256).map_err(sdk)?,
             rma: VecDeque::with_capacity(REQUESTS),
-            rma_scratch: Box::new([0; EAGER_LIMIT]),
+            rma_scratch: vec![0; EAGER_LIMIT],
             posted: VecDeque::with_capacity(REQUESTS),
             offers: VecDeque::with_capacity(PEERS * CREDITS),
             eager_bytes: vec![0; PEERS * CREDITS * EAGER_LIMIT].into_boxed_slice(),
@@ -251,9 +252,10 @@ impl Endpoint {
             connected: address == self.address,
             removed: false,
             last_offer: 0,
+            pending_eager_acks: 0,
             control: VecDeque::with_capacity(CREDITS * 2),
             rma_reply: None,
-            reply_bytes: Box::new([0; EAGER_LIMIT]),
+            reply_bytes: vec![0; EAGER_LIMIT],
         });
         Ok((self.peers.len() - 1) as u64)
     }
@@ -470,30 +472,66 @@ impl Endpoint {
 
     fn drive(&mut self) -> io::Result<()> {
         self.connect()?;
+        for _ in 0..16 {
+            if !self.drive_step()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_matches(&mut self) -> io::Result<bool> {
+        let mut matched = false;
+        while let Some((rq, msg)) = self.posted.iter().enumerate().find_map(|(rq, r)| {
+            self.offers
+                .iter()
+                .position(|m| m.matches(*r))
+                .map(|msg| (rq, msg))
+        }) {
+            let recv = self.posted.remove(rq).expect("posted receive exists");
+            let offer = self.offers.remove(msg).expect("offer exists");
+            self.start_receive(offer, recv)?;
+            matched = true;
+        }
+        Ok(matched)
+    }
+
+    fn drive_step(&mut self) -> io::Result<bool> {
+        let mut active = self.drain_matches()?;
         for index in 0..self.sessions.len() {
             let Some(mut session) = self.sessions[index].take() else {
                 continue;
             };
             session.link.progress()?;
+            if let Some(peer) = session.peer {
+                let eager_acks = session.link.take_ack_eager();
+                if eager_acks > 0 {
+                    self.retire_eager(peer, eager_acks)?;
+                    active = true;
+                }
+            }
             if let Some(id) = session.link.take_sent_tag()
                 && let Some(send) = self.sends.iter_mut().find(|s| s.id == id && s.notify)
             {
                 // One-sided RDMA_WRITE_WITH_IMM placed the payload directly in
-                // the peer's receive MR; notify the caller while Done returns credit.
+                // the peer's receive MR; notify the caller while Done/ack_eager returns credit.
                 self.completions.push_back(send_completion(send, 0));
                 send.transmitted = true;
+                active = true;
             }
             if let Some((header, body)) = session.link.incoming() {
                 if let Some(peer) = session.peer {
                     if session.link.is_rdma_ready() {
                         self.inbound(peer, header, body)?;
                         session.link.consume();
+                        active = true;
                     }
                 } else if let Some((peer, rkey)) = self.verify_hello(&session, header, body)? {
                     session.peer = Some(peer);
                     session.link.set_peer_rkey(rkey);
                     self.peers[peer].connected = true;
                     session.link.consume();
+                    active = true;
                 }
             }
             if session.peer.is_none() && session.started.elapsed() > CONNECT_TIMEOUT {
@@ -513,18 +551,20 @@ impl Endpoint {
                     &hello,
                 )?;
                 session.hello_sent = true;
+                active = true;
             }
             if is_usb && !session.link.is_rdma_ready() {
                 if session.hello_sent && session.peer.is_some() && session.link.idle() {
                     session.link.enable_rdma()?;
+                    active = true;
                 }
                 session.link.progress()?;
             }
             if session.link.is_rdma_ready()
                 && let Some(peer) = session.peer
             {
-                if session.link.can_stage() {
-                    self.schedule(peer, &mut session.link)?;
+                if session.link.can_stage() && self.schedule(peer, &mut session.link)? {
+                    active = true;
                 }
                 session.link.progress()?;
             }
@@ -542,17 +582,19 @@ impl Endpoint {
                         .any(|send| send.peer == i && send.id < rma_id)
                 {
                     let job = &mut self.rma[index];
-                    if let Some(header) = job.prepare(&mut self.rma_scratch) {
+                    if let Some(header) = job.prepare(&mut self.rma_scratch, EAGER_LIMIT - 8) {
                         let slave = &mut self.peers[i].reply_bytes;
                         let result = rma::target(
                             &mut self.memory,
                             header,
                             &self.rma_scratch[..header.body],
                             slave,
+                            EAGER_LIMIT - 8,
                         )?;
                         if job.complete_chunk(result, &slave[..result.body])? {
                             self.finish_rma(index, result.value as i32);
                         }
+                        active = true;
                     }
                 }
                 let available =
@@ -573,20 +615,14 @@ impl Endpoint {
                         claim: None,
                         eager_slot: None,
                     });
+                    active = true;
                 }
             }
         }
-        while let Some((rq, msg)) = self.posted.iter().enumerate().find_map(|(rq, r)| {
-            self.offers
-                .iter()
-                .position(|m| m.matches(*r))
-                .map(|msg| (rq, msg))
-        }) {
-            let recv = self.posted.remove(rq).expect("posted receive exists");
-            let offer = self.offers.remove(msg).expect("offer exists");
-            self.start_receive(offer, recv)?;
+        if self.drain_matches()? {
+            active = true;
         }
-        Ok(())
+        Ok(active)
     }
 
     fn connect(&mut self) -> io::Result<()> {
@@ -732,35 +768,79 @@ impl Endpoint {
         Ok(Some((peer, peer_rkey)))
     }
 
-    fn schedule(&mut self, peer: usize, link: &mut Link) -> io::Result<()> {
+    fn attach_eager_ack(&mut self, peer: usize, header: &mut Header) {
+        let pending = &mut self.peers[peer].pending_eager_acks;
+        let ack = (*pending).min(255);
+        header.ack_eager = ack as u8;
+        *pending -= ack;
+    }
+
+    fn retire_eager(&mut self, peer: usize, count: u32) -> io::Result<()> {
+        for _ in 0..count {
+            let index = self
+                .sends
+                .iter()
+                .position(|s| s.peer == peer && s.offered && s.buffer.len <= EAGER_LIMIT)
+                .ok_or_else(invalid)?;
+            let send = self.sends.remove(index).expect("eager send exists");
+            if send.notify && !send.transmitted {
+                self.completions.push_back(send_completion(&send, 0));
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule(&mut self, peer: usize, link: &mut Link) -> io::Result<bool> {
         if link.can_send_small()
-            && let Some(header) = self.peers[peer].control.pop_front()
+            && let Some(mut header) = self.peers[peer].control.pop_front()
         {
+            self.attach_eager_ack(peer, &mut header);
             link.stage(header, &[])?;
-            return Ok(());
+            return Ok(true);
         }
-        if link.needs_credit_return() {
-            link.stage(Header::control(Kind::Credit, 0, 0), &[])?;
-            return Ok(());
+        let outstanding_peer = self.offers.iter().filter(|o| o.peer == peer).count()
+            + self
+                .incoming
+                .iter()
+                .filter(|i| i.offer.peer == peer)
+                .count();
+        let urgent_eager_ack = self.peers[peer].pending_eager_acks >= CREDITS / 2
+            || (self.peers[peer].pending_eager_acks > 0
+                && outstanding_peer + self.peers[peer].pending_eager_acks >= CREDITS / 2);
+        if link.needs_credit_return() || urgent_eager_ack {
+            let mut header = Header::control(Kind::Credit, 0, 0);
+            self.attach_eager_ack(peer, &mut header);
+            link.stage(header, &[])?;
+            return Ok(true);
         }
-        if link.can_send_small()
-            && let Some(header) = self.peers[peer].rma_reply.take()
-        {
-            link.stage(header, &self.peers[peer].reply_bytes[..header.body])?;
-            return Ok(());
+        if let Some(mut header) = self.peers[peer].rma_reply {
+            let can_send = if header.body <= EAGER_LIMIT {
+                link.can_send_small()
+            } else {
+                link.can_send_bulk()
+            };
+            if can_send {
+                self.peers[peer].rma_reply = None;
+                self.attach_eager_ack(peer, &mut header);
+                link.stage(header, &self.peers[peer].reply_bytes[..header.body])?;
+                return Ok(true);
+            }
         }
+        let max_rma = link.payload_capacity().min(RMA_MAX_CHUNK) - 8;
         let rma = self.rma.iter_mut().find(|job| job.peer == peer);
         let rma_id = rma.as_ref().map_or(u64::MAX, |job| job.id);
-        if link.can_send_small()
-            && let Some(job) = rma
+        if let Some(job) = rma
             && !self
                 .sends
                 .iter()
                 .any(|send| send.peer == peer && send.id < job.id)
-            && let Some(header) = job.prepare(&mut self.rma_scratch)
+            && ((job.next_is_bulk(max_rma) && link.can_send_bulk())
+                || (!job.next_is_bulk(max_rma) && link.can_send_small()))
+            && let Some(mut header) = job.prepare(&mut self.rma_scratch, max_rma)
         {
+            self.attach_eager_ack(peer, &mut header);
             link.stage(header, &self.rma_scratch[..header.body])?;
-            return Ok(());
+            return Ok(true);
         }
         if link.can_send_bulk()
             && let Some(send) = self
@@ -772,16 +852,17 @@ impl Endpoint {
             let done_offset = send.cursor + len;
             let tag = (send.notify && done_offset == send.buffer.len && link.usb_node().is_some())
                 .then_some(send.id);
-            link.stage_tagged(
-                Header {
-                    body: len,
-                    ..Header::control(Kind::Data, send.id, send.cursor as u64)
-                },
-                send.bytes(send.cursor, len),
-                tag,
-            )?;
+            let mut header = Header {
+                body: len,
+                ..Header::control(Kind::Data, send.id, send.cursor as u64)
+            };
+            let bytes = send.bytes(send.cursor, len);
+            let ack = self.peers[peer].pending_eager_acks.min(255);
+            header.ack_eager = ack as u8;
+            self.peers[peer].pending_eager_acks -= ack;
+            link.stage_tagged(header, bytes, tag)?;
             send.cursor = done_offset;
-            return Ok(());
+            return Ok(true);
         }
         if link.can_send_small()
             && self
@@ -798,37 +879,46 @@ impl Endpoint {
             let len = send.buffer.len;
             if len <= EAGER_LIMIT {
                 let tag = (send.notify && link.usb_node().is_some()).then_some(send.id);
-                link.stage_tagged(
-                    Header {
-                        kind: Kind::Eager,
-                        id: send.id,
-                        value: send.tag,
-                        tagged: send.tagged,
-                        body: len,
-                        ..Header::control(Kind::Eager, send.id, send.tag)
-                    },
-                    send.bytes(0, len),
-                    tag,
-                )?;
+                let mut header = Header {
+                    kind: Kind::Eager,
+                    id: send.id,
+                    value: send.tag,
+                    tagged: send.tagged,
+                    body: len,
+                    ..Header::control(Kind::Eager, send.id, send.tag)
+                };
+                let bytes = send.bytes(0, len);
+                let ack = self.peers[peer].pending_eager_acks.min(255);
+                header.ack_eager = ack as u8;
+                self.peers[peer].pending_eager_acks -= ack;
+                link.stage_tagged(header, bytes, tag)?;
                 send.offered = true;
                 send.granted = true;
                 send.cursor = len;
             } else {
-                link.stage(
-                    Header {
-                        kind: Kind::Offer,
-                        id: send.id,
-                        value: send.tag,
-                        tagged: send.tagged,
-                        body: 8,
-                        ..Header::control(Kind::Offer, send.id, send.tag)
-                    },
-                    &(len as u64).to_le_bytes(),
-                )?;
+                let mut header = Header {
+                    kind: Kind::Offer,
+                    id: send.id,
+                    value: send.tag,
+                    tagged: send.tagged,
+                    body: 8,
+                    ..Header::control(Kind::Offer, send.id, send.tag)
+                };
                 send.offered = true;
+                let ack = self.peers[peer].pending_eager_acks.min(255);
+                header.ack_eager = ack as u8;
+                self.peers[peer].pending_eager_acks -= ack;
+                link.stage(header, &(len as u64).to_le_bytes())?;
             }
+            return Ok(true);
         }
-        Ok(())
+        if link.usb_node().is_none() && self.peers[peer].pending_eager_acks > 0 {
+            let mut header = Header::control(Kind::Credit, 0, 0);
+            self.attach_eager_ack(peer, &mut header);
+            link.stage(header, &[])?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn inbound(&mut self, peer: usize, h: Header, body: &[u8]) -> io::Result<()> {
@@ -851,24 +941,60 @@ impl Endpoint {
                 {
                     return Err(invalid());
                 }
-                let eager_slot = if h.kind == Kind::Eager {
-                    let slot = self.free_eager_slots.pop().ok_or_else(|| invalid())?;
+                self.peers[peer].last_offer = h.id;
+                if h.kind == Kind::Eager {
+                    if let Some(rq) = self.posted.iter().position(|r| {
+                        r.tagged == h.tagged
+                            && (r.source == ANY || r.source == peer as u64)
+                            && ((h.value ^ r.tag) & !r.ignore) == 0
+                            && !self.offers.iter().any(|o| o.matches(*r))
+                    }) {
+                        let recv = self.posted.remove(rq).expect("posted receive exists");
+                        recv.buffer.copy_from(0, body);
+                        let offer = Offer {
+                            peer,
+                            id: h.id,
+                            tag: h.value,
+                            tagged: h.tagged,
+                            len: len as usize,
+                            claim: None,
+                            eager_slot: None,
+                        };
+                        let out_of_order = self
+                            .offers
+                            .iter()
+                            .any(|o| o.peer == peer && o.eager_slot.is_some() && o.id < h.id);
+                        if out_of_order {
+                            self.control(peer, Header::control(Kind::Done, h.id, 0))?;
+                        } else {
+                            self.peers[peer].pending_eager_acks += 1;
+                        }
+                        self.complete_receive(recv, offer);
+                        return Ok(());
+                    }
+                    let slot = self.free_eager_slots.pop().ok_or_else(invalid)?;
                     let start = slot * EAGER_LIMIT;
                     self.eager_bytes[start..start + body.len()].copy_from_slice(body);
-                    Some(slot)
+                    self.offers.push_back(Offer {
+                        peer,
+                        id: h.id,
+                        tag: h.value,
+                        tagged: h.tagged,
+                        len: len as usize,
+                        claim: None,
+                        eager_slot: Some(slot),
+                    });
                 } else {
-                    None
-                };
-                self.peers[peer].last_offer = h.id;
-                self.offers.push_back(Offer {
-                    peer,
-                    id: h.id,
-                    tag: h.value,
-                    tagged: h.tagged,
-                    len: len as usize,
-                    claim: None,
-                    eager_slot,
-                });
+                    self.offers.push_back(Offer {
+                        peer,
+                        id: h.id,
+                        tag: h.value,
+                        tagged: h.tagged,
+                        len: len as usize,
+                        claim: None,
+                        eager_slot: None,
+                    });
+                }
             }
             Kind::Grant => {
                 let send = self
@@ -925,6 +1051,7 @@ impl Endpoint {
                     h,
                     body,
                     &mut peer.reply_bytes,
+                    USB_BULK_CHUNK,
                 )?);
             }
             Kind::RmaResult => {
@@ -937,7 +1064,8 @@ impl Endpoint {
                     self.finish_rma(index, h.value as i32);
                 }
             }
-            Kind::Hello | Kind::HelloAck | Kind::Credit => return Err(invalid()),
+            Kind::Credit => {}
+            Kind::Hello | Kind::HelloAck => return Err(invalid()),
         }
         Ok(())
     }
@@ -985,16 +1113,24 @@ impl Endpoint {
                 .sends
                 .iter()
                 .position(|s| s.peer == offer.peer && s.id == offer.id)
-                .ok_or_else(|| invalid())?;
+                .ok_or_else(invalid)?;
             let send = self.sends.remove(index).expect("local send exists");
             if send.notify {
                 self.completions.push_back(send_completion(&send, 0));
             }
+        } else if let Some(slot) = offer.eager_slot {
+            self.free_eager_slots.push(slot);
+            let out_of_order = self
+                .offers
+                .iter()
+                .any(|o| o.peer == offer.peer && o.eager_slot.is_some() && o.id < offer.id);
+            if out_of_order {
+                self.control(offer.peer, Header::control(Kind::Done, offer.id, 0))?;
+            } else {
+                self.peers[offer.peer].pending_eager_acks += 1;
+            }
         } else {
             self.control(offer.peer, Header::control(Kind::Done, offer.id, 0))?;
-        }
-        if let Some(slot) = offer.eager_slot {
-            self.free_eager_slots.push(slot);
         }
         Ok(())
     }
