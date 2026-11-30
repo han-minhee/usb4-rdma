@@ -147,15 +147,20 @@ unsafe extern "C" fn u4off_submit(
             endpoint.progress();
             Ok(())
         } else {
-            if op.flags & PEEK != 0 {
+            let peek = op.flags & PEEK != 0;
+            if peek {
                 endpoint.progress();
             }
             endpoint.recv(
                 request,
-                op.flags & PEEK != 0,
+                peek,
                 op.flags & CLAIM != 0,
                 op.flags & DISCARD != 0,
-            )
+            )?;
+            if !peek {
+                endpoint.progress();
+            }
+            Ok(())
         }
     })
 }

@@ -14,11 +14,11 @@ pub const EAGER_LIMIT: usize = 16 * 1024;
 const MAGIC: &[u8; 4] = b"U4F4";
 const HEADER: usize = 32;
 const UNIX_WINDOW: usize = 1024 * 1024;
-const USB_BULK_CHUNK: usize = 4 * 1024 * 1024;
+pub const USB_BULK_CHUNK: usize = 8 * 1024 * 1024;
 const USB_SMALL_SLOTS: usize = 64;
 const USB_BULK_SLOTS: usize = 2;
 const SMALL_STRIDE: usize = HEADER + EAGER_LIMIT + 32; // 16,448 B (64-byte aligned)
-const BULK_STRIDE: usize = HEADER + USB_BULK_CHUNK + 32; // 4,194,368 B (64-byte aligned)
+const BULK_STRIDE: usize = HEADER + USB_BULK_CHUNK + 32; // 8,388,672 B (64-byte aligned)
 const BULK_BASE: usize = USB_SMALL_SLOTS * SMALL_STRIDE;
 const CREDIT_SLOT_OFFSET: usize = BULK_BASE + USB_BULK_SLOTS * BULK_STRIDE;
 const CREDIT_SLOT_IDX: usize = USB_SMALL_SLOTS + USB_BULK_SLOTS;
@@ -101,6 +101,7 @@ pub struct Header {
     pub tagged: bool,
     pub ack_small: u8,
     pub ack_bulk: u8,
+    pub ack_eager: u8,
     pub id: u64,
     pub value: u64,
     pub body: usize,
@@ -113,6 +114,7 @@ impl Header {
             tagged: false,
             ack_small: 0,
             ack_bulk: 0,
+            ack_eager: 0,
             id,
             value,
             body: 0,
@@ -130,13 +132,14 @@ impl Header {
         header[8..16].copy_from_slice(&self.id.to_le_bytes());
         header[16..24].copy_from_slice(&self.value.to_le_bytes());
         header[24..28].copy_from_slice(&(self.body as u32).to_le_bytes());
+        header[28] = self.ack_eager;
     }
 
     fn parse(header: &[u8]) -> io::Result<Self> {
         if header.len() < HEADER
             || &header[..4] != MAGIC
             || header[5] > 1
-            || header[28..32] != [0; 4]
+            || header[29..32] != [0; 3]
         {
             return Err(invalid());
         }
@@ -159,8 +162,9 @@ impl Header {
             Kind::Hello if body != HELLO_BYTES => return Err(invalid()),
             Kind::Offer if body != 8 => return Err(invalid()),
             Kind::RmaRead if body != 16 => return Err(invalid()),
-            Kind::RmaWrite if !(8..=EAGER_LIMIT).contains(&body) => return Err(invalid()),
-            Kind::Eager | Kind::RmaResult if body > EAGER_LIMIT => return Err(invalid()),
+            Kind::RmaWrite if !(8..=USB_BULK_CHUNK).contains(&body) => return Err(invalid()),
+            Kind::Eager if body > EAGER_LIMIT => return Err(invalid()),
+            Kind::RmaResult if body > USB_BULK_CHUNK => return Err(invalid()),
             Kind::Data if body == 0 || body > USB_BULK_CHUNK => return Err(invalid()),
             Kind::HelloAck | Kind::Grant | Kind::Done | Kind::Credit if body != 0 => {
                 return Err(invalid());
@@ -172,6 +176,7 @@ impl Header {
             tagged: header[5] == 1,
             ack_small: header[6],
             ack_bulk: header[7],
+            ack_eager: header[28],
             id: u64::from_le_bytes(header[8..16].try_into().expect("header")),
             value: u64::from_le_bytes(header[16..24].try_into().expect("header")),
             body,
@@ -219,6 +224,7 @@ pub struct Usb {
     bulk_credits: usize,
     unacked_small: u8,
     unacked_bulk: u8,
+    peer_eager_acks: u32,
 }
 
 impl Usb {
@@ -258,6 +264,7 @@ impl Usb {
             bulk_credits: USB_BULK_SLOTS,
             unacked_small: 0,
             unacked_bulk: 0,
+            peer_eager_acks: 0,
         })
     }
 
@@ -441,29 +448,30 @@ impl Link {
                             8,
                             CREDIT_SLOT_OFFSET,
                             CREDIT_IMM_FLAG
+                                | (u64::from(header.ack_eager) << 16)
                                 | (u64::from(header.ack_small) << 8)
                                 | u64::from(header.ack_bulk),
                         )
                     } else {
-                        let (rx_slot, rx_offset) = match header.kind {
-                            Kind::Data => {
-                                if usb.bulk_credits == 0 {
-                                    return Err(invalid());
-                                }
-                                usb.bulk_credits -= 1;
-                                let idx = usb.next_bulk_slot;
-                                usb.next_bulk_slot = (idx + 1) % USB_BULK_SLOTS;
-                                (USB_SMALL_SLOTS + idx, BULK_BASE + idx * BULK_STRIDE)
+                        let is_bulk = header.kind == Kind::Data
+                            || (matches!(header.kind, Kind::RmaWrite | Kind::RmaResult)
+                                && header.body > EAGER_LIMIT);
+                        let (rx_slot, rx_offset) = if is_bulk {
+                            if usb.bulk_credits == 0 {
+                                return Err(invalid());
                             }
-                            _ => {
-                                if usb.small_credits == 0 {
-                                    return Err(invalid());
-                                }
-                                usb.small_credits -= 1;
-                                let idx = usb.next_small_slot;
-                                usb.next_small_slot = (idx + 1) % USB_SMALL_SLOTS;
-                                (idx, idx * SMALL_STRIDE)
+                            usb.bulk_credits -= 1;
+                            let idx = usb.next_bulk_slot;
+                            usb.next_bulk_slot = (idx + 1) % USB_BULK_SLOTS;
+                            (USB_SMALL_SLOTS + idx, BULK_BASE + idx * BULK_STRIDE)
+                        } else {
+                            if usb.small_credits == 0 {
+                                return Err(invalid());
                             }
+                            usb.small_credits -= 1;
+                            let idx = usb.next_small_slot;
+                            usb.next_small_slot = (idx + 1) % USB_SMALL_SLOTS;
+                            (idx, idx * SMALL_STRIDE)
                         };
                         let base = tx_buf_idx * BULK_STRIDE;
                         let mut encoded = [0; HEADER];
@@ -491,6 +499,25 @@ impl Link {
         match &mut self.transport {
             Transport::Unix(_) => None,
             Transport::Usb(usb) => usb.completed_tx_tag.take(),
+        }
+    }
+
+    pub fn take_ack_eager(&mut self) -> u32 {
+        match &mut self.transport {
+            Transport::Unix(_) => self
+                .ready
+                .as_mut()
+                .map(|(h, _, _)| {
+                    let v = u32::from(h.ack_eager);
+                    h.ack_eager = 0;
+                    v
+                })
+                .unwrap_or(0),
+            Transport::Usb(usb) => {
+                let v = usb.peer_eager_acks;
+                usb.peer_eager_acks = 0;
+                v
+            }
         }
     }
 
@@ -664,8 +691,10 @@ impl Link {
                         }
                         let imm = wc.tag_or_imm;
                         if imm & CREDIT_IMM_FLAG != 0 {
+                            let ack_eager = ((imm >> 16) & 0xFF) as u32;
                             let ack_small = ((imm >> 8) & 0xFF) as usize;
                             let ack_bulk = (imm & 0xFF) as usize;
+                            usb.peer_eager_acks = usb.peer_eager_acks.saturating_add(ack_eager);
                             usb.small_credits =
                                 (usb.small_credits + ack_small).min(USB_SMALL_SLOTS);
                             usb.bulk_credits = (usb.bulk_credits + ack_bulk).min(USB_BULK_SLOTS);
@@ -685,6 +714,9 @@ impl Link {
                         if len != HEADER + header.body {
                             return Err(invalid());
                         }
+                        usb.peer_eager_acks = usb
+                            .peer_eager_acks
+                            .saturating_add(u32::from(header.ack_eager));
                         usb.small_credits =
                             (usb.small_credits + header.ack_small as usize).min(USB_SMALL_SLOTS);
                         usb.bulk_credits =
