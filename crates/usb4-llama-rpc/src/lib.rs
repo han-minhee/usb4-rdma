@@ -54,19 +54,20 @@ struct Stream {
     rx: CompletionQueue,
     tx_mr: OwnedMr,
     rx_mr: OwnedMr,
+    pipeline_send: bool,
+    tx_window: usize,
     staged: usize,
+    pending_send: usize,
     received: usize,
     consumed: usize,
     failed: bool,
 }
 
 impl Stream {
-    fn submit(&mut self) -> Result<()> {
-        if self.staged == 0 {
+    fn complete_send(&mut self) -> Result<()> {
+        if self.pending_send == 0 {
             return Ok(());
         }
-        self.qp
-            .post_send(SEND_WR, &self.tx_mr, 0..self.staged, STREAM_TAG)?;
         let completion = self.tx.poll_blocking(TIMEOUT)?;
         if completion.status != WcStatus::Success {
             return Err(Error::Disconnected);
@@ -74,21 +75,51 @@ impl Stream {
         if completion.wr_id != SEND_WR
             || completion.opcode != WcOpcode::Send
             || completion.qp_id != self.qp.id()
-            || completion.byte_len != self.staged as u64
+            || completion.byte_len != self.pending_send as u64
         {
             return Err(Error::Protocol("unexpected RPC send completion"));
         }
-        self.staged = 0;
+        self.pending_send = 0;
         Ok(())
+    }
+
+    fn send_staged(&mut self) -> Result<()> {
+        self.complete_send()?;
+        if self.staged != 0 {
+            let offset = self.tx_window * WINDOW;
+            self.qp.post_send(
+                SEND_WR,
+                &self.tx_mr,
+                offset..offset + self.staged,
+                STREAM_TAG,
+            )?;
+            self.pending_send = self.staged;
+            self.staged = 0;
+            if self.pipeline_send {
+                self.tx_window ^= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self) -> Result<()> {
+        self.send_staged()?;
+        self.complete_send()
     }
 
     fn stage(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             if self.staged == WINDOW {
-                self.submit()?;
+                if self.pipeline_send {
+                    // The next window can be filled while the daemon reads this one.
+                    self.send_staged()?;
+                } else {
+                    self.submit()?;
+                }
             }
             let take = data.len().min(WINDOW - self.staged);
-            self.tx_mr.write_bytes(self.staged, &data[..take])?;
+            self.tx_mr
+                .write_bytes(self.tx_window * WINDOW + self.staged, &data[..take])?;
             self.staged += take;
             data = &data[take..];
         }
@@ -170,7 +201,12 @@ impl Usb4RpcConnection {
         rx: CompletionQueue,
     ) -> Result<Self> {
         let pd = context.alloc_pd();
-        let tx_mr = pd.alloc_mr(WINDOW, AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE)?;
+        let pipeline_send = matches!(std::env::var("USB4_RPC_PIPELINE_SEND").as_deref(), Ok("1"));
+        let tx_windows = if pipeline_send { 2 } else { 1 };
+        let tx_mr = pd.alloc_mr(
+            tx_windows * WINDOW,
+            AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+        )?;
         let rx_mr = pd.alloc_mr(WINDOW, AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE)?;
         Ok(Self(Arc::new(Connection {
             stream: Mutex::new(Stream {
@@ -179,7 +215,10 @@ impl Usb4RpcConnection {
                 rx,
                 tx_mr,
                 rx_mr,
+                pipeline_send,
+                tx_window: 0,
                 staged: 0,
+                pending_send: 0,
                 received: 0,
                 consumed: 0,
                 failed: false,
@@ -232,7 +271,7 @@ impl Usb4RpcTransaction {
 impl Drop for Usb4RpcTransaction {
     fn drop(&mut self) {
         let failed = self.connection.stream.lock().map_or(true, |stream| {
-            stream.failed || !self.committed || stream.staged != 0
+            stream.failed || !self.committed || stream.staged != 0 || stream.pending_send != 0
         });
         if let Ok(mut state) = self.connection.transaction.lock() {
             state.failed = failed;

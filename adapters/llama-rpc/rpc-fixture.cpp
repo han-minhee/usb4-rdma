@@ -25,8 +25,8 @@ int main(int argc, char **argv) {
     ggml_init_params params{1024 * 1024, nullptr, true};
     ggml_context *ctx = ggml_init(params);
     assert(ctx);
-    // Cross an entire registered stream window and end with a partial frame.
-    constexpr size_t count = 2 * 1024 * 1024 + 17;
+    // Reuse the first registered send window and end with a partial frame.
+    constexpr size_t count = 4 * 1024 * 1024 + 17;
     auto *left = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count);
     auto *right = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count);
     auto *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
@@ -38,6 +38,10 @@ int main(int argc, char **argv) {
     assert(buffer);
 
     std::vector<float> x(count, 3.5f), y(count, -8.0f), out(count);
+    x[2 * 1024 * 1024] = 5.0f;
+    x.back() = 6.0f;
+    y[2 * 1024 * 1024] = -9.0f;
+    y.back() = -10.0f;
     std::thread send_left([&] { ggml_backend_tensor_set(left, x.data(), 0, x.size() * sizeof(float)); });
     std::thread send_right([&] { ggml_backend_tensor_set(right, y.data(), 0, y.size() * sizeof(float)); });
     send_left.join();

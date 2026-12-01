@@ -15,5 +15,5 @@
 - **Adapter staging**:
   - `usb4-ofi-provider` (`tagged/`) maintains pre-registered TX/RX RDMA ring slots (64 × 16 KiB small slots + 2 × 8 MiB bulk slots) and direct-matches arriving `Kind::Eager` frames into pre-posted user buffers.
   - `usb4-nccl-net` retains the `1 MiB` IPC arena for small/inline (`<= 1 MiB`) host buffers and lazily registers paired `2 × 16 MiB` TX/RX `SharedRegion` staging pools (`StagePool`) for `1 MiB < len <= 16 MiB` host transfers, while `usb4-gpu-staging` uses 8 TX/RX pinned host staging slots (`STAGING_SLOTS = 8`) with thread-local device caching.
-  - `usb4-llama-rpc` allocates `8 MiB` registered `tx_mr`/`rx_mr` stream windows to engage multi-window pipelining on large tensor payloads while keeping `<= 16 KiB` RPCs on 1-RTT `FLAG_EAGER`.
+  - `usb4-llama-rpc` allocates an `8 MiB` registered window in each direction. `USB4_RPC_PIPELINE_SEND=1` adds a second send window so it can be filled while the first is in flight. A window is reused only after completion, and flush waits for both windows. Messages `<= 16 KiB` use the 1-RTT `FLAG_EAGER` path.
   - Upstream Linux `USB4STREAM` currently stages through kernel DMA pages; direct GPU zero-copy (`DeviceAttr::zero_copy_dma`) remains on the [roadmap](ROADMAP.md).
