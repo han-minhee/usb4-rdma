@@ -6,14 +6,17 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
+use usb4_rdma_core::ipc::mr::SharedRegion;
 use usb4_rdma_core::ipc::*;
-use usb4_rdma_core::{Error, pool::Pool};
+use usb4_rdma_core::{AccessFlags, Error, pool::Pool};
 
 const OK: c_int = 0;
 const SYSTEM: c_int = 2;
 const INTERNAL: c_int = 3;
 const USAGE: c_int = 5;
 const MAX_RECVS: usize = 8;
+const STAGE_SLOTS: usize = 2;
+const STAGE_SLOT_BYTES: usize = 16 * 1024 * 1024;
 const HANDLE_MAGIC: [u8; 4] = *b"U4RN";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,6 +57,7 @@ struct Buffer {
     offset: usize,
     total: usize,
     slot: Option<usize>,
+    stage_slot: Option<usize>,
     done: bool,
     h2d_flushing: bool,
     rx_seq: usize,
@@ -69,6 +73,32 @@ struct Request {
     started: Instant,
 }
 
+struct StagePool {
+    region: SharedRegion,
+    mr_id: u64,
+    in_use: [bool; STAGE_SLOTS],
+}
+
+impl StagePool {
+    fn init(client: &mut Client, access: AccessFlags) -> Option<Self> {
+        let region = SharedRegion::allocate(STAGE_SLOTS * STAGE_SLOT_BYTES).ok()?;
+        let (mr_id, _) = client
+            .register_mr(region.raw_fd(), region.len(), access)
+            .ok()?;
+        Some(Self {
+            region,
+            mr_id,
+            in_use: [false; STAGE_SLOTS],
+        })
+    }
+
+    fn take_free(&mut self) -> Option<usize> {
+        let idx = self.in_use.iter().position(|used| !used)?;
+        self.in_use[idx] = true;
+        Some(idx)
+    }
+}
+
 struct State {
     client: Client,
     last_alive: Instant,
@@ -79,8 +109,22 @@ struct State {
     listener_counter: u32,
     speed: c_int,
     failed: bool,
+    tx_stage: Option<StagePool>,
+    rx_stage: Option<StagePool>,
+    stage_disabled: bool,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     hip: Option<usb4_gpu_staging::Staging>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(pool) = self.tx_stage.take() {
+            let _ = self.client.deregister_mr(pool.mr_id);
+        }
+        if let Some(pool) = self.rx_stage.take() {
+            let _ = self.client.deregister_mr(pool.mr_id);
+        }
+    }
 }
 
 static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
@@ -234,6 +278,9 @@ pub unsafe extern "C" fn init(
                 listener_counter: 0,
                 speed,
                 failed: false,
+                tx_stage: None,
+                rx_stage: None,
+                stage_disabled: false,
                 #[cfg(any(feature = "rocm", feature = "cuda"))]
                 hip,
             });
@@ -634,6 +681,18 @@ fn valid_buffer(
 }
 
 impl State {
+    fn release_stage(&mut self, send: bool, b: &mut Buffer) {
+        if let Some(idx) = b.stage_slot.take()
+            && let Some(pool) = if send {
+                self.tx_stage.as_mut()
+            } else {
+                self.rx_stage.as_mut()
+            }
+        {
+            pool.in_use[idx] = false;
+        }
+    }
+
     fn post_buffer(
         &mut self,
         request: u64,
@@ -657,6 +716,71 @@ impl State {
         };
         let mr = *self.mrs.get(b.mr).map_err(map_error)?;
         let window = WINDOW;
+        if mr.kind == 1 && b.offset == 0 && !self.stage_disabled {
+            let stage_len = if send { b.total } else { b.capacity };
+            if stage_len > window && stage_len <= STAGE_SLOT_BYTES {
+                if send && self.tx_stage.is_none() {
+                    self.tx_stage = StagePool::init(&mut self.client, AccessFlags::LOCAL_READ);
+                    if self.tx_stage.is_none() {
+                        self.stage_disabled = true;
+                    }
+                } else if !send && self.rx_stage.is_none() {
+                    self.rx_stage = StagePool::init(
+                        &mut self.client,
+                        AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+                    );
+                    if self.rx_stage.is_none() {
+                        self.stage_disabled = true;
+                    }
+                }
+                let pool_opt = if send {
+                    self.tx_stage.as_mut()
+                } else {
+                    self.rx_stage.as_mut()
+                };
+                if let Some(pool) = pool_opt
+                    && let Some(idx) = pool.take_free()
+                {
+                    let slot_off = idx * STAGE_SLOT_BYTES;
+                    let staged = if send {
+                        // SAFETY: valid_buffer verified readable host slice `[b.address .. b.address + stage_len]`.
+                        let src = unsafe {
+                            std::slice::from_raw_parts(b.address as *const u8, stage_len)
+                        };
+                        pool.region.write_range(slot_off, src).is_ok()
+                    } else {
+                        true
+                    };
+                    if staged {
+                        d.length = 0;
+                        d.total = stage_len as u64;
+                        d.local_mr_id = pool.mr_id;
+                        d.local_offset = slot_off as u64;
+                        d.flags = if send {
+                            FLAG_IPC_SEND_REGISTERED | (window as u32)
+                        } else {
+                            window as u32
+                        };
+                        match self.client.post(d, &[]) {
+                            Ok(Some(slot)) => {
+                                b.stage_slot = Some(idx);
+                                b.slot = Some(slot);
+                                return Ok(());
+                            }
+                            Ok(None) => {
+                                pool.in_use[idx] = false;
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                pool.in_use[idx] = false;
+                                return Err(map_error(err));
+                            }
+                        }
+                    }
+                    pool.in_use[idx] = false;
+                }
+            }
+        }
         d.flags = if !send && mr.kind == 1 {
             window as u32 | FLAG_IPC_INLINE_READY
         } else {
@@ -720,7 +844,7 @@ impl State {
 
     fn progress_inner(&mut self, rid: u64) -> std::result::Result<Request, c_int> {
         let now = Instant::now();
-        if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(2) {
+        if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(50) {
             self.client.alive().map_err(map_error)?;
             self.last_alive = now;
         }
@@ -800,7 +924,12 @@ impl State {
                             }
                             // SAFETY: request retains the registered device destination.
                             if !unsafe {
-                                hip.launch_recv(b.rx_seq & 1, rid, b.address + b.offset, payload)
+                                hip.launch_recv(
+                                    b.rx_seq % usb4_gpu_staging::STAGING_SLOTS,
+                                    rid,
+                                    b.address + b.offset,
+                                    payload,
+                                )
                             }
                             .map_err(map_error)?
                             {
@@ -818,6 +947,50 @@ impl State {
                 }
                 COMPLETE => {
                     r.started = Instant::now();
+                    if let Some(stage_idx) = b.stage_slot {
+                        let d = self.client.finish(slot).map_err(map_error)?;
+                        b.slot = None;
+                        if d.status != STATUS_OK {
+                            self.release_stage(r.send, b);
+                            self.failed = true;
+                            return Err(SYSTEM);
+                        }
+                        if r.send {
+                            self.release_stage(true, b);
+                            b.offset = b.total;
+                            b.done = true;
+                        } else {
+                            let actual = d.total as usize;
+                            if actual > b.capacity {
+                                self.release_stage(false, b);
+                                self.failed = true;
+                                return Err(SYSTEM);
+                            }
+                            let copy_ok = self.rx_stage.as_ref().is_some_and(|pool| {
+                                if actual == 0 {
+                                    true
+                                } else {
+                                    // SAFETY: valid_buffer verified writable receive host range
+                                    // `[b.address .. b.address + b.capacity]` and `actual <= b.capacity`.
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut(b.address as *mut u8, actual)
+                                    };
+                                    pool.region
+                                        .read_range(stage_idx * STAGE_SLOT_BYTES, dst)
+                                        .is_ok()
+                                }
+                            });
+                            self.release_stage(false, b);
+                            if !copy_ok {
+                                self.failed = true;
+                                return Err(SYSTEM);
+                            }
+                            b.offset = actual;
+                            b.total = actual;
+                            b.done = true;
+                        }
+                        continue;
+                    }
                     let m = *self.mrs.get(b.mr).map_err(map_error)?;
                     if !r.send && m.kind == 1 {
                         let (payload, inline_d) =
@@ -886,6 +1059,7 @@ impl State {
                 }
                 FAILED => {
                     let _ = self.client.finish(slot);
+                    self.release_stage(r.send, b);
                     self.failed = true;
                     return Err(SYSTEM);
                 }
