@@ -3,11 +3,12 @@ mod routes;
 use crate::{
     Error, NodeId, Result,
     config::Cluster,
+    fast_hash::FastMap,
     protocol::{CHUNK, FLAG_DIRECT, FrameHeader, HEADER, Kind, Packet, PacketPool},
 };
 pub use routes::Routes;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     os::fd::RawFd,
     time::{Duration, Instant},
 };
@@ -85,7 +86,8 @@ pub struct Fabric {
     startup_timeout: Duration,
     active_probe_interval: Duration,
     last_timers_check: Option<Instant>,
-    assignments: HashMap<(u32, u32, u64, u64), usize>,
+    peer_ports: FastMap<NodeId, Vec<usize>>,
+    assignments: FastMap<(u32, u32, u64, u64), usize>,
     pub transmitted: u64,
     pub received: u64,
     pub forwarded: u64,
@@ -168,6 +170,41 @@ impl Fabric {
         if ports.is_empty() {
             return Err(Error::Config("node has no links".into()));
         }
+        // Build controller-interleaved port ordering per peer so even 2-chunk (64 KiB) transfers
+        // stripe across distinct USB4 host controllers before reusing the first controller.
+        let mut peer_ports: FastMap<NodeId, Vec<usize>> =
+            FastMap::with_capacity_and_hasher(16, Default::default());
+        let mut by_peer: BTreeMap<NodeId, Vec<(u64, usize)>> = BTreeMap::new();
+        for (i, p) in ports.iter().enumerate() {
+            by_peer
+                .entry(p.peer)
+                .or_default()
+                .push((p.backend.capabilities().controller_group, i));
+        }
+        for (peer, entries) in by_peer {
+            let mut groups: Vec<(u64, VecDeque<usize>)> = Vec::new();
+            for (group, idx) in entries {
+                if let Some((_, q)) = groups.iter_mut().find(|(g, _)| *g == group) {
+                    q.push_back(idx);
+                } else {
+                    groups.push((group, VecDeque::from([idx])));
+                }
+            }
+            let mut ordered = Vec::with_capacity(groups.iter().map(|(_, q)| q.len()).sum());
+            loop {
+                let mut pushed = false;
+                for (_, q) in &mut groups {
+                    if let Some(idx) = q.pop_front() {
+                        ordered.push(idx);
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    break;
+                }
+            }
+            peer_ports.insert(peer, ordered);
+        }
         let capacity = ports.len() * depth * 2;
         let control_capacity = ports.len() * depth * 4;
         Ok(Self {
@@ -184,7 +221,8 @@ impl Fabric {
             startup_timeout: Duration::from_millis(c.timeout_ms),
             active_probe_interval: Duration::from_millis(1),
             last_timers_check: None,
-            assignments: HashMap::with_capacity(2048),
+            peer_ports,
+            assignments: FastMap::with_capacity_and_hasher(2048, Default::default()),
             transmitted: 0,
             received: 0,
             forwarded: 0,
@@ -338,10 +376,12 @@ impl Fabric {
                     p.credits[class] -= 1;
                     p.turn = !p.turn;
                     p.control_burst = 0;
-                    self.data_tx_bytes += header.length as u64;
-                    p.data_tx_bytes += header.length as u64;
                 } else {
                     p.control_burst += 1;
+                }
+                if header.counts_data_bytes() {
+                    self.data_tx_bytes += header.length as u64;
+                    p.data_tx_bytes += header.length as u64;
                 }
                 self.transmitted += 1;
                 if data && header.total <= CHUNK as u64 {
@@ -388,26 +428,23 @@ impl Fabric {
         } else {
             None
         };
-        let count = self.ports.iter().filter(|p| p.peer == next).count();
-        if count == 0 {
-            return Err(Error::Disconnected);
-        }
+        let order = self
+            .peer_ports
+            .get(&next)
+            .filter(|o| !o.is_empty())
+            .ok_or(Error::Disconnected)?;
+        let count = order.len();
         // The configured link ordinal stays fixed even while links are becoming ready.
         // Wait for that link instead of letting a later RTS overtake this one.
         let fixed = (header.kind == Kind::Rts && header.connection != 0)
             .then_some((header.connection % count as u64) as usize);
-        let stripe =
-            (data && header.total > 64 * 1024).then_some(header.offset as usize / CHUNK % count);
+        let stripe = (data && header.total > CHUNK as u64)
+            .then_some((header.offset as usize / CHUNK) % count);
         let mut selected = None;
         let mut score = (true, true, u64::MAX, u64::MAX);
-        let mut ordinal = 0;
-        for (i, p) in self.ports.iter().enumerate() {
-            if p.peer != next {
-                continue;
-            }
-            let current = ordinal;
-            ordinal += 1;
-            if fixed.is_some_and(|x| x != current) || assigned_port.is_some_and(|port| port != i) {
+        for (ordinal, &i) in order.iter().enumerate() {
+            let p = &self.ports[i];
+            if fixed.is_some_and(|x| x != ordinal) || assigned_port.is_some_and(|port| port != i) {
                 continue;
             }
             let q = if direct { &p.direct } else { &p.transit };
@@ -424,7 +461,7 @@ impl Fabric {
             let credit_stalled = data && p.credits[usize::from(!direct)] == 0;
             let candidate = (
                 credit_stalled,
-                stripe.is_some_and(|preferred| current != preferred),
+                stripe.is_some_and(|preferred| ordinal != preferred),
                 cost,
                 p.data_tx_bytes,
             );
@@ -723,6 +760,14 @@ impl Fabric {
         self.timers(now)?;
         let mut progress = false;
         for i in 0..self.ports.len() {
+            let completed = self.ports[i].backend.drain_completed_bytes();
+            if completed > 0 {
+                self.ports[i].inflight_bytes = self.ports[i]
+                    .inflight_bytes
+                    .checked_sub(completed)
+                    .ok_or(Error::Protocol("completion bytes"))?;
+                progress = true;
+            }
             let mut credit_delta = [0usize; 2];
             for _ in 0..64 {
                 let polled = if let Some(cb) = on_local.as_deref_mut() {
@@ -741,7 +786,8 @@ impl Fabric {
                     let f_received = &mut self.received;
                     let f_data_rx = &mut self.data_rx_bytes;
                     let mut on_rx = |h: FrameHeader, payload: &[u8]| -> Result<bool> {
-                        let can_deliver = if h.kind.is_data_plane() {
+                        let data_credit = h.kind.is_data_plane();
+                        let can_deliver = if data_credit {
                             can_deliver_data
                         } else {
                             can_deliver_control
@@ -768,7 +814,7 @@ impl Fabric {
                         routes.verify_previous(h.source, h.destination, node, peer)?;
                         *p_last_transfer = Some(now);
                         *f_received += 1;
-                        if h.kind.is_data_plane() {
+                        if data_credit {
                             let direct = routes.path(h.source, h.destination)?.len() == 2;
                             if (h.flags & FLAG_DIRECT != 0) != direct {
                                 return Err(Error::Protocol("incorrect traffic class"));
@@ -777,9 +823,11 @@ impl Fabric {
                             rx_credits[class] = rx_credits[class]
                                 .checked_sub(1)
                                 .ok_or(Error::Protocol("data without hop credit"))?;
+                            credit_delta[class] += 1;
+                        }
+                        if h.counts_data_bytes() {
                             *f_data_rx += h.length as u64;
                             *p_data_rx += h.length as u64;
-                            credit_delta[class] += 1;
                         }
                         cb(h, payload)?;
                         Ok(true)
@@ -864,6 +912,8 @@ impl Fabric {
                                         *available = available
                                             .checked_sub(1)
                                             .ok_or(Error::Protocol("data without hop credit"))?;
+                                    }
+                                    if h.counts_data_bytes() {
                                         self.data_rx_bytes += h.length as u64;
                                         self.ports[i].data_rx_bytes += h.length as u64;
                                     }
@@ -988,7 +1038,7 @@ impl Fabric {
                         p.control_burst = 0;
                     }
                     self.transmitted += 1;
-                    if header.kind.is_data_plane() {
+                    if header.counts_data_bytes() {
                         self.data_tx_bytes += header.length as u64;
                         p.data_tx_bytes += header.length as u64;
                     }
@@ -1307,5 +1357,89 @@ mod tests {
             }
         }
         assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn stripes_64k_across_two_controllers() {
+        let mut c = bonded_pair_cluster(1000);
+        c.queue_depth = 8;
+        c.links.push(Link {
+            id: "l2".into(),
+            a: 0,
+            b: 1,
+            endpoint_a: "e4".into(),
+            endpoint_b: "e5".into(),
+            controller_a: "c0".into(),
+            controller_b: "c0".into(),
+            speed_mbps: 40000,
+        });
+        c.links.push(Link {
+            id: "l3".into(),
+            a: 0,
+            b: 1,
+            endpoint_a: "e6".into(),
+            endpoint_b: "e7".into(),
+            controller_a: "c1".into(),
+            controller_b: "c1".into(),
+            speed_mbps: 40000,
+        });
+        // Reorder c.links so same-controller links sit adjacent: [c0, c0, c1, c1] -> ports [0, 1, 2, 3].
+        c.links.swap(1, 2);
+        let mk = |peer, group| -> (Box<dyn StreamTransport>, Box<dyn StreamTransport>) {
+            let (a, b) = UnixStream::pair().unwrap();
+            a.set_nonblocking(true).unwrap();
+            b.set_nonblocking(true).unwrap();
+            let caps = |p, g| LinkCapabilities {
+                peer: p,
+                speed_mbps: 40000,
+                controller_group: g,
+                transport_kind: TransportKind::Emulated,
+                kernel_copies: false,
+                fixed_buffers: false,
+                sqpoll: false,
+                zero_copy_dma: false,
+            };
+            (
+                Box::new(StreamLink::new(Box::new(a), caps(1, group))),
+                Box::new(StreamLink::new(Box::new(b), caps(0, peer))),
+            )
+        };
+        let (a0, b0) = mk(0, 100);
+        let (a1, b1) = mk(0, 100);
+        let (a2, b2) = mk(0, 200);
+        let (a3, b3) = mk(0, 200);
+        let mut f0 = Fabric::new(&c, 0, vec![a0, a1, a2, a3]).unwrap();
+        let mut f1 = Fabric::new(&c, 1, vec![b0, b1, b2, b3]).unwrap();
+        let base = Instant::now();
+        for step in 0..200 {
+            let t = base + Duration::from_millis(step);
+            f0.poll_at(t).unwrap();
+            f1.poll_at(t).unwrap();
+            if f0.ready() && f1.ready() {
+                break;
+            }
+        }
+        assert!(f0.ready() && f1.ready());
+
+        for chunk in 0..2u64 {
+            let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 1, 7);
+            h.connection = 1;
+            h.request = 99;
+            h.offset = chunk * CHUNK as u64;
+            h.total = (2 * CHUNK) as u64;
+            assert!(
+                f0.try_send_direct_at(h, CHUNK, base + Duration::from_millis(210), &mut |b| {
+                    b.fill(0x5A);
+                    Ok(())
+                })
+                .unwrap()
+            );
+        }
+        let counts: Vec<(u64, u64)> = f0.link_payload_bytes().collect();
+        // Port 0 is on controller_group 100 and Port 2 is on controller_group 200.
+        assert_eq!(counts[0].0, CHUNK as u64);
+        assert_eq!(counts[1].0, 0);
+        assert_eq!(counts[2].0, CHUNK as u64);
+        assert_eq!(counts[3].0, 0);
     }
 }

@@ -359,7 +359,7 @@ impl QueuePair {
             kind: OpKind::Recv {
                 tag,
                 standing,
-                mr_id: if standing { mr.daemon_mr_id() } else { 0 },
+                mr_id: mr.daemon_mr_id(),
                 mr_offset: range.start as u64,
             },
             target,
