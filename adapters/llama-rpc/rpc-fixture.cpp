@@ -25,7 +25,8 @@ int main(int argc, char **argv) {
     ggml_init_params params{1024 * 1024, nullptr, true};
     ggml_context *ctx = ggml_init(params);
     assert(ctx);
-    constexpr size_t count = 512 * 1024;
+    // Cross an entire registered stream window and end with a partial frame.
+    constexpr size_t count = 2 * 1024 * 1024 + 17;
     auto *left = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count);
     auto *right = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count);
     auto *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
