@@ -96,10 +96,17 @@ impl Stream {
     }
 
     fn receive(&mut self, mut data: &mut [u8], mut allow_idle: bool) -> Result<()> {
+        // Flush even when a previous receive still has buffered response bytes.
+        if self.received != self.consumed {
+            self.submit()?;
+        }
         while !data.is_empty() {
             if self.received == self.consumed {
                 self.qp
                     .post_standing_recv(RECV_WR, &self.rx_mr, 0..WINDOW, STREAM_TAG)?;
+                // Arm the reply buffer before waiting for the request send completion.
+                // TX completion polling drives the RX queue as well.
+                self.submit()?;
                 let completion = if allow_idle {
                     // The daemon starts its transfer deadline when this receive matches.
                     let start = Instant::now();
@@ -422,7 +429,6 @@ unsafe fn receive_raw(
             return Err(Error::InvalidArg("receive range"));
         }
         txn.use_stream(|stream| {
-            stream.submit()?;
             // SAFETY: the caller retains exclusive access over this writable range.
             stream.receive(
                 unsafe { std::slice::from_raw_parts_mut(data, len) },
