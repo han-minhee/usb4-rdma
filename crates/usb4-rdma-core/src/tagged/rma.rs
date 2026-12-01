@@ -1,11 +1,11 @@
 use super::{
     endpoint::{ACCESS, Buffer, Completion},
-    wire::{EAGER_LIMIT, Header, Kind, invalid},
+    wire::{EAGER_LIMIT, Header, Kind, USB_BULK_CHUNK, invalid},
 };
 use crate::host_memory::HostMemory;
 use std::io;
 
-const CHUNK: usize = EAGER_LIMIT - 8;
+pub const RMA_MAX_CHUNK: usize = USB_BULK_CHUNK / 2; // 4 MiB per RMA frame over bulk slots
 
 #[derive(Clone, Copy)]
 pub struct Request {
@@ -22,6 +22,7 @@ pub(crate) struct Job {
     pub peer: usize,
     request: Request,
     cursor: usize,
+    active_len: usize,
     in_flight: bool,
 }
 
@@ -32,20 +33,28 @@ impl Job {
             peer,
             request,
             cursor: 0,
+            active_len: 0,
             in_flight: false,
         }
     }
 
-    fn chunk(&self) -> usize {
-        (self.request.buffer.len - self.cursor).min(CHUNK)
+    pub fn next_is_bulk(&self, max_chunk: usize) -> bool {
+        self.request.write
+            && 8 + (self.request.buffer.len - self.cursor).min(max_chunk) > EAGER_LIMIT
     }
 
-    pub fn prepare(&mut self, slab: &mut [u8; EAGER_LIMIT]) -> Option<Header> {
+    pub fn prepare(&mut self, slab: &mut Vec<u8>, max_chunk: usize) -> Option<Header> {
         if self.in_flight {
             return None;
         }
+        let limit = max_chunk.clamp(1, RMA_MAX_CHUNK - 8);
+        let len = (self.request.buffer.len - self.cursor).min(limit);
+        let need = if self.request.write { 8 + len } else { 16 };
+        if slab.len() < need {
+            slab.resize(need, 0);
+        }
         self.in_flight = true;
-        let len = self.chunk();
+        self.active_len = len;
         let offset = self.request.offset + self.cursor as u64;
         slab[..8].copy_from_slice(&offset.to_le_bytes());
         let (kind, body) = if self.request.write {
@@ -69,7 +78,7 @@ impl Job {
             return Err(invalid());
         }
         self.in_flight = false;
-        let len = self.chunk();
+        let len = self.active_len;
         if header.value != 0 {
             if !body.is_empty() {
                 return Err(invalid());
@@ -106,7 +115,8 @@ pub(crate) fn target(
     memory: &mut HostMemory,
     header: Header,
     body: &[u8],
-    slab: &mut [u8; EAGER_LIMIT],
+    slab: &mut Vec<u8>,
+    max_chunk: usize,
 ) -> io::Result<Header> {
     let offset = u64::from_le_bytes(
         body.get(..8)
@@ -117,10 +127,13 @@ pub(crate) fn target(
     let (result, len) = match header.kind {
         Kind::RmaRead => {
             let len = u64::from_le_bytes(body[8..].try_into().map_err(|_| invalid())?);
-            if len > CHUNK as u64 {
+            if len > max_chunk as u64 {
                 return Err(invalid());
             }
             let len = len as usize;
+            if slab.len() < len {
+                slab.resize(len, 0);
+            }
             (memory.read(header.value, offset, &mut slab[..len]), len)
         }
         Kind::RmaWrite => (memory.write(header.value, offset, &body[8..]), 0),
