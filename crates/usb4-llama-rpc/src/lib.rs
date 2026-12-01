@@ -7,7 +7,7 @@ use std::{
     ptr,
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use usb4_rdma_core::{
     AccessFlags, CompletionQueue, Context, EndpointHandle, Error, Listener, OwnedMr, QueuePair,
@@ -16,8 +16,9 @@ use usb4_rdma_core::{
 
 pub const USB4_RPC_HANDLE_BYTES: usize = 20;
 const _: () = assert!(USB4_RPC_HANDLE_BYTES == EndpointHandle::SIZE);
-const WINDOW: usize = usb4_rdma_core::ipc::WINDOW;
+const WINDOW: usize = 8 * usb4_rdma_core::ipc::WINDOW;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_SPIN: Duration = Duration::from_micros(200);
 const IDLE_POLL: Duration = Duration::from_micros(200);
 const STREAM_TAG: u64 = 1;
 const SEND_WR: u64 = 1;
@@ -101,11 +102,30 @@ impl Stream {
                     .post_standing_recv(RECV_WR, &self.rx_mr, 0..WINDOW, STREAM_TAG)?;
                 let completion = if allow_idle {
                     // The daemon starts its transfer deadline when this receive matches.
+                    let start = Instant::now();
+                    let mut spins = 0u32;
+                    let mut elapsed = Duration::ZERO;
                     loop {
                         if let Some(completion) = self.rx.poll_one()? {
                             break completion;
                         }
-                        thread::sleep(IDLE_POLL);
+                        if elapsed < IDLE_SPIN {
+                            std::hint::spin_loop();
+                            spins = spins.wrapping_add(1);
+                            if (spins & 31) == 0 {
+                                elapsed = start.elapsed();
+                            }
+                        } else {
+                            let sleep_for = if elapsed < Duration::from_millis(2) {
+                                Duration::from_micros(10)
+                            } else if elapsed < Duration::from_millis(50) {
+                                Duration::from_micros(50)
+                            } else {
+                                IDLE_POLL
+                            };
+                            thread::sleep(sleep_for);
+                            elapsed = start.elapsed();
+                        }
                     }
                 } else {
                     self.rx.poll_blocking(TIMEOUT)?
