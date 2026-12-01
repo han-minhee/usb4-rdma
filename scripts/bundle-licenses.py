@@ -1,9 +1,13 @@
 """Collect release dependency licenses and the Rust library notices."""
 import argparse
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
+
+
+LICENSE_STEMS = {"LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"}
 
 
 def release_packages(metadata):
@@ -23,10 +27,9 @@ def release_packages(metadata):
 
 def license_files(package):
     directory = Path(package["manifest_path"]).parent
-    stems = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")
-    files = {path for path in directory.iterdir() if path.is_file()
-             and any(path.name.upper() == stem or path.name.upper().startswith(
-                 (f"{stem}-", f"{stem}_", f"{stem}.")) for stem in stems)}
+    files = {path for path in directory.iterdir()
+             if re.split(r"[-_.]", path.name.upper(), maxsplit=1)[0] in LICENSE_STEMS
+             and path.is_file()}
     if package["license_file"]:
         files.add(directory / package["license_file"])
     if not files:
