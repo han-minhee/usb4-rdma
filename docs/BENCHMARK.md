@@ -29,6 +29,20 @@ cc -O3 -std=c11 -Wall -Wextra -Werror benchmarks/stream-roofline.c -o stream-roo
 ./stream-roofline "$DEVICE" send "$READY" "$GO" 2048 262144
 ```
 
+### GGML RPC
+
+For the GGML RPC byte stream, use `benchmarks/rpc-stream.py` with each peer's
+local daemon socket and matching `libusb4_rpc.so`. Start the server with
+`--handle PATH`, copy its 20-byte handle to the client, and use identical
+`--cell BYTES,IDLE_MS` and `--rounds` values. Report checksum-verified RTT
+and bulk throughput together with both daemon counter deltas. For the
+two-window experiment, set `USB4_RPC_PIPELINE_SEND=1` on both processes.
+
+The first counterbalanced single-cable run on the readiness backend
+measured 7.08 Gbit/s with one send window and 7.12 Gbit/s with two at
+16 MiB plus 17 bytes. Every measured payload passed the peer checksum.
+The bonded run returned an I/O error opening the second stream device.
+
 ## 2. Open MPI and RCCL collectives
 
 ```sh
