@@ -207,18 +207,15 @@ fn main() -> anyhow::Result<()> {
                     )
                 })
                 .transpose()?;
-            let mut links = open_links(&c, node, backend, emulated_dir.as_deref(), sqpoll)?;
-            if threaded {
-                links = links
-                    .into_iter()
-                    .map(|l| {
-                        Ok(
-                            Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(l, spin_us)?)
-                                as Box<dyn StreamTransport>,
-                        )
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-            }
+            let links = open_links(
+                &c,
+                node,
+                backend,
+                emulated_dir.as_deref(),
+                sqpoll,
+                threaded,
+                spin_us,
+            )?;
             let fabric = usb4_rdma_core::Fabric::new(&c, node, links)?
                 .with_active_probe_interval(Duration::from_micros(active_probe_us));
             let server = usb4_rdma_core::ipc::Server::bind(
@@ -358,6 +355,8 @@ fn open_links(
     backend: Backend,
     dir: Option<&Path>,
     sqpoll: bool,
+    threaded: bool,
+    spin_us: u64,
 ) -> anyhow::Result<Vec<Box<dyn StreamTransport>>> {
     c.node(node)?;
     anyhow::ensure!(
@@ -406,35 +405,43 @@ fn open_links(
             let path = dir.join(format!("link-{}.sock", l.id));
             let stream =
                 usb4_sim::unix::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
-            if matches!(backend, Backend::EmulatedUring) {
-                #[cfg(feature = "uring")]
-                {
+            let mut transport: Box<dyn StreamTransport> =
+                if matches!(backend, Backend::EmulatedUring) {
+                    #[cfg(feature = "uring")]
+                    {
+                        let fd = std::os::fd::OwnedFd::from(stream);
+                        Box::new(
+                            usb4_stream_hal::uring::UringLink::from_file(
+                                std::fs::File::from(fd),
+                                caps,
+                                sqpoll,
+                            )?
+                            .with_receive_capacity(c.queue_depth * 2 + 8),
+                        )
+                    }
+                    #[cfg(not(feature = "uring"))]
+                    {
+                        anyhow::bail!("emulated-uring requires the uring feature");
+                    }
+                } else {
                     let fd = std::os::fd::OwnedFd::from(stream);
-                    out.push(Box::new(
-                        usb4_stream_hal::uring::UringLink::from_file(
-                            std::fs::File::from(fd),
-                            caps,
-                            sqpoll,
-                        )?
-                        .with_receive_capacity(c.queue_depth * 2 + 8),
-                    ));
-                }
-                #[cfg(not(feature = "uring"))]
-                {
-                    anyhow::bail!("emulated-uring requires the uring feature");
-                }
-            } else {
-                let fd = std::os::fd::OwnedFd::from(stream);
-                let file = usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
-                let raw = file.as_raw_fd();
-                let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
-                out.push(Box::new(
-                    StreamLink::new(io, caps)
-                        .with_raw_fd(raw)
-                        .with_tx_capacity(64)
-                        .with_receive_capacity(c.queue_depth * 2 + 8),
-                ));
+                    let file =
+                        usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
+                    let raw = file.as_raw_fd();
+                    let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
+                    Box::new(
+                        StreamLink::new(io, caps)
+                            .with_raw_fd(raw)
+                            .with_tx_capacity(64)
+                            .with_receive_capacity(c.queue_depth * 2 + 8),
+                    )
+                };
+            if threaded {
+                transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
+                    transport, spin_us,
+                )?);
             }
+            out.push(transport);
         } else {
             let device = native_device(Path::new(endpoint), Path::new("/dev"), backend)?;
             if matches!(backend, Backend::Uring) {
@@ -444,12 +451,28 @@ fn open_links(
                         .with_context(|| {
                             format!("open USB4STREAM device {} with io_uring", device.display())
                         })?;
-                    out.push(Box::new(link.with_receive_capacity(c.queue_depth * 2 + 8)));
+                    let mut transport: Box<dyn StreamTransport> =
+                        Box::new(link.with_receive_capacity(c.queue_depth * 2 + 8));
+                    if threaded {
+                        transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
+                            transport, spin_us,
+                        )?);
+                    }
+                    out.push(transport);
                 }
                 #[cfg(not(feature = "uring"))]
                 {
                     anyhow::bail!("uring backend requires the uring feature");
                 }
+            } else if threaded {
+                let file = usb4_stream_hal::stream::open_device(&device)
+                    .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
+                let poll_ready = matches!(backend, Backend::Usb4);
+                out.push(Box::new(
+                    usb4_stream_hal::threaded::ThreadedLink::spawn_stream(
+                        file, caps, spin_us, poll_ready,
+                    )?,
+                ));
             } else {
                 let link = if matches!(backend, Backend::Usb4BusyPoll) {
                     let file = usb4_stream_hal::stream::open_device(&device)

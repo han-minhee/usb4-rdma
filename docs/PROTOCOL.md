@@ -10,7 +10,7 @@ Frames use little-endian fields, a **104-byte header**, and `0..=32768` bytes of
 | `4` | 2 | `version` | `2` |
 | `6` | 2 | `kind` | Frame type (`1..=17`) |
 | `8` | 4 | `length` | Payload bytes (`0..=32768`) |
-| `12` | 4 | `flags` | Bit 31: `FLAG_DIRECT`; Bit 0: `FLAG_WITH_IMM` |
+| `12` | 4 | `flags` | Bit 31: `FLAG_DIRECT`; Bit 0: `FLAG_WITH_IMM`; Bit 1: `FLAG_EAGER` (`Rts` inline `<= 16 KiB`) |
 | `16` / `20` | 4 / 4 | `source` / `destination` | Source and destination `NodeId` |
 | `24` | 4 | `hops` | Remaining hop limit (`1..=64`) |
 | `28` / `100` | 4 / 4 | `tag_low` / `tag_high` | 64-bit tag or immediate value |
@@ -24,7 +24,15 @@ Frames use little-endian fields, a **104-byte header**, and `0..=32768` bytes of
 
 ## Flow and liveness
 
-- **Control vs. data frames**: `Data (6)`, `RdmaWrite (14)`, and `RdmaReadResp (17)` consume per-hop receive credits and stripe across bonded links (`32 KiB` above `64 KiB`). Link/QP control frames (`Hello`, `HelloAck`, `Ping`, `Pong`, `Credit`, `Open`, `OpenAck`, `Close`, `Error`, `Rts`, `Grant`, `Ack`, `RdmaWriteAck`, `RdmaReadReq`) use reserved control queues.
+- **Control vs. data frames**: `Data (6)`, `RdmaWrite (14)`, and `RdmaReadResp (17)` consume per-hop receive credits and stripe (`> 32 KiB`) round-robin across host controllers. Link/QP control frames (`Hello`, `HelloAck`, `Ping`, `Pong`, `Credit`, `Open`, `OpenAck`, `Close`, `Error`, `Rts` including `FLAG_EAGER <= 16 KiB`, `Grant`, `Ack`, `RdmaWriteAck`, `RdmaReadReq`) use reserved control queues so small two-sided traffic does not head-of-line block behind bulk one-sided transfers.
+- **Two-sided `SEND`/`RECV`**: Messages `<= 16 KiB` travel inline on `Rts (FLAG_EAGER)` directly in 1 RTT (`Rts+FLAG_EAGER` -> `Ack`), strictly preserving per-QP FIFO matching order alongside larger `Rts`/`Grant`/`Data`/`Ack` transfers (with up to `4 x 1 MiB` pipelined windows for registered multi-window MRs).
 - **One-sided RDMA**: `RDMA_WRITE` / `RDMA_READ` stream bounded `<= 1 MiB` windows directly against daemon-validated `(connection, rkey, access, bounds)` without `Rts`/`Grant` round trips; invalid access returns `STATUS_REMOTE_ACCESS_ERR` for that work request alone.
 - **Ordered writes**: The target acknowledges each write window after validation and copying. The sender holds subsequent ordered work on that QP until every window is acknowledged. A failed write completes queued dependent work with an error. Windows already copied may remain visible.
 - **Fail-stop epochs**: Links exchange 64-bit incarnation nonces + SHA-256 topology digests (`Hello`/`HelloAck`) and monitor health via `Ping`/`Pong`. Any epoch/digest mismatch or link loss ends the epoch cleanly.
+
+## OFI / Libfabric tagged framing (`U4F4`)
+
+Over established `QueuePair` connections (`Transport::Usb`), `usb4-ofi-provider` layers a lightweight `32`-byte `U4F4` header over pre-registered `64 × 16 KiB` small slots and `2 × 8 MiB` bulk slots via `RDMA_WRITE_WITH_IMM` credit signaling:
+
+- **`Eager <= 16 KiB` & ack piggybacking**: Small messages inline into small slots and direct-match pre-posted receives; in-order eager completions piggyback cumulative `ack_eager` counts in header byte `28` (and bits `16..23` of `CREDIT_IMM_FLAG` immediates), eliminating separate `Done` round trips.
+- **Bulk RMA**: Large `RmaWrite` / `RmaResult` transfers (`> 16 KiB`, up to `4 MiB` per chunk) share the `8 MiB` bulk slot ring instead of capping at `16 KiB`.

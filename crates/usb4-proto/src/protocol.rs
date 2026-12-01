@@ -10,6 +10,8 @@ pub const MAGIC: [u8; 4] = *b"U4RD";
 
 pub const FLAG_DIRECT: u32 = 1 << 31;
 pub const FLAG_WITH_IMM: u32 = 1 << 0;
+pub const FLAG_EAGER: u32 = 1 << 1;
+pub const EAGER_INLINE_MAX: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -42,7 +44,12 @@ impl Kind {
     pub const fn may_have_payload(self) -> bool {
         matches!(
             self,
-            Self::Data | Self::RdmaWrite | Self::RdmaReadResp | Self::Hello | Self::HelloAck
+            Self::Rts
+                | Self::Data
+                | Self::RdmaWrite
+                | Self::RdmaReadResp
+                | Self::Hello
+                | Self::HelloAck
         )
     }
 }
@@ -95,6 +102,12 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    /// True for frames whose payload contributes to RDMA data payload byte counters.
+    pub const fn counts_data_bytes(&self) -> bool {
+        self.kind.is_data_plane()
+            || (matches!(self.kind, Kind::Rts) && (self.flags & FLAG_EAGER) != 0)
+    }
+
     pub fn control(kind: Kind, source: NodeId, destination: NodeId, epoch: u64) -> Self {
         Self {
             kind,
@@ -139,6 +152,15 @@ impl FrameHeader {
         }
         if !self.kind.may_have_payload() && self.length != 0 {
             return Err(Error::Protocol("control payload"));
+        }
+        if self.kind == Kind::Rts {
+            if (self.flags & FLAG_EAGER) != 0 {
+                if self.length as usize > EAGER_INLINE_MAX || self.length as u64 != self.total {
+                    return Err(Error::Protocol("eager rts length"));
+                }
+            } else if self.length != 0 {
+                return Err(Error::Protocol("control payload"));
+            }
         }
         Ok(())
     }
@@ -271,6 +293,19 @@ impl Packet {
         fill(&mut out[HEADER..n])?;
         let crc = crc32fast::hash(&out[..n]);
         put32(out, 96, crc);
+        Ok(n)
+    }
+
+    /// Encode header and write CRC32 in place over a caller-filled frame `frame[..HEADER + header.length]`.
+    pub fn encode_header_and_crc(frame: &mut [u8], header: &FrameHeader) -> Result<usize> {
+        header.validate()?;
+        let n = HEADER + header.length as usize;
+        if frame.len() < n {
+            return Err(Error::Protocol("output capacity"));
+        }
+        write_header(header, frame);
+        let crc = crc32fast::hash(&frame[..n]);
+        put32(frame, 96, crc);
         Ok(n)
     }
 
