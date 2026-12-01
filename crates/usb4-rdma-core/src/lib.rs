@@ -4,6 +4,7 @@
 compile_error!("usb4-rdma requires a Linux target");
 
 pub mod config;
+pub(crate) mod fast_hash;
 pub mod pool;
 pub mod rdma;
 

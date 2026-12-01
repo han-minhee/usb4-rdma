@@ -1,15 +1,18 @@
 mod two_sided;
 
+use crate::fast_hash::FastMap;
 use crate::ipc::*;
 use crate::mr_table::MrTable;
 use crate::{
     Error, Result,
-    protocol::{CHUNK, FLAG_DIRECT, FLAG_WITH_IMM, FrameHeader, Kind},
+    protocol::{
+        CHUNK, EAGER_INLINE_MAX, FLAG_DIRECT, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind,
+    },
     reassembly::mark_window_bitmap,
 };
 use crate::{Fabric, LinkFailure};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -89,6 +92,51 @@ struct ReadResponder {
     sent_zero: bool,
 }
 
+struct RtsEntry {
+    header: FrameHeader,
+    eager_data: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PipeSendWin {
+    offset: usize,
+    len: usize,
+    sent: usize,
+    active: bool,
+}
+
+struct PipeSendState {
+    next_grant_off: usize,
+    completed_bytes: usize,
+    windows: [PipeSendWin; 4],
+}
+
+impl PipeSendState {
+    fn new() -> Self {
+        Self {
+            next_grant_off: 0,
+            completed_bytes: 0,
+            windows: [PipeSendWin::default(); 4],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PipeRecvWin {
+    offset: usize,
+    len: usize,
+    received: usize,
+    bitmap: u32,
+    active: bool,
+}
+
+struct PipeRecvState {
+    total: usize,
+    granted_until: usize,
+    completed_bytes: usize,
+    windows: [PipeRecvWin; 4],
+}
+
 struct ServiceState {
     node: u32,
     epoch: u64,
@@ -98,16 +146,19 @@ struct ServiceState {
     mrs: MrTable,
     next: u64,
     listeners: BTreeMap<u64, usize>,
-    connections: HashMap<(u32, u64), Connection>,
+    connections: FastMap<(u32, u64), Connection>,
     opens: VecDeque<FrameHeader>,
-    rts: VecDeque<FrameHeader>,
-    grants: HashMap<(u32, u64, u64, u64), FrameHeader>,
-    acks: HashMap<(u32, u64, u64, u64), FrameHeader>,
-    rdma_write_acks: HashMap<(u32, u64, u64), FrameHeader>,
+    rts: VecDeque<RtsEntry>,
+    eager_free: Vec<Vec<u8>>,
+    pipe_sends: FastMap<(usize, usize), PipeSendState>,
+    pipe_recvs: FastMap<(usize, usize), PipeRecvState>,
+    grants: FastMap<(u32, u64, u64, u64), FrameHeader>,
+    acks: FastMap<(u32, u64, u64, u64), FrameHeader>,
+    rdma_write_acks: FastMap<(u32, u64, u64), FrameHeader>,
     rdma_errors: VecDeque<FrameHeader>,
-    recv_index: HashMap<(u32, u64, u64), (usize, usize)>,
-    read_index: HashMap<(u32, u64, u64), (usize, usize)>,
-    inbound_writes: HashMap<(u32, u64, u64), InboundRdmaWrite>,
+    recv_index: FastMap<(u32, u64, u64), (usize, usize)>,
+    read_index: FastMap<(u32, u64, u64), (usize, usize)>,
+    inbound_writes: FastMap<(u32, u64, u64), InboundRdmaWrite>,
     failed_inbound_writes: VecDeque<(u32, u64, u64)>,
     imm_notices: VecDeque<ImmNotice>,
     read_responders: VecDeque<ReadResponder>,
@@ -140,16 +191,22 @@ impl Service {
                 mrs: MrTable::new(max_mr_bytes),
                 next: 1,
                 listeners: BTreeMap::new(),
-                connections: HashMap::with_capacity(64),
+                connections: FastMap::with_capacity_and_hasher(64, Default::default()),
                 opens: VecDeque::with_capacity(LIMIT),
                 rts: VecDeque::with_capacity(LIMIT),
-                grants: HashMap::with_capacity(LIMIT),
-                acks: HashMap::with_capacity(LIMIT),
-                rdma_write_acks: HashMap::with_capacity(LIMIT),
+                eager_free: Vec::with_capacity(64),
+                pipe_sends: FastMap::with_capacity_and_hasher(64, Default::default()),
+                pipe_recvs: FastMap::with_capacity_and_hasher(64, Default::default()),
+                grants: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                acks: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                rdma_write_acks: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 rdma_errors: VecDeque::with_capacity(LIMIT),
-                recv_index: HashMap::with_capacity(LIMIT),
-                read_index: HashMap::with_capacity(LIMIT),
-                inbound_writes: HashMap::with_capacity(MAX_INBOUND_RDMA_WRITES),
+                recv_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                read_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                inbound_writes: FastMap::with_capacity_and_hasher(
+                    MAX_INBOUND_RDMA_WRITES,
+                    Default::default(),
+                ),
                 failed_inbound_writes: VecDeque::with_capacity(256),
                 imm_notices: VecDeque::with_capacity(LIMIT),
                 read_responders: VecDeque::with_capacity(MAX_READ_RESPONDERS),
@@ -197,9 +254,9 @@ impl Service {
         let link_fds = self.fabric.link_fds();
         let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(1 + link_fds.len() + 32);
         let mut ctrlfds: Vec<libc::pollfd> = Vec::with_capacity(1 + 32);
-        let mut tick_count: u32 = 0;
         let mut force_fd_check = true;
-        let mut last_expire = Instant::now();
+        let mut last_ctrl_poll = Instant::now();
+        let mut last_expire = last_ctrl_poll;
         let mut last_now = last_expire;
         let mut idle_spins: u32 = 0;
 
@@ -226,8 +283,11 @@ impl Service {
 
             let mut check_accept = false;
             let mut ctrl_mask: u32 = 0;
-            if force_fd_check || (tick_count & 0x3F) == 0 {
+            if force_fd_check
+                || last_now.saturating_duration_since(last_ctrl_poll) >= Duration::from_micros(500)
+            {
                 force_fd_check = false;
+                last_ctrl_poll = last_now;
                 ctrlfds.clear();
                 ctrlfds.push(libc::pollfd {
                     fd: self.state.server.raw_fd(),
@@ -256,10 +316,8 @@ impl Service {
                     }
                 }
             }
-            tick_count = tick_count.wrapping_add(1);
 
-            let now = if force_fd_check || check_accept || ctrl_mask != 0 || (idle_spins & 15) == 0
-            {
+            let now = if check_accept || ctrl_mask != 0 || (idle_spins & 15) == 0 {
                 let t = Instant::now();
                 last_now = t;
                 t
@@ -301,11 +359,37 @@ impl Service {
                     for &ci in &self.state.active_clients {
                         if let Some(c) = self.state.clients[ci].as_ref() {
                             pollfds.push(libc::pollfd {
+                                fd: c.ipc.wake_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            });
+                            c.ipc.set_daemon_sleeping(true);
+                        }
+                    }
+                    let ctrl_start = pollfds.len();
+                    for &ci in &self.state.active_clients {
+                        if let Some(c) = self.state.clients[ci].as_ref() {
+                            pollfds.push(libc::pollfd {
                                 fd: c.ipc.raw_fd(),
                                 events: libc::POLLIN,
                                 revents: 0,
                             });
                         }
+                    }
+                    let client_posted = self.state.active_clients.iter().any(|&ci| {
+                        self.state.clients[ci]
+                            .as_ref()
+                            .is_some_and(|c| c.ipc.has_doorbell())
+                    });
+                    if client_posted {
+                        for &ci in &self.state.active_clients {
+                            if let Some(c) = self.state.clients[ci].as_ref() {
+                                c.ipc.set_daemon_sleeping(false);
+                            }
+                        }
+                        active = Instant::now();
+                        last_now = active;
+                        continue;
                     }
                     let ts = libc::timespec {
                         tv_sec: 0,
@@ -322,9 +406,20 @@ impl Service {
                         )
                     };
                     self.fabric.set_consumer_sleeping(false);
+                    for &ci in &self.state.active_clients {
+                        if let Some(c) = self.state.clients[ci].as_ref() {
+                            c.ipc.set_daemon_sleeping(false);
+                            c.ipc.drain_wake();
+                        }
+                    }
                     if ready > 0 {
                         active = Instant::now();
-                        force_fd_check = true;
+                        last_now = active;
+                        if pollfds[0].revents != 0
+                            || pollfds[ctrl_start..].iter().any(|p| p.revents != 0)
+                        {
+                            force_fd_check = true;
+                        }
                     }
                 }
                 Err(error) => return self.fail(error, report_failure),
@@ -357,6 +452,9 @@ impl Service {
             self.fabric
                 .poll_and_deliver_at(now, |h, payload| state.incoming_raw(h, payload, now))?
         };
+        if !self.state.outgoing.is_empty() {
+            progress |= Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?;
+        }
 
         if check_accept && let Some(ipc) = self.state.server.accept()? {
             if let Some(i) = self.state.clients.iter().position(Option::is_none) {
@@ -597,7 +695,9 @@ impl Service {
                     count += 1;
                 }
             }
-            order[..count].sort_unstable_by_key(|&(key, _)| key);
+            if count > 1 {
+                order[..count].sort_unstable_by_key(|&(key, _)| key);
+            }
             for &(_, si) in &order[..count] {
                 let Some(job) = self.state.clients[ci].as_ref().and_then(|c| c.jobs[si]) else {
                     continue;
@@ -619,27 +719,36 @@ impl Service {
             }
         }
 
+        progress |= Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?;
+
+        self.fabric.flush_tx()?;
+
+        Ok(progress)
+    }
+
+    fn flush_outgoing(
+        fabric: &mut Fabric,
+        outgoing: &mut VecDeque<FrameHeader>,
+        now: Instant,
+    ) -> Result<bool> {
+        if outgoing.is_empty() {
+            return Ok(false);
+        }
+        let mut progress = false;
         let mut blocked = [0; 64];
         let mut blocked_count = 0;
-        for _ in 0..self.state.outgoing.len() {
-            let h = self
-                .state
-                .outgoing
-                .pop_front()
-                .expect("bounded queue iteration");
+        for _ in 0..outgoing.len() {
+            let h = outgoing.pop_front().expect("bounded queue iteration");
             if blocked[..blocked_count].contains(&h.destination) {
-                self.state.outgoing.push_back(h);
-            } else if self.fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
+                outgoing.push_back(h);
+            } else if fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
                 progress = true;
             } else {
                 blocked[blocked_count] = h.destination;
                 blocked_count += 1;
-                self.state.outgoing.push_back(h);
+                outgoing.push_back(h);
             }
         }
-
-        self.fabric.flush_tx()?;
-
         Ok(progress)
     }
 }
@@ -688,9 +797,7 @@ impl ServiceState {
                     h.remote_offset = resp.remote_offset;
                     h.offset = 0;
                     h.total = 0;
-                    if fabric.can_send_data(&h)?
-                        && fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))?
-                    {
+                    if fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
                         resp.sent_zero = true;
                         progress = true;
                     }
@@ -710,9 +817,6 @@ impl ServiceState {
                     h.remote_offset = resp.remote_offset;
                     h.offset = resp.sent as u64;
                     h.total = resp.total as u64;
-                    if !fabric.can_send_data(&h)? {
-                        break;
-                    }
                     let read_off = resp.remote_offset + resp.sent as u64;
                     let mrs = &self.mrs;
                     let mut fill = |out: &mut [u8]| {
@@ -784,11 +888,13 @@ impl ServiceState {
     }
 
     fn complete(&mut self, ci: usize, si: usize, mut d: Descriptor, status: i32) -> Result<()> {
+        self.pipe_sends.remove(&(ci, si));
+        self.pipe_recvs.remove(&(ci, si));
         if let Some(j) = self.clients[ci].as_ref().unwrap().jobs[si] {
             if j.mr_pinned {
                 self.finish_mr_operation(ci, d.local_mr_id);
             }
-            if j.d.op == OP_RECV && j.phase == 1 {
+            if j.d.op == OP_RECV && matches!(j.phase, 1 | 3) {
                 self.recv_index
                     .remove(&(j.d.peer, j.d.connection, j.d.request));
             } else if j.d.op == OP_RDMA_READ && j.phase == 1 {
@@ -801,6 +907,108 @@ impl ServiceState {
         c.ipc
             .publish(si, d, &[], if status == 0 { COMPLETE } else { FAILED })?;
         c.set_job(si, None);
+        Ok(())
+    }
+
+    fn push_rts(&mut self, header: FrameHeader, eager: Option<&[u8]>) -> Result<()> {
+        if self.rts.len() == LIMIT {
+            return Err(Error::Exhausted);
+        }
+        let eager_data = if let Some(bytes) = eager {
+            let mut buf = self
+                .eager_free
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(EAGER_INLINE_MAX));
+            buf.clear();
+            buf.extend_from_slice(bytes);
+            Some(buf)
+        } else {
+            None
+        };
+        self.rts.push_back(RtsEntry { header, eager_data });
+        Ok(())
+    }
+
+    pub(super) fn release_eager(&mut self, eager: Option<Vec<u8>>) {
+        if let Some(mut buf) = eager {
+            buf.clear();
+            if self.eager_free.len() < LIMIT {
+                self.eager_free.push(buf);
+            }
+        }
+    }
+
+    fn incoming_pipe_data(
+        &mut self,
+        ci: usize,
+        si: usize,
+        mut j: Job,
+        h: FrameHeader,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<()> {
+        let key = (h.source, h.connection, h.request);
+        let Some(ps) = self.pipe_recvs.get_mut(&(ci, si)) else {
+            return Err(Error::Protocol("missing pipelined receive state"));
+        };
+        if h.total != ps.total as u64 {
+            return Err(Error::Protocol("receive total"));
+        }
+        let mut completed_window = None;
+        let mut matched = false;
+        for (w_idx, w) in ps.windows.iter_mut().enumerate() {
+            if w.active && h.offset >= w.offset as u64 && h.offset < (w.offset + w.len) as u64 {
+                let off_in_win = (h.offset - w.offset as u64) as usize;
+                w.bitmap = mark_window_bitmap(w.len, off_in_win, h.length as usize, w.bitmap)?;
+                self.mrs
+                    .write_local(ci, j.d.local_mr_id, j.d.local_offset + h.offset, data)?;
+                w.received += h.length as usize;
+                if w.received == w.len {
+                    completed_window = Some((w_idx, w.offset, w.len));
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(Error::Protocol("pipelined data outside granted window"));
+        }
+        if let Some((w_idx, win_off, win_len)) = completed_window {
+            let mut ack = self.header(Kind::Ack, j.d);
+            ack.offset = win_off as u64;
+            ack.aux = win_len as u64;
+            Self::push(&mut self.outgoing, ack)?;
+
+            let ps = self.pipe_recvs.get_mut(&(ci, si)).unwrap();
+            ps.completed_bytes += win_len;
+            ps.windows[w_idx].active = false;
+            if ps.granted_until < ps.total {
+                let next_off = ps.granted_until;
+                let next_len = WINDOW.min(ps.total - next_off);
+                ps.windows[w_idx] = PipeRecvWin {
+                    offset: next_off,
+                    len: next_len,
+                    received: 0,
+                    bitmap: 0,
+                    active: true,
+                };
+                ps.granted_until += next_len;
+                let mut grant = self.header(Kind::Grant, j.d);
+                grant.offset = next_off as u64;
+                grant.aux = next_len as u64;
+                Self::push(&mut self.outgoing, grant)?;
+            }
+        }
+        let done = self.pipe_recvs.get(&(ci, si)).unwrap().completed_bytes == j.d.total as usize;
+        j.started = now;
+        self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+        if done {
+            self.pipe_recvs.remove(&(ci, si));
+            self.recv_index.remove(&key);
+            j.d.offset = j.d.total;
+            j.d.length = 0;
+            self.complete(ci, si, j.d, STATUS_OK)?;
+        }
         Ok(())
     }
 
@@ -843,7 +1051,17 @@ impl ServiceState {
             }
             Kind::Rts => {
                 if self.connections.contains_key(&(h.source, h.connection)) {
-                    Self::push(&mut self.rts, h)?;
+                    if (h.flags & FLAG_EAGER) != 0 {
+                        if data.len() != h.length as usize
+                            || h.total != data.len() as u64
+                            || data.len() > EAGER_INLINE_MAX
+                        {
+                            return Err(Error::Protocol("eager rts length"));
+                        }
+                        self.push_rts(h, Some(data))?;
+                    } else {
+                        self.push_rts(h, None)?;
+                    }
                 }
             }
             Kind::Grant => {
@@ -873,13 +1091,14 @@ impl ServiceState {
                 let found = self.recv_index.get(&key).copied().and_then(|(ci, si)| {
                     let j = self.clients[ci].as_ref()?.jobs[si]?;
                     if j.d.op == OP_RECV
-                        && j.phase == 1
+                        && matches!(j.phase, 1 | 3)
                         && j.d.peer == h.source
                         && j.d.connection == h.connection
                         && j.d.request == h.request
-                        && h.offset >= j.d.offset
-                        && h.offset - j.d.offset
-                            < (j.limit as u64).min(j.d.total - j.d.offset).max(1)
+                        && (j.phase == 3
+                            || (h.offset >= j.d.offset
+                                && h.offset - j.d.offset
+                                    < (j.limit as u64).min(j.d.total - j.d.offset).max(1)))
                     {
                         Some((ci, si, j))
                     } else {
@@ -887,6 +1106,9 @@ impl ServiceState {
                     }
                 });
                 let (ci, si, mut j) = found.ok_or(Error::Protocol("data without receive grant"))?;
+                if j.phase == 3 {
+                    return self.incoming_pipe_data(ci, si, j, h, data, now);
+                }
                 let window = j.limit.min((j.d.total - j.d.offset) as usize);
                 let offset = (h.offset - j.d.offset) as usize;
                 if h.total != j.d.total {
@@ -1271,9 +1493,9 @@ impl ServiceState {
                 }
                 let mut reply = d;
                 let has_rts = self.rts.iter().any(|h| {
-                    h.source == d.peer
-                        && h.connection == d.connection
-                        && h.tag_or_imm == d.tag_or_imm
+                    h.header.source == d.peer
+                        && h.header.connection == d.connection
+                        && h.header.tag_or_imm == d.tag_or_imm
                 });
                 let has_imm = self
                     .imm_notices
@@ -1320,9 +1542,6 @@ impl ServiceState {
                         h.aux = d.listener; // carries full multi-window op byte length for WITH_IMM
                         if d.flags & FLAG_IPC_WITH_IMM != 0 {
                             h.flags |= FLAG_WITH_IMM;
-                        }
-                        if !fabric.can_send_data(&h)? {
-                            break;
                         }
                         let sent = if d.local_mr_id != 0 {
                             let read_off = d.local_offset + j.progress as u64;
@@ -1451,8 +1670,19 @@ impl ServiceState {
     }
 
     fn purge_connection(&mut self, peer: u32, connection: u64) {
-        for q in [&mut self.opens, &mut self.rts, &mut self.rdma_errors] {
+        for q in [&mut self.opens, &mut self.rdma_errors] {
             q.retain(|h| h.source != peer || h.connection != connection);
+        }
+        let mut rts_idx = 0;
+        while rts_idx < self.rts.len() {
+            if self.rts[rts_idx].header.source == peer
+                && self.rts[rts_idx].header.connection == connection
+            {
+                let removed = self.rts.remove(rts_idx).unwrap();
+                self.release_eager(removed.eager_data);
+            } else {
+                rts_idx += 1;
+            }
         }
         self.grants
             .retain(|&(p, c, _, _), _| p != peer || c != connection);
@@ -1493,6 +1723,8 @@ impl ServiceState {
             .retain(|h| self.listeners.get(&h.aux) != Some(&ci));
         self.listeners.retain(|_, owner| *owner != ci);
         self.read_responders.retain(|r| r.target_client != ci);
+        self.pipe_sends.retain(|&(c, _), _| c != ci);
+        self.pipe_recvs.retain(|&(c, _), _| c != ci);
         self.recv_index.retain(|_, &mut (c, _)| c != ci);
         self.read_index.retain(|_, &mut (c, _)| c != ci);
         self.mrs.drop_client(ci);
