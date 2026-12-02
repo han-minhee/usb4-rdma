@@ -1,7 +1,7 @@
 //! Virtual queue pairs, protected memory, and multi-rail progress over USB4 streams.
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-compile_error!("usb4-rdma requires Linux or Windows on this experimental branch");
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+compile_error!("usb4-rdma requires Linux, Windows, or macOS");
 
 pub mod config;
 pub(crate) mod fast_hash;

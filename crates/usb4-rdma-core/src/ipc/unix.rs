@@ -62,6 +62,7 @@ unsafe impl Send for Mapping {}
 
 impl Mapping {
     fn new() -> Result<Self> {
+        #[cfg(target_os = "linux")]
         let fd = {
             // SAFETY: static C string is NUL terminated; returned FD is newly owned.
             let raw = unsafe {
@@ -76,10 +77,13 @@ impl Mapping {
             // SAFETY: raw is a valid newly created FD with no other Rust owner.
             unsafe { OwnedFd::from_raw_fd(raw) }
         };
+        #[cfg(target_os = "macos")]
+        let fd = super::mr::create_anonymous_shm_fd("u4rd-ipc-v2")?;
         // SAFETY: FD is live; length is a bounded positive off_t.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), MAP_BYTES as libc::off_t) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        #[cfg(target_os = "linux")]
         // SAFETY: seals prohibit resizing and seal changes while keeping shared writes enabled.
         if unsafe {
             libc::fcntl(
@@ -801,33 +805,51 @@ impl Server {
     }
 
     fn accept_client(&self, socket: UnixStream) -> Result<ServerClient> {
-        // SAFETY: cred is a POD struct zero-initialized before getsockopt.
-        let mut cred: libc::ucred = unsafe { zeroed() };
-        let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: live socket FD, correctly sized SO_PEERCRED output buffer.
-        let rc = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut length,
-            )
-        };
-        // SAFETY: geteuid takes no arguments and has no memory effects.
-        if rc != 0 || cred.uid != unsafe { libc::geteuid() } {
-            return Err(Error::Protocol("IPC peer UID"));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: cred is a POD struct zero-initialized before getsockopt.
+            let mut cred: libc::ucred = unsafe { zeroed() };
+            let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: live socket FD, correctly sized SO_PEERCRED output buffer.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut length,
+                )
+            };
+            // SAFETY: geteuid takes no arguments and has no memory effects.
+            if rc != 0 || cred.uid != unsafe { libc::geteuid() } {
+                return Err(Error::Protocol("IPC peer UID"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut uid: libc::uid_t = 0;
+            let mut gid: libc::gid_t = 0;
+            // SAFETY: `socket` is a live connected Unix stream and `uid`/`gid` are valid stack outputs.
+            let rc = unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) };
+            // SAFETY: geteuid takes no arguments and has no memory effects.
+            if rc != 0 || uid != unsafe { libc::geteuid() } {
+                return Err(Error::Protocol("IPC peer UID"));
+            }
         }
         socket.set_write_timeout(Some(Duration::from_secs(3)))?;
         let map = Mapping::new()?;
-        let wake_fd = create_wake_eventfd()?;
+        let (wake_fd, client_wake_fd) = create_wake_channel()?;
         let mut welcome = self.welcome;
         welcome.client = self.next.fetch_add(1, Ordering::Relaxed);
         if welcome.client > u32::MAX as u64 {
             return Err(Error::Exhausted);
         }
         let b = welcome_bytes(welcome);
-        send_bytes_with_two_fds(&socket, &b, [map._fd.as_raw_fd(), wake_fd.as_raw_fd()])?;
+        send_bytes_with_two_fds(
+            &socket,
+            &b,
+            [map._fd.as_raw_fd(), client_wake_fd.as_raw_fd()],
+        )?;
         socket.set_nonblocking(true)?;
         Ok(ServerClient {
             map,
@@ -839,26 +861,78 @@ impl Server {
     }
 }
 
-fn create_wake_eventfd() -> Result<OwnedFd> {
+#[cfg(target_os = "linux")]
+fn create_wake_channel() -> Result<(OwnedFd, OwnedFd)> {
     // SAFETY: valid eventfd arguments; returns a newly owned FD if non-negative.
     let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     if raw < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // SAFETY: raw is a valid newly allocated file descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    // SAFETY: dup creates an independent owned FD for the same eventfd object.
+    let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        // SAFETY: `raw` is a valid newly created FD.
+        unsafe { libc::close(raw) };
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: both `raw` and `dup` are valid distinct owned file descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(raw), OwnedFd::from_raw_fd(dup)) })
+}
+
+#[cfg(target_os = "macos")]
+fn create_wake_channel() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a writable 2-element array for `libc::pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `fds[0]` and `fds[1]` are newly opened pipe descriptors owned once here.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is the write end of the new pipe.
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
+        // SAFETY: `fd` is a live owned pipe descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            // SAFETY: setting O_NONBLOCK and FD_CLOEXEC on live owned pipe descriptor.
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            // SAFETY: setting FD_CLOEXEC on live owned pipe descriptor.
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok((read_end, write_end))
 }
 
 fn wake_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: val is initialized 8-byte buffer written to a live eventfd.
-    let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
+    #[cfg(target_os = "linux")]
+    {
+        let val: u64 = 1;
+        // SAFETY: val is initialized 8-byte buffer written to a live eventfd.
+        let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let val: u8 = 1;
+        // SAFETY: `val` is a 1-byte buffer written to a nonblocking wake pipe.
+        let _ = unsafe { libc::write(fd, (&val as *const u8).cast(), 1) };
+    }
 }
 
 fn drain_eventfd(fd: RawFd) {
-    let mut val: u64 = 0;
-    // SAFETY: val is an 8-byte stack buffer read from a nonblocking eventfd.
-    let _ = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), 8) };
+    #[cfg(target_os = "linux")]
+    {
+        let mut val: u64 = 0;
+        // SAFETY: val is an 8-byte stack buffer read from a nonblocking eventfd.
+        let _ = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), 8) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` is stack storage drained from a nonblocking wake pipe.
+        while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
 }
 
 fn welcome_bytes(w: Welcome) -> [u8; 64] {
