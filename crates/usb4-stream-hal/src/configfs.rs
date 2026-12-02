@@ -144,6 +144,7 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
     Ok(out)
 }
 
+#[cfg(unix)]
 pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
     let services = discover(sysfs)?;
     let mut streams = Vec::new();
@@ -211,6 +212,13 @@ pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
                 .into(),
         ],
     })
+}
+
+#[cfg(not(unix))]
+pub fn doctor(_sysfs: &Path, _configfs: &Path) -> Result<Doctor> {
+    Err(Error::Config(
+        "USB4STREAM diagnostics require sysfs and ConfigFS".into(),
+    ))
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -1,12 +1,14 @@
 //! Multiprocess end-to-end RDMA integration tests over emulated USB4 links.
 
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::{net::UnixStream, process::CommandExt},
+};
 use std::{
     fs,
-    io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -20,6 +22,7 @@ struct TestCluster {
     dir: PathBuf,
     children: Vec<Child>,
     sockets: Vec<PathBuf>,
+    #[cfg(unix)]
     controls: Vec<UnixStream>,
 }
 
@@ -42,6 +45,7 @@ impl TestCluster {
             dir,
             children: Vec::new(),
             sockets: Vec::new(),
+            #[cfg(unix)]
             controls: Vec::new(),
         };
         for &node in node_ids {
@@ -63,6 +67,7 @@ impl TestCluster {
                 ])
                 .stderr(Stdio::null())
                 .stdout(Stdio::null());
+            #[cfg(unix)]
             if controlled_stop {
                 const CHILD_FD: i32 = 198;
                 let (owner, control) = UnixStream::pair().unwrap();
@@ -88,6 +93,13 @@ impl TestCluster {
                     .push(command.spawn().expect("spawn controlled daemon"));
                 cluster.controls.push(owner);
             } else {
+                cluster
+                    .children
+                    .push(command.spawn().expect("spawn usb4-rdma-ctl"));
+            }
+            #[cfg(not(unix))]
+            {
+                assert!(!controlled_stop, "controlled_stop requires Unix");
                 cluster
                     .children
                     .push(command.spawn().expect("spawn usb4-rdma-ctl"));
@@ -156,6 +168,7 @@ controller_b = "c0"
 speed_mbps = 40000
 "#;
 
+#[cfg(unix)]
 #[test]
 fn coordinated_bond_stop_keeps_the_second_peer_alive_until_released() {
     let cluster_toml = format!(

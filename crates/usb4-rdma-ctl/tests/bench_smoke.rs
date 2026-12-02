@@ -10,8 +10,7 @@ use std::{
 use usb4_rdma_core::Context;
 
 fn find_daemon_bin() -> PathBuf {
-    let bench = PathBuf::from(env!("CARGO_BIN_EXE_usb4-rdma-ctl"));
-    let daemon = bench.parent().unwrap().join("usb4-rdma-ctl");
+    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_usb4-rdma-ctl"));
     assert!(
         daemon.exists(),
         "build usb4-rdma-ctl before running bench smoke test"

@@ -2,6 +2,7 @@ mod bench;
 mod lifecycle;
 mod raw;
 
+#[cfg(unix)]
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
@@ -9,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 use usb4_rdma_core::{Service, config::Cluster};
-use usb4_stream_hal::{
-    LinkCapabilities, StreamTransport, TransportKind, configfs, stream::StreamLink,
-};
+#[cfg(unix)]
+use usb4_stream_hal::configfs;
+use usb4_stream_hal::{LinkCapabilities, StreamTransport, TransportKind, stream::StreamLink};
 
 #[derive(Parser)]
 #[command(
@@ -27,6 +28,7 @@ struct Cli {
 enum Backend {
     Usb4,
     Usb4BusyPoll,
+    Ndv2,
     Emulated,
     EmulatedUring,
     Uring,
@@ -74,7 +76,8 @@ enum Command {
         node: u32,
         #[arg(long)]
         socket: PathBuf,
-        #[arg(long, value_enum, default_value = "uring")]
+        #[cfg_attr(target_os = "linux", arg(long, value_enum, default_value = "uring"))]
+        #[cfg_attr(windows, arg(long, value_enum, default_value = "ndv2"))]
         backend: Backend,
         #[arg(long)]
         emulated_dir: Option<PathBuf>,
@@ -93,9 +96,11 @@ enum Command {
         #[arg(long, action = clap::ArgAction::Set)]
         threaded: Option<bool>,
         /// Wait for a coordinated stop on an inherited Unix stream descriptor.
+        #[cfg(unix)]
         #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
         shutdown_fd: Option<i32>,
         /// Time allowed for the entire stop exchange (default 5000 ms).
+        #[cfg(unix)]
         #[arg(long, requires = "shutdown_fd", value_parser = clap::value_parser!(u64).range(1..=30000))]
         shutdown_timeout_ms: Option<u64>,
     },
@@ -116,24 +121,34 @@ fn main() -> anyhow::Result<()> {
             configfs,
             require_40g,
         } => {
-            let report = configfs::doctor(&sysfs, &configfs)?;
-            let two_lane_40g = report.links.iter().any(|link| {
-                link.rx_lanes == Some(2)
-                    && link.tx_lanes == Some(2)
-                    && link.rx_gbps_per_lane == Some(20.0)
-                    && link.tx_gbps_per_lane == Some(20.0)
-            });
-            let mut value = serde_json::to_value(report)?;
-            value["two_lane_40g"] = two_lane_40g.into();
-            value["thunderbolt_net"] = serde_json::json!({
-                "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
-                "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
-            });
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            anyhow::ensure!(
-                !require_40g || two_lane_40g,
-                "no bidirectional 20 Gbit/s × 2 link observed"
-            );
+            #[cfg(windows)]
+            {
+                let _ = (sysfs, configfs, require_40g);
+                let report = usb4_stream_hal::windows_doctor::doctor();
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
+                let report = configfs::doctor(&sysfs, &configfs)?;
+                let two_lane_40g = report.links.iter().any(|link| {
+                    link.rx_lanes == Some(2)
+                        && link.tx_lanes == Some(2)
+                        && link.rx_gbps_per_lane == Some(20.0)
+                        && link.tx_gbps_per_lane == Some(20.0)
+                });
+                let mut value = serde_json::to_value(report)?;
+                value["two_lane_40g"] = two_lane_40g.into();
+                value["thunderbolt_net"] = serde_json::json!({
+                    "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
+                    "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                anyhow::ensure!(
+                    !require_40g || two_lane_40g,
+                    "no bidirectional 20 Gbit/s × 2 link observed"
+                );
+            }
         }
         Command::Init {
             service,
@@ -146,29 +161,63 @@ fn main() -> anyhow::Result<()> {
             apply,
             configfs,
         } => {
-            let p = configfs::Provision {
-                service,
-                name,
-                in_hopid,
-                out_hopid,
-                ring_size,
-                throttling_ns,
-            };
-            p.validate()?;
-            if busy_poll {
-                let mut report = serde_json::to_value(&p)?;
-                report["busy_poll"] = true.into();
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&p)?);
-            }
-            if apply {
-                println!(
-                    "device={}",
-                    p.apply_with_busy_poll(&configfs, busy_poll)?.display()
+            #[cfg(windows)]
+            {
+                let _ = (
+                    service,
+                    name,
+                    in_hopid,
+                    out_hopid,
+                    ring_size,
+                    throttling_ns,
+                    busy_poll,
+                    configfs,
                 );
-            } else {
-                println!("preview only; pass --apply to provision host USB4STREAM endpoints");
+                anyhow::ensure!(
+                    !apply,
+                    "Linux ConfigFS USB4STREAM provisioning is not used on Windows; enable Usb4HostRouter EnableInterDomainRdma=1 and register ndprov.dll with ndprov_install.exe"
+                );
+                let guidance = serde_json::json!({
+                    "platform": "windows",
+                    "stack": "microsoft/windows-usb4-rdma (NetworkDirect SPI v2)",
+                    "registry": {
+                        "path": r"HKLM\SYSTEM\CurrentControlSet\Services\Usb4HostRouter\Parameters",
+                        "value": "EnableInterDomainRdma",
+                        "type": "REG_DWORD",
+                        "data": 1
+                    },
+                    "provider": "ndprov_install.exe install ndprov.dll",
+                    "endpoint_format": "nd://<ipv4>:<port>",
+                });
+                println!("{}", serde_json::to_string_pretty(&guidance)?);
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
+                let p = configfs::Provision {
+                    service,
+                    name,
+                    in_hopid,
+                    out_hopid,
+                    ring_size,
+                    throttling_ns,
+                };
+                p.validate()?;
+                if busy_poll {
+                    let mut report = serde_json::to_value(&p)?;
+                    report["busy_poll"] = true.into();
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&p)?);
+                }
+                if apply {
+                    println!(
+                        "device={}",
+                        p.apply_with_busy_poll(&configfs, busy_poll)?.display()
+                    );
+                } else {
+                    println!("preview only; pass --apply to provision host USB4STREAM endpoints");
+                }
             }
         }
         Command::Serve {
@@ -182,12 +231,15 @@ fn main() -> anyhow::Result<()> {
             spin_us,
             active_probe_us,
             threaded,
+            #[cfg(unix)]
             shutdown_fd,
+            #[cfg(unix)]
             shutdown_timeout_ms,
         } => {
             let (default_spin_us, default_probe_us) = match backend {
                 Backend::Usb4 => (200, 100),
                 Backend::Usb4BusyPoll => (500, 50),
+                Backend::Ndv2 => (200, 100),
                 _ => (0, 1000),
             };
             let spin_us = spin_us.unwrap_or(default_spin_us);
@@ -196,6 +248,7 @@ fn main() -> anyhow::Result<()> {
                 threaded.unwrap_or(matches!(backend, Backend::Usb4 | Backend::Usb4BusyPoll));
             lifecycle::install()?;
             let c = Cluster::load(&config)?;
+            #[cfg(unix)]
             let stop_barrier = shutdown_fd
                 .map(|fd| {
                     lifecycle::ShutdownBarrier::from_inherited_fd(
@@ -233,6 +286,7 @@ fn main() -> anyhow::Result<()> {
                 match backend {
                     Backend::Usb4 => "usb4",
                     Backend::Usb4BusyPoll => "usb4-busy-poll",
+                    Backend::Ndv2 => "ndv2",
                     Backend::Emulated => "emulated (software only)",
                     Backend::Uring => "uring",
                     Backend::EmulatedUring => "emulated uring (software only)",
@@ -258,6 +312,7 @@ fn main() -> anyhow::Result<()> {
                     lifecycle::stopping()
                 );
             };
+            #[cfg(unix)]
             if let Some(barrier) = stop_barrier {
                 service.run_with_stop_barrier(
                     spin_us,
@@ -268,6 +323,8 @@ fn main() -> anyhow::Result<()> {
             } else {
                 service.run_with_link_failure_report(spin_us, lifecycle::stopping, report)?;
             }
+            #[cfg(not(unix))]
+            service.run_with_link_failure_report(spin_us, lifecycle::stopping, report)?;
         }
         Command::Monitor { socket, links } => {
             let mut c = usb4_rdma_core::ipc::Client::connect(&socket)?;
@@ -365,10 +422,10 @@ fn open_links(
     );
     let mut out: Vec<Box<dyn StreamTransport>> = Vec::new();
     for l in &c.links {
-        let (peer, endpoint, controller) = if l.a == node {
-            (l.b, &l.endpoint_a, &l.controller_a)
+        let (peer, endpoint, peer_endpoint, controller) = if l.a == node {
+            (l.b, &l.endpoint_a, &l.endpoint_b, &l.controller_a)
         } else if l.b == node {
-            (l.a, &l.endpoint_b, &l.controller_b)
+            (l.a, &l.endpoint_b, &l.endpoint_a, &l.controller_b)
         } else {
             continue;
         };
@@ -385,13 +442,15 @@ fn open_links(
             controller_group: group,
             transport_kind: if emulated {
                 TransportKind::Emulated
+            } else if matches!(backend, Backend::Ndv2) {
+                TransportKind::WindowsNdUsb4
             } else {
                 TransportKind::Usb4Stream
             },
-            kernel_copies: !emulated,
+            kernel_copies: !emulated && !matches!(backend, Backend::Ndv2),
             fixed_buffers: matches!(backend, Backend::Uring | Backend::EmulatedUring),
             sqpoll,
-            zero_copy_dma: false,
+            zero_copy_dma: matches!(backend, Backend::Ndv2),
         };
         if emulated {
             let dir = dir.ok_or_else(|| {
@@ -403,97 +462,151 @@ fn open_links(
                 "invalid emulated link name"
             );
             let path = dir.join(format!("link-{}.sock", l.id));
-            let stream =
-                usb4_sim::unix::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
-            let mut transport: Box<dyn StreamTransport> =
-                if matches!(backend, Backend::EmulatedUring) {
+            #[cfg(unix)]
+            {
+                let stream =
+                    usb4_sim::unix::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
+                let mut transport: Box<dyn StreamTransport> =
+                    if matches!(backend, Backend::EmulatedUring) {
+                        #[cfg(feature = "uring")]
+                        {
+                            let fd = std::os::fd::OwnedFd::from(stream);
+                            Box::new(
+                                usb4_stream_hal::uring::UringLink::from_file(
+                                    std::fs::File::from(fd),
+                                    caps,
+                                    sqpoll,
+                                )?
+                                .with_receive_capacity(c.queue_depth * 2 + 8),
+                            )
+                        }
+                        #[cfg(not(feature = "uring"))]
+                        {
+                            anyhow::bail!("emulated-uring requires the uring feature");
+                        }
+                    } else {
+                        let fd = std::os::fd::OwnedFd::from(stream);
+                        let file =
+                            usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
+                        let raw = file.as_raw_fd();
+                        let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
+                        Box::new(
+                            StreamLink::new(io, caps)
+                                .with_raw_fd(raw)
+                                .with_tx_capacity(64)
+                                .with_receive_capacity(c.queue_depth * 2 + 8),
+                        )
+                    };
+                if threaded {
+                    transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
+                        transport, spin_us,
+                    )?);
+                }
+                out.push(transport);
+            }
+            #[cfg(windows)]
+            {
+                anyhow::ensure!(
+                    matches!(backend, Backend::Emulated),
+                    "Windows emulated mode only supports --backend emulated"
+                );
+                let _ = (threaded, spin_us);
+                let stream =
+                    usb4_sim::tcp::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
+                let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(stream);
+                out.push(Box::new(
+                    StreamLink::new(io, caps)
+                        .with_tx_capacity(64)
+                        .with_receive_capacity(c.queue_depth * 2 + 8),
+                ));
+            }
+        } else if matches!(backend, Backend::Ndv2) {
+            #[cfg(windows)]
+            {
+                let _ = (peer_endpoint, threaded, spin_us);
+                let local_ep = usb4_stream_hal::ndv2::NdEndpoint::parse(endpoint)?;
+                let peer_ep = usb4_stream_hal::ndv2::NdEndpoint::parse(peer_endpoint)?;
+                out.push(Box::new(usb4_stream_hal::ndv2::NdLink::connect(
+                    &local_ep,
+                    &peer_ep,
+                    l.a == node,
+                    caps,
+                    Duration::from_millis(c.timeout_ms),
+                    c.queue_depth,
+                )?));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (endpoint, peer_endpoint);
+                anyhow::bail!("ndv2 backend is only supported on Windows");
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                let _ = peer_endpoint;
+                let device = native_device(Path::new(endpoint), Path::new("/dev"), backend)?;
+                if matches!(backend, Backend::Uring) {
                     #[cfg(feature = "uring")]
                     {
-                        let fd = std::os::fd::OwnedFd::from(stream);
-                        Box::new(
-                            usb4_stream_hal::uring::UringLink::from_file(
-                                std::fs::File::from(fd),
-                                caps,
-                                sqpoll,
-                            )?
-                            .with_receive_capacity(c.queue_depth * 2 + 8),
-                        )
+                        let link = usb4_stream_hal::uring::UringLink::open(&device, caps, sqpoll)
+                            .with_context(|| {
+                            format!("open USB4STREAM device {} with io_uring", device.display())
+                        })?;
+                        let mut transport: Box<dyn StreamTransport> =
+                            Box::new(link.with_receive_capacity(c.queue_depth * 2 + 8));
+                        if threaded {
+                            transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
+                                transport, spin_us,
+                            )?);
+                        }
+                        out.push(transport);
                     }
                     #[cfg(not(feature = "uring"))]
                     {
-                        anyhow::bail!("emulated-uring requires the uring feature");
+                        anyhow::bail!("uring backend requires the uring feature");
                     }
-                } else {
-                    let fd = std::os::fd::OwnedFd::from(stream);
-                    let file =
-                        usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
-                    let raw = file.as_raw_fd();
-                    let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
-                    Box::new(
-                        StreamLink::new(io, caps)
-                            .with_raw_fd(raw)
-                            .with_tx_capacity(64)
-                            .with_receive_capacity(c.queue_depth * 2 + 8),
-                    )
-                };
-            if threaded {
-                transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
-                    transport, spin_us,
-                )?);
-            }
-            out.push(transport);
-        } else {
-            let device = native_device(Path::new(endpoint), Path::new("/dev"), backend)?;
-            if matches!(backend, Backend::Uring) {
-                #[cfg(feature = "uring")]
-                {
-                    let link = usb4_stream_hal::uring::UringLink::open(&device, caps, sqpoll)
-                        .with_context(|| {
-                            format!("open USB4STREAM device {} with io_uring", device.display())
-                        })?;
-                    let mut transport: Box<dyn StreamTransport> =
-                        Box::new(link.with_receive_capacity(c.queue_depth * 2 + 8));
-                    if threaded {
-                        transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
-                            transport, spin_us,
-                        )?);
-                    }
-                    out.push(transport);
-                }
-                #[cfg(not(feature = "uring"))]
-                {
-                    anyhow::bail!("uring backend requires the uring feature");
-                }
-            } else if threaded {
-                let file = usb4_stream_hal::stream::open_device(&device)
-                    .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
-                let poll_ready = matches!(backend, Backend::Usb4);
-                out.push(Box::new(
-                    usb4_stream_hal::threaded::ThreadedLink::spawn_stream(
-                        file, caps, spin_us, poll_ready,
-                    )?,
-                ));
-            } else {
-                let link = if matches!(backend, Backend::Usb4BusyPoll) {
+                } else if threaded {
                     let file = usb4_stream_hal::stream::open_device(&device)
                         .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
-                    StreamLink::new(Box::new(file), caps)
+                    let poll_ready = matches!(backend, Backend::Usb4);
+                    out.push(Box::new(
+                        usb4_stream_hal::threaded::ThreadedLink::spawn_stream(
+                            file, caps, spin_us, poll_ready,
+                        )?,
+                    ));
                 } else {
-                    let file = usb4_stream_hal::stream::ReadyFile::open(&device)
-                        .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
-                    let fd = file.as_raw_fd();
-                    StreamLink::new(Box::new(file), caps).with_raw_fd(fd)
-                };
-                out.push(Box::new(
-                    link.with_tx_capacity(64)
-                        .with_receive_capacity(c.queue_depth * 2 + 8),
-                ));
+                    let link = if matches!(backend, Backend::Usb4BusyPoll) {
+                        let file =
+                            usb4_stream_hal::stream::open_device(&device).with_context(|| {
+                                format!("open USB4STREAM device {}", device.display())
+                            })?;
+                        StreamLink::new(Box::new(file), caps)
+                    } else {
+                        let file = usb4_stream_hal::stream::ReadyFile::open(&device).with_context(
+                            || format!("open USB4STREAM device {}", device.display()),
+                        )?;
+                        let fd = file.as_raw_fd();
+                        StreamLink::new(Box::new(file), caps).with_raw_fd(fd)
+                    };
+                    out.push(Box::new(
+                        link.with_tx_capacity(64)
+                            .with_receive_capacity(c.queue_depth * 2 + 8),
+                    ));
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = (endpoint, peer_endpoint, threaded, spin_us);
+                anyhow::bail!(
+                    "Linux USB4STREAM/io_uring backends are not available on Windows; use --backend ndv2 or --backend emulated"
+                );
             }
         }
     }
     Ok(out)
 }
 
+#[cfg(unix)]
 fn native_device(endpoint: &Path, dev: &Path, backend: Backend) -> anyhow::Result<PathBuf> {
     let metadata = endpoint
         .metadata()
@@ -520,13 +633,9 @@ fn native_device(endpoint: &Path, dev: &Path, backend: Backend) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
 
     #[test]
-    fn serve_accepts_explicit_readiness_backend_and_keeps_uring_default() {
+    fn serve_accepts_explicit_readiness_backend_and_keeps_platform_default() {
         let args = [
             "usb4-rdma-ctl",
             "serve",
@@ -537,10 +646,19 @@ mod tests {
             "--socket",
             "node.sock",
         ];
+        #[cfg(target_os = "linux")]
         assert!(matches!(
             Cli::try_parse_from(args).unwrap().command,
             Command::Serve {
                 backend: Backend::Uring,
+                ..
+            }
+        ));
+        #[cfg(windows)]
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Serve {
+                backend: Backend::Ndv2,
                 ..
             }
         ));
@@ -555,8 +673,13 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn native_backends_require_matching_configfs_profiles() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
         struct Fixture(PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {

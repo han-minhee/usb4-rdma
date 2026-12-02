@@ -1,8 +1,9 @@
 use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    os::fd::RawFd,
 };
 use usb4_proto::{
     Error, Result,
@@ -18,6 +19,7 @@ impl<T: Read + Write + Send> StreamIo for T {}
 /// Ordered pipelined TX batching; bounded RX read-ahead with zero-pool fast path.
 pub struct StreamLink {
     io: Box<dyn StreamIo>,
+    #[cfg(unix)]
     raw_fd: Option<RawFd>,
     pool: PacketPool,
     caps: LinkCapabilities,
@@ -39,6 +41,7 @@ impl StreamLink {
         let tx_cap = 8;
         Self {
             io,
+            #[cfg(unix)]
             raw_fd: None,
             pool: PacketPool::new(128),
             caps,
@@ -56,6 +59,7 @@ impl StreamLink {
         }
     }
 
+    #[cfg(unix)]
     pub fn with_raw_fd(mut self, fd: RawFd) -> Self {
         self.raw_fd = Some(fd);
         self
@@ -193,6 +197,7 @@ impl StreamTransport for StreamLink {
         self.caps
     }
 
+    #[cfg(unix)]
     fn raw_fd(&self) -> Option<RawFd> {
         self.raw_fd
     }
@@ -268,11 +273,13 @@ impl StreamTransport for StreamLink {
     }
 }
 
+#[cfg(unix)]
 pub struct ReadyFile {
     file: std::fs::File,
 }
 
 /// Open and claim a stream without using readiness syscalls.
+#[cfg(unix)]
 pub fn open_device(path: &std::path::Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -284,6 +291,7 @@ pub fn open_device(path: &std::path::Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 impl ReadyFile {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         Ok(Self {
@@ -311,12 +319,14 @@ impl ReadyFile {
     }
 }
 
+#[cfg(unix)]
 impl Read for ReadyFile {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(b)
     }
 }
 
+#[cfg(unix)]
 impl Write for ReadyFile {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.file.write(b)

@@ -1,10 +1,21 @@
 //! Single-client/single-server shared-memory ownership protocol and MR control channel.
 
 pub mod mr;
+#[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 use crate::{Error, Result};
+#[cfg(unix)]
 pub use unix::*;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
+pub type MrBacking = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type MrBacking = [u8; 64];
 
 pub const SLOTS: usize = 64;
 /// Bounded host transfer window; wire frames remain 32 KiB for routing/bonding.
