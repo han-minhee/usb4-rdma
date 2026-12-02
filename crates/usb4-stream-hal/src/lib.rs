@@ -1,8 +1,13 @@
 pub mod configfs;
+#[cfg(target_os = "macos")]
+pub mod macos_doctor;
 pub mod memory;
 #[cfg(windows)]
 pub mod ndv2;
 pub mod stream;
+#[cfg(target_os = "macos")]
+pub mod tb_rdma;
+pub mod tb_rdma_proto;
 #[cfg(target_os = "linux")]
 pub mod threaded;
 #[cfg(all(feature = "uring", target_os = "linux"))]
@@ -19,6 +24,7 @@ use usb4_proto::{
 pub enum TransportKind {
     Usb4Stream,
     WindowsNdUsb4,
+    MacOsTbRdma,
     Emulated,
 }
 

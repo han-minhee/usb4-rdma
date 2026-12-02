@@ -1,5 +1,4 @@
-//! Cross-process shared memory regions backed by sealed `memfd` files (Unix) or
-//! named pagefile-backed file mappings (Windows).
+//! Shared memory backed by Linux memfd, macOS unlinked files, or Windows file mappings.
 
 #[cfg(unix)]
 mod imp {
@@ -51,6 +50,7 @@ mod imp {
             let page = page_size()?;
             let mapped_len = align_up(len, page)?;
 
+            #[cfg(target_os = "linux")]
             let fd = {
                 use std::os::fd::FromRawFd;
                 // SAFETY: static NUL-terminated C string; returned FD is newly owned.
@@ -67,11 +67,15 @@ mod imp {
                 unsafe { OwnedFd::from_raw_fd(raw) }
             };
 
+            #[cfg(target_os = "macos")]
+            let fd = super::create_anonymous_shm_fd("u4rd-mr")?;
+
             // SAFETY: fd is live and mapped_len fits in off_t on 64-bit targets.
             if unsafe { libc::ftruncate(fd.as_raw_fd(), mapped_len as libc::off_t) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
 
+            #[cfg(target_os = "linux")]
             // SAFETY: prevent peer resizing/truncation while keeping shared writes enabled.
             if unsafe {
                 libc::fcntl(
@@ -534,6 +538,36 @@ mod imp {
 }
 
 pub use imp::SharedRegion;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn create_anonymous_shm_fd(prefix: &str) -> crate::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{prefix}-{}-{seq}.shm", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => {
+                std::fs::remove_file(&path)?;
+                return Ok(OwnedFd::from(file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(crate::Error::Exhausted)
+}
 
 #[cfg(test)]
 mod tests {

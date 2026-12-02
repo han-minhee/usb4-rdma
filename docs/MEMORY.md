@@ -2,14 +2,14 @@
 
 `usb4-rdma-ctl` runs in a separate process without `CAP_SYS_PTRACE` and supports two memory registration models:
 
-- **Shared MRs (`alloc_mr` / `reg_mr_fd`)**: Page-aligned sealed `memfd` passed via `SCM_RIGHTS`. Handles one-sided `RDMA_WRITE` and `RDMA_READ` inside the daemon without target app involvement and skips app-to-IPC copies (`MAX_CLIENT_MRS = 64`, default `--max-mr-bytes = 2 GiB`).
+- **Shared MRs (`alloc_mr`)**: Page-aligned shared mappings serve one-sided `RDMA_WRITE` and `RDMA_READ` in the daemon. Linux uses sealed `memfd`, macOS uses unlinked files, and Windows uses named file mappings. Unix clients can also register an existing descriptor with `reg_mr_fd`. The daemon allows up to 64 MRs per client and maps up to 2 GiB by default.
 - **Borrowed Local MRs (`reg_mr_local`)**: Borrows caller buffers (`LOCAL_READ | LOCAL_WRITE` only; remote access rejected) and stages payloads through a bounded 64-slot (`1 MiB`/slot) shared-memory IPC arena.
 
 ## Safety and dataflow contracts
 
 - **Lifetime & ordering**: Callers must keep local buffers live until completion and synchronize concurrent reads/writes against in-flight one-sided `RDMA_WRITE` ranges (`RDMA_WRITE_WITH_IMM`, ordered `SEND`, or barrier).
 - **Safe Rust access & deregistration**: Shared-memory wrappers perform bounds-checked copies without aliasing `&mut [u8]` references. `CTRL_DEREG_MR` revokes `rkey` immediately and defers `munmap` until active transfers finish.
-- **IPC ownership**: Arena slots transition `FREE -> POSTED -> BUSY -> READY -> CONSUMED -> COMPLETE/FAILED` using release/acquire atomics (`loom`-verified), backed by a paired `eventfd` (`wake_efd`) passed over `SCM_RIGHTS` so an idle sleeping daemon wakes immediately on submission.
+- **IPC ownership**: Arena slots transition `FREE -> POSTED -> BUSY -> READY -> CONSUMED -> COMPLETE/FAILED` using release/acquire atomics. Clients wake the daemon with an `eventfd` on Linux, a pipe on macOS, or an event on Windows.
 - **Two-sided eager & pipelining**: Messages `<= 16 KiB` travel inline on `Rts (FLAG_EAGER)` into reusable daemon buffers or directly into `FLAG_IPC_INLINE_READY` slots / registered destination MRs in 1 RTT. Registered multi-window host/MR transfers (`> 1 MiB`) pipeline up to 4 concurrent `1 MiB` `Grant`/`Data` windows.
 - **HAL zero-copy ring**: The threaded stream worker (`ThreadedLink::spawn_stream`) writes directly from `DirectTxSlot` via `write`/`writev` without an intermediate copy, and parses inbound frames directly out of an 8 × 526 KiB slab ring refcounted per slab until consumed by `Service`.
 - **Adapter staging**:

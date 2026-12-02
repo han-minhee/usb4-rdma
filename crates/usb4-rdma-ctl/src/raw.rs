@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::{path::Path, time::Duration};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn run(
     endpoint: &Path,
     bytes: u64,
@@ -68,7 +68,7 @@ pub fn run(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn run(
     _endpoint: &Path,
     _bytes: u64,
@@ -77,6 +77,6 @@ pub fn run(
     _timeout: Duration,
 ) -> Result<()> {
     anyhow::bail!(
-        "`bench raw` targets Linux USB4STREAM character devices; on Windows use `ndping`, `ndlat`, or `ndtput` from microsoft/windows-usb4-rdma"
+        "`bench raw` requires Linux USB4STREAM. Use the daemon benchmarks on other platforms."
     )
 }

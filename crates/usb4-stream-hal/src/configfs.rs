@@ -144,7 +144,7 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
     Ok(out)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
     let services = discover(sysfs)?;
     let mut streams = Vec::new();
@@ -214,7 +214,7 @@ pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn doctor(_sysfs: &Path, _configfs: &Path) -> Result<Doctor> {
     Err(Error::Config(
         "Linux sysfs/configfs doctor is only available on Linux".into(),
