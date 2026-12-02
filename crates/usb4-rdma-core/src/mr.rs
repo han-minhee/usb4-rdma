@@ -3,10 +3,9 @@
 use crate::context::ContextInner;
 use crate::ipc::mr::SharedRegion;
 use crate::{Error, Result, rdma::AccessFlags};
-use std::{
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
-};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex};
 
 /// Common trait implemented by both `OwnedMr` (shared) and `BorrowedMr` (local host pointer).
 pub trait MrRef {
@@ -48,6 +47,7 @@ impl OwnedMr {
         Self::register_region(ctx, region, access)
     }
 
+    #[cfg(unix)]
     pub(crate) fn from_fd(
         ctx: Arc<Mutex<ContextInner>>,
         fd: OwnedFd,
@@ -67,9 +67,11 @@ impl OwnedMr {
     ) -> Result<Self> {
         let (mr_id, rkey) = {
             let mut inner = ctx.lock().map_err(|_| Error::Disconnected)?;
-            inner
-                .client
-                .register_mr(region.raw_fd(), region.len(), access)?
+            #[cfg(unix)]
+            let backing = region.raw_fd();
+            #[cfg(windows)]
+            let backing = region.backing_name();
+            inner.client.register_mr(backing, region.len(), access)?
         };
         Ok(Self {
             ctx,

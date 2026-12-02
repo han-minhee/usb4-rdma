@@ -238,6 +238,7 @@ impl Service {
     /// Runs the private daemon supervisor's stop barrier with link descriptors still held.
     /// A terminal error from the final transport poll takes precedence over the barrier.
     #[doc(hidden)]
+    #[cfg(target_os = "linux")]
     pub fn run_with_stop_barrier(
         mut self,
         spin_us: u64,
@@ -427,6 +428,215 @@ impl Service {
         }
     }
 
+    #[doc(hidden)]
+    #[cfg(windows)]
+    pub fn run_with_stop_barrier(
+        mut self,
+        spin_us: u64,
+        stopping: impl Fn() -> bool,
+        report_failure: impl FnOnce(LinkFailure),
+        stop_barrier: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                lp_timer_attributes: *mut libc::c_void,
+                lp_timer_name: *const u16,
+                dw_flags: u32,
+                dw_desired_access: u32,
+            ) -> *mut libc::c_void;
+            fn SetWaitableTimerEx(
+                h_timer: *mut libc::c_void,
+                lp_due_time: *const i64,
+                l_period: i32,
+                pfn_completion_routine: *mut libc::c_void,
+                lp_arg_to_completion_routine: *mut libc::c_void,
+                wake_context: *mut libc::c_void,
+                tolerable_delay: u32,
+            ) -> i32;
+            fn WaitForMultipleObjects(
+                n_count: u32,
+                lp_handles: *const *mut libc::c_void,
+                b_wait_all: i32,
+                dw_milliseconds: u32,
+            ) -> u32;
+            fn CloseHandle(h_object: *mut libc::c_void) -> i32;
+        }
+
+        struct TimerHandle(*mut libc::c_void);
+        impl Drop for TimerHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an owned Win32 timer handle.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: creating an unnamed high-resolution waitable timer (falling back to standard flags).
+        let raw_timer = unsafe {
+            let h = CreateWaitableTimerExW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if h.is_null() {
+                CreateWaitableTimerExW(std::ptr::null_mut(), std::ptr::null(), 0, TIMER_ALL_ACCESS)
+            } else {
+                h
+            }
+        };
+        let timer = TimerHandle(raw_timer);
+
+        let budget = Duration::from_micros(spin_us);
+        let mut active = Instant::now();
+        let mut last_ctrl_poll = active;
+        let mut last_expire = active;
+        let mut last_now = active;
+        let mut idle_spins: u32 = 0;
+        let mut wake_handles: Vec<*mut libc::c_void> = Vec::with_capacity(33);
+
+        loop {
+            if stopping() {
+                if let Some(stop_barrier) = stop_barrier {
+                    let stop = self.tick(Instant::now(), false, 0, false).and_then(|_| {
+                        if !self.fabric.ready() {
+                            return Err(Error::Protocol("shutdown barrier requires ready fabric"));
+                        }
+                        stop_barrier()
+                    });
+                    if let Err(error) = stop {
+                        return self.fail(error, report_failure);
+                    }
+                }
+                for &ci in &self.state.active_clients {
+                    if let Some(c) = self.state.clients[ci].as_mut() {
+                        c.ipc.fail_all(STATUS_CONNECTION_CLOSED);
+                    }
+                }
+                return self.fabric.shutdown();
+            }
+
+            let now = if (idle_spins & 15) == 0 {
+                let t = Instant::now();
+                last_now = t;
+                t
+            } else {
+                last_now
+            };
+            let check_ctrl =
+                now.saturating_duration_since(last_ctrl_poll) >= Duration::from_micros(250);
+            if check_ctrl {
+                last_ctrl_poll = now;
+            }
+            let ctrl_mask = if check_ctrl {
+                let mut mask = 0u32;
+                for &ci in &self.state.active_clients {
+                    mask |= 1u32 << ci;
+                }
+                mask
+            } else {
+                0
+            };
+            let expire_inbound =
+                now.saturating_duration_since(last_expire) >= Duration::from_millis(50);
+            if expire_inbound {
+                last_expire = now;
+            }
+
+            match self.tick(now, check_ctrl, ctrl_mask, expire_inbound) {
+                Ok(true) => {
+                    idle_spins = 0;
+                    active = now;
+                }
+                Ok(false)
+                    if (idle_spins & 15) != 0 || now.saturating_duration_since(active) < budget =>
+                {
+                    idle_spins = idle_spins.wrapping_add(1);
+                    std::hint::spin_loop();
+                }
+                Ok(false) => {
+                    idle_spins = 0;
+                    wake_handles.clear();
+                    for &ci in &self.state.active_clients {
+                        if let Some(c) = self.state.clients[ci].as_ref() {
+                            c.ipc.set_daemon_sleeping(true);
+                            wake_handles.push(c.ipc.wake_handle());
+                        }
+                    }
+                    let client_posted = self.state.active_clients.iter().any(|&ci| {
+                        self.state.clients[ci]
+                            .as_ref()
+                            .is_some_and(|c| c.ipc.has_doorbell())
+                    });
+                    if client_posted {
+                        for &ci in &self.state.active_clients {
+                            if let Some(c) = self.state.clients[ci].as_ref() {
+                                c.ipc.set_daemon_sleeping(false);
+                            }
+                        }
+                        active = Instant::now();
+                        last_now = active;
+                        continue;
+                    }
+                    self.fabric.set_consumer_sleeping(true);
+                    let mut armed_timer = false;
+                    if !timer.0.is_null() {
+                        let due_100ns: i64 = -250; // 25 us relative, matching Linux ppoll
+                        // SAFETY: `timer.0` is a live waitable timer handle and `due_100ns` is on stack.
+                        armed_timer = unsafe {
+                            SetWaitableTimerEx(
+                                timer.0,
+                                &due_100ns,
+                                0,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                            ) != 0
+                        };
+                        if armed_timer {
+                            wake_handles.push(timer.0);
+                        }
+                    }
+                    if wake_handles.is_empty() {
+                        std::thread::yield_now();
+                    } else {
+                        let wait_ms = if armed_timer { 5 } else { 1 };
+                        // SAFETY: `wake_handles` contains `<= 33` live Win32 event/timer handles.
+                        unsafe {
+                            WaitForMultipleObjects(
+                                wake_handles.len() as u32,
+                                wake_handles.as_ptr(),
+                                0,
+                                wait_ms,
+                            );
+                        }
+                    }
+                    self.fabric.set_consumer_sleeping(false);
+                    for &ci in &self.state.active_clients {
+                        if let Some(c) = self.state.clients[ci].as_ref() {
+                            c.ipc.set_daemon_sleeping(false);
+                            c.ipc.drain_wake();
+                        }
+                    }
+                    active = Instant::now();
+                    last_now = active;
+                    last_ctrl_poll = active
+                        .checked_sub(Duration::from_millis(1))
+                        .unwrap_or(active);
+                }
+                Err(error) => return self.fail(error, report_failure),
+            }
+        }
+    }
+
     fn fail(&mut self, error: Error, report_failure: impl FnOnce(LinkFailure)) -> Result<()> {
         for &ci in &self.state.active_clients {
             if let Some(client) = self.state.clients[ci].as_mut() {
@@ -491,9 +701,45 @@ impl Service {
                         progress = true;
                         continue;
                     }
+                    #[cfg(unix)]
                     ControlEvent::RegMr { fd, len, access } => {
                         progress = true;
                         let reply = match self.state.mrs.register(ci, fd, len, access) {
+                            Ok((mr_id, rkey)) => ControlReply {
+                                status: STATUS_OK,
+                                mr_id,
+                                rkey,
+                            },
+                            Err(Error::AccessViolation) => ControlReply {
+                                status: STATUS_REMOTE_ACCESS_ERR,
+                                mr_id: 0,
+                                rkey: 0,
+                            },
+                            Err(_) => ControlReply {
+                                status: STATUS_GENERAL_ERR,
+                                mr_id: 0,
+                                rkey: 0,
+                            },
+                        };
+                        if self.state.clients[ci]
+                            .as_mut()
+                            .unwrap()
+                            .ipc
+                            .reply_control(reply)
+                            .is_err()
+                        {
+                            self.state.drop_client(ci)?;
+                            continue;
+                        }
+                    }
+                    #[cfg(windows)]
+                    ControlEvent::RegMr {
+                        backing,
+                        len,
+                        access,
+                    } => {
+                        progress = true;
+                        let reply = match self.state.mrs.register(ci, backing, len, access) {
                             Ok((mr_id, rkey)) => ControlReply {
                                 status: STATUS_OK,
                                 mr_id,

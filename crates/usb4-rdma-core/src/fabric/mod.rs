@@ -7,9 +7,10 @@ use crate::{
     protocol::{CHUNK, FLAG_DIRECT, FrameHeader, HEADER, Kind, Packet, PacketPool},
 };
 pub use routes::Routes;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::{
     collections::{BTreeMap, VecDeque},
-    os::fd::RawFd,
     time::{Duration, Instant},
 };
 use usb4_stream_hal::{Event, FastPoll, StreamTransport};
@@ -135,10 +136,7 @@ impl Fabric {
                 return Err(Error::Config("unconfigured physical peer".into()));
             }
             let mut control = VecDeque::with_capacity(depth * 4);
-            use std::io::Read;
-            let mut bytes = [0u8; 8];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            let nonce = u64::from_le_bytes(bytes).max(1);
+            let nonce = crate::os_random::random_u64()?.max(1);
             let mut hello = FrameHeader::control(Kind::Hello, node, peer, c.epoch);
             hello.request = nonce;
             control.push_back(Packet::new(hello, &routes.digest)?);
@@ -276,6 +274,7 @@ impl Fabric {
             .map(|p| (p.data_tx_bytes, p.data_rx_bytes))
     }
 
+    #[cfg(unix)]
     pub fn link_fds(&self) -> Vec<RawFd> {
         self.ports
             .iter()
@@ -1056,13 +1055,33 @@ impl Fabric {
 mod tests {
     use super::*;
     use crate::config::{Link, Node};
-    use std::os::unix::net::UnixStream;
     use usb4_stream_hal::{LinkCapabilities, TransportKind, stream::StreamLink};
 
-    fn link_pair() -> (StreamLink, StreamLink) {
-        let (a, b) = UnixStream::pair().unwrap();
+    #[cfg(unix)]
+    type TestSocket = std::os::unix::net::UnixStream;
+    #[cfg(not(unix))]
+    type TestSocket = std::net::TcpStream;
+
+    fn socket_pair() -> (TestSocket, TestSocket) {
+        #[cfg(unix)]
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        #[cfg(not(unix))]
+        let (a, b) = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let a = std::net::TcpStream::connect(addr).unwrap();
+            let (b, _) = listener.accept().unwrap();
+            a.set_nodelay(true).unwrap();
+            b.set_nodelay(true).unwrap();
+            (a, b)
+        };
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
+        (a, b)
+    }
+
+    fn link_pair() -> (StreamLink, StreamLink) {
+        let (a, b) = socket_pair();
         let caps = |peer| LinkCapabilities {
             peer,
             speed_mbps: 40000,
@@ -1386,9 +1405,7 @@ mod tests {
         // Reorder c.links so same-controller links sit adjacent: [c0, c0, c1, c1] -> ports [0, 1, 2, 3].
         c.links.swap(1, 2);
         let mk = |peer, group| -> (Box<dyn StreamTransport>, Box<dyn StreamTransport>) {
-            let (a, b) = UnixStream::pair().unwrap();
-            a.set_nonblocking(true).unwrap();
-            b.set_nonblocking(true).unwrap();
+            let (a, b) = socket_pair();
             let caps = |p, g| LinkCapabilities {
                 peer: p,
                 speed_mbps: 40000,
