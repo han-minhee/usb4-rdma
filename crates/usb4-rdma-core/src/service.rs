@@ -238,7 +238,7 @@ impl Service {
     /// Runs the private daemon supervisor's stop barrier with link descriptors still held.
     /// A terminal error from the final transport poll takes precedence over the barrier.
     #[doc(hidden)]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn run_with_stop_barrier(
         mut self,
         spin_us: u64,
@@ -246,6 +246,7 @@ impl Service {
         report_failure: impl FnOnce(LinkFailure),
         stop_barrier: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
         // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
         unsafe {
             libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
@@ -392,19 +393,28 @@ impl Service {
                         last_now = active;
                         continue;
                     }
-                    let ts = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 25_000,
+                    #[cfg(target_os = "linux")]
+                    let ready = {
+                        let ts = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 25_000,
+                        };
+                        self.fabric.set_consumer_sleeping(true);
+                        // SAFETY: pollfds and ts are valid initialized structs; sigmask is null.
+                        unsafe {
+                            libc::ppoll(
+                                pollfds.as_mut_ptr(),
+                                pollfds.len() as _,
+                                &ts,
+                                std::ptr::null(),
+                            )
+                        }
                     };
-                    self.fabric.set_consumer_sleeping(true);
-                    // SAFETY: pollfds and ts are valid initialized structs; sigmask is null.
-                    let ready = unsafe {
-                        libc::ppoll(
-                            pollfds.as_mut_ptr(),
-                            pollfds.len() as _,
-                            &ts,
-                            std::ptr::null(),
-                        )
+                    #[cfg(target_os = "macos")]
+                    let ready = {
+                        self.fabric.set_consumer_sleeping(true);
+                        // SAFETY: pollfds points to initialized pollfd entries of length pollfds.len().
+                        unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, 1) }
                     };
                     self.fabric.set_consumer_sleeping(false);
                     for &ci in &self.state.active_clients {
