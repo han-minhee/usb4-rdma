@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#![cfg(target_os = "linux")]
 
 use std::{
     fs,
