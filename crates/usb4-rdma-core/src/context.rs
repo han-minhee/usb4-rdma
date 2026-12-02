@@ -10,10 +10,9 @@ use crate::{
     mr::{BorrowedMr, OwnedMr},
     qp::{ConnectionRequest, Listener, QueuePair},
 };
-#[cfg(unix)]
-use std::os::fd::OwnedFd;
 use std::{
     collections::{BTreeMap, VecDeque},
+    os::fd::OwnedFd,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -858,7 +857,6 @@ impl ProtectionDomain {
     }
 
     /// Register an existing caller-owned `memfd`/shared-memory FD with the daemon.
-    #[cfg(unix)]
     pub fn reg_mr_fd(&self, fd: OwnedFd, len: usize, access: AccessFlags) -> Result<OwnedMr> {
         OwnedMr::from_fd(self.inner.clone(), fd, len, access)
     }
@@ -982,10 +980,7 @@ impl CompletionQueue {
             if elapsed < spin_budget {
                 std::hint::spin_loop();
             } else {
-                #[cfg(not(windows))]
                 std::thread::sleep(Duration::from_micros(10));
-                #[cfg(windows)]
-                std::thread::yield_now();
             }
         }
     }

@@ -7,10 +7,6 @@ use std::{
 };
 use usb4_stream_hal::{LinkCapabilities, TransportKind, stream::StreamLink};
 
-#[cfg(not(unix))]
-use libc as _;
-pub mod tcp;
-#[cfg(unix)]
 pub mod unix;
 
 #[derive(Clone, Copy)]
@@ -107,13 +103,9 @@ impl Endpoint {
 
 impl State {
     fn check(&self, writing: bool) -> io::Result<()> {
-        #[cfg(unix)]
-        let broken_pipe = || io::Error::from_raw_os_error(libc::EPIPE);
-        #[cfg(not(unix))]
-        let broken_pipe = || io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
         match self.fault {
-            Some(Unplug::BrokenPipe) if writing => Err(broken_pipe()),
-            Some(Unplug::PollError) => Err(broken_pipe()),
+            Some(Unplug::BrokenPipe) if writing => Err(io::Error::from_raw_os_error(libc::EPIPE)),
+            Some(Unplug::PollError) => Err(io::Error::from_raw_os_error(libc::EPIPE)),
             _ => Ok(()),
         }
     }

@@ -10,13 +10,13 @@ description = "Pinned host staging for GPU transfers over USB4"
 
 [features]
 default = []
-cuda = ["dep:libloading"]
-rocm = ["dep:libloading"]
-ze = ["dep:libloading"]
-uma = []
+cuda = ["dep:libloading", "dep:usb4-proto"]
+rocm = ["dep:libloading", "dep:usb4-proto"]
+ze = ["dep:libloading", "dep:usb4-proto"]
+uma = ["dep:usb4-proto"]
 
 [dependencies]
-usb4-proto.workspace = true
+usb4-proto = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 
 [lints]

@@ -40,5 +40,3 @@ Measured between two Ryzen AI Max+ 395 / Radeon 8060S hosts connected by two 40 
 ## Docs
 
 [Architecture](docs/ARCHITECTURE.md) · [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md) · [Qualification](docs/QUALIFICATION.md) · [Development](docs/DEVELOPMENT.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
-
-Experimental transports: [Windows](docs/WINDOWS.md) · [macOS](docs/MACOS.md)
