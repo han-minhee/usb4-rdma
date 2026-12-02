@@ -10,18 +10,60 @@ pub struct AlignedRegion {
     layout: Layout,
 }
 
-impl AlignedRegion {
-    pub fn new(length: usize) -> Result<Self> {
-        if length == 0 {
-            return Err(Error::Protocol("zero allocation"));
-        }
+// SAFETY: `AlignedRegion` uniquely owns its heap allocation until `Drop` and exposes
+// mutable access only through `&mut self`.
+unsafe impl Send for AlignedRegion {}
+
+pub fn page_size() -> Result<usize> {
+    #[cfg(unix)]
+    {
         // SAFETY: sysconf takes no pointers and only queries this process's platform.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page <= 0 {
             return Err(Error::Protocol("page size"));
         }
-        let layout =
-            Layout::from_size_align(length, page as usize).map_err(|_| Error::Exhausted)?;
+        Ok(page as usize)
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemInfo {
+            oem_id: u32,
+            dw_page_size: u32,
+            lp_min_app_addr: *mut std::ffi::c_void,
+            lp_max_app_addr: *mut std::ffi::c_void,
+            dw_active_processor_mask: usize,
+            dw_number_of_processors: u32,
+            dw_processor_type: u32,
+            dw_allocation_granularity: u32,
+            w_processor_level: u16,
+            w_processor_revision: u16,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        }
+
+        let mut info = std::mem::MaybeUninit::<SystemInfo>::zeroed();
+        // SAFETY: `info` points to properly aligned, writable `SystemInfo` stack storage.
+        unsafe { GetSystemInfo(info.as_mut_ptr()) };
+        // SAFETY: `GetSystemInfo` initializes all fields of `SystemInfo`.
+        let page = unsafe { info.assume_init().dw_page_size } as usize;
+        if page == 0 {
+            return Err(Error::Protocol("page size"));
+        }
+        Ok(page)
+    }
+}
+
+impl AlignedRegion {
+    pub fn new(length: usize) -> Result<Self> {
+        if length == 0 {
+            return Err(Error::Protocol("zero allocation"));
+        }
+        let page = page_size()?;
+        let layout = Layout::from_size_align(length, page).map_err(|_| Error::Exhausted)?;
         // SAFETY: layout is nonzero and validated; ownership is retained until Drop.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(Error::Exhausted)?;
         Ok(Self { ptr, layout })

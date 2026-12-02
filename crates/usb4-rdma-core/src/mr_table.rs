@@ -1,9 +1,9 @@
 //! Daemon-side bounded registry of client shared-memory MRs for one-sided RDMA.
 
 use crate::fast_hash::FastMap;
-use crate::ipc::{MAX_CLIENT_MRS, mr::SharedRegion};
+use crate::ipc::{MAX_CLIENT_MRS, MrBacking, mr::SharedRegion};
 use crate::{Error, Result, rdma::AccessFlags};
-use std::{cell::Cell, io::Read, os::fd::OwnedFd};
+use std::cell::Cell;
 
 pub const DEFAULT_MAX_MR_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
 
@@ -51,11 +51,8 @@ impl MrTable {
     }
 
     fn gen_rkey(&self) -> Result<u64> {
-        let mut f = std::fs::File::open("/dev/urandom")?;
         for _ in 0..8 {
-            let mut b = [0u8; 8];
-            f.read_exact(&mut b)?;
-            let k = u64::from_le_bytes(b);
+            let k = crate::os_random::random_u64()?;
             if k != 0 && !self.rkeys.contains_key(&k) {
                 return Ok(k);
             }
@@ -66,7 +63,7 @@ impl MrTable {
     pub fn register(
         &mut self,
         client: usize,
-        fd: OwnedFd,
+        backing: MrBacking,
         len: usize,
         access: AccessFlags,
     ) -> Result<(u64, u64)> {
@@ -76,7 +73,10 @@ impl MrTable {
         }
         let daemon_writable =
             access.contains(AccessFlags::REMOTE_WRITE) || access.contains(AccessFlags::LOCAL_WRITE);
-        let region = SharedRegion::map_fd(fd, len, daemon_writable)?;
+        #[cfg(unix)]
+        let region = SharedRegion::map_fd(backing, len, daemon_writable)?;
+        #[cfg(windows)]
+        let region = SharedRegion::open_backing(&backing, len, daemon_writable)?;
         let new_total = self
             .total_mapped_bytes
             .checked_add(region.mapped_len())

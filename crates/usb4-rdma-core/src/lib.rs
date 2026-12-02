@@ -1,10 +1,11 @@
 //! Virtual queue pairs, protected memory, and multi-rail progress over USB4 streams.
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("usb4-rdma requires eventfd and memfd host interfaces");
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("usb4-rdma requires Linux or Windows on this experimental branch");
 
 pub mod config;
 pub(crate) mod fast_hash;
+pub(crate) mod os_random;
 pub mod pool;
 pub mod rdma;
 
@@ -18,6 +19,7 @@ mod mr;
 mod mr_table;
 mod qp;
 mod service;
+#[cfg(target_os = "linux")]
 pub mod tagged;
 
 pub use context::{CompletionQueue, Context, FabricStats, ProtectionDomain};
