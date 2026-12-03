@@ -10,16 +10,20 @@ sh scripts/check.sh
 
 For the 4-rank OFI emulation check, run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
 
-## Daemon transport backends
+## Daemon CLI and transport backends
 
 | Profile | Mechanism | Notes |
 | --- | --- | --- |
 | `usb4` | Readiness polling (`busy_poll=0`) | Keeps endpoint moderation; `200 µs` spin, `100 µs` active probe |
-| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | SQPOLL opt-in |
+| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | Default on Linux; SQPOLL opt-in |
 | `usb4-busy-poll` | Kernel busy polling (`busy_poll=1`) | Per-link workers; `500 µs` spin, `50 µs` active probe |
-| `emulated` / `emulated-uring` | Unix socket reactor | Software testing without physical USB4 hardware |
+| `emulated` / `emulated-uring` | Unix socket reactor | Software testing (`--emulated-dir` implies `emulated`) |
 
 Requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).
+
+- `serve`, `monitor`, and `bench` fall back to `$USB4_RDMA_SOCKET` when `--socket` / `--rdma-socket` is omitted.
+- Byte-size flags (`--max-mr-bytes`, `--mr-bytes`, `--bytes`, `--bw-total-bytes`, `--lat-sizes`, `--bw-sizes`) accept `K`/`M`/`G` binary suffixes (`64K`, `4M`, `2G`).
+- Idle `Service` and `ThreadedLink` workers sleep in `ppoll` after `--spin-us` elapses without polling CPU timers.
 
 ## Fault reporting and coordinated stops
 

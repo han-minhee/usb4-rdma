@@ -429,8 +429,9 @@ def main() -> int:
     p_run.add_argument("--port", type=int, default=19400)
     p_run.add_argument("--services-a", required=True, help="Comma-separated USB4 stream services on Host A (e.g. 0-2.0 or 0-2.0,1-2.0)")
     p_run.add_argument("--services-b", required=True, help="Comma-separated USB4 stream services on Host B (e.g. 0-2.1 or 0-2.1,1-2.1)")
-    p_run.add_argument("--artifacts-dir", required=True, help="Local directory containing Linux x86_64 usb4-rdma-ctl")
-    p_run.add_argument("--backend", choices=["usb4-busy-poll", "uring"], default="uring")
+    p_run.add_argument("--artifacts-dir", default="target/release",
+                       help="Local directory containing Linux x86_64 usb4-rdma-ctl (default: target/release)")
+    p_run.add_argument("--backend", choices=["usb4", "usb4-busy-poll", "uring"], default="uring")
     p_run.add_argument("--stream-prefix", default="u4rd",
                        help="Endpoint prefix (fresh endpoints use the first two ASCII characters)")
     p_run.add_argument("--fresh-endpoints", action="store_true",

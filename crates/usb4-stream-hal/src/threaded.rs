@@ -317,6 +317,72 @@ impl Drop for ThreadedLink {
     }
 }
 
+/// Block briefly on TX wake eventfd (and optional link FD) after the idle spin window expires.
+fn wait_for_work(
+    tx_wake: RawFd,
+    link_fd: Option<RawFd>,
+    worker_sleeping: &AtomicBool,
+    tx_head: &AlignedIndex,
+    tx_tail: &AlignedIndex,
+    stop: &AtomicBool,
+) -> Result<bool> {
+    worker_sleeping.store(true, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    if tx_head.val.load(Ordering::Acquire) != tx_tail.val.load(Ordering::Acquire)
+        || stop.load(Ordering::Acquire)
+    {
+        worker_sleeping.store(false, Ordering::Relaxed);
+        return Ok(true);
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: tx_wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: link_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if link_fd.is_some() { 2 } else { 1 };
+    let ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: if link_fd.is_some() {
+            10_000_000
+        } else {
+            25_000
+        },
+    };
+    // SAFETY: fds has length nfds and ts is initialized.
+    let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
+    worker_sleeping.store(false, Ordering::Release);
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+    if ready > 0
+        && link_fd.is_some()
+        && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
+    }
+    if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        drain_eventfd(tx_wake);
+    }
+    Ok(ready > 0)
+}
+
+fn take_error(error: &AtomicBool, cause: &Mutex<Option<Error>>) -> Result<()> {
+    if error.load(Ordering::Acquire) {
+        return Err(cause.lock().unwrap().take().unwrap_or(Error::Disconnected));
+    }
+    Ok(())
+}
+
 fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64) -> Result<()> {
     let budget = Duration::from_micros(spin_us);
     let mut active = Instant::now();
@@ -365,6 +431,7 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             && backend.can_submit_direct()
         {
             idle_spins = 0;
+            spinning = true;
             active = Instant::now();
             continue;
         }
@@ -473,54 +540,14 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             idle_spins = 0;
         }
 
-        // Brief ppoll wait on link RX + TX wakeup eventfd.
-        r.worker_sleeping.store(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        if r.tx_head.val.load(Ordering::Acquire) != r.tx_tail.val.load(Ordering::Acquire)
-            || r.stop.load(Ordering::Acquire)
-        {
-            r.worker_sleeping.store(false, Ordering::Relaxed);
-            spinning = true;
-            active = Instant::now();
-            continue;
-        }
-        let mut fds = [
-            libc::pollfd {
-                fd: tx_wake,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: link_fd.unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if link_fd.is_some() { 2 } else { 1 };
-        let ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: if link_fd.is_some() {
-                10_000_000
-            } else {
-                25_000
-            },
-        };
-        // SAFETY: fds has length nfds and ts is initialized.
-        let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
-        r.worker_sleeping.store(false, Ordering::Release);
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        if ready > 0 && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
-        }
-        if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-            drain_eventfd(tx_wake);
-        }
-        if ready > 0 {
+        if wait_for_work(
+            tx_wake,
+            link_fd,
+            &r.worker_sleeping,
+            &r.tx_head,
+            &r.tx_tail,
+            &r.stop,
+        )? {
             active = Instant::now();
             spinning = true;
         }
@@ -858,57 +885,38 @@ fn stream_worker_loop(
             idle_spins = 0;
         }
 
-        r.worker_sleeping.store(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        if r.tx_head.val.load(Ordering::Acquire) != r.tx_tail.val.load(Ordering::Acquire)
-            || r.stop.load(Ordering::Acquire)
-        {
-            r.worker_sleeping.store(false, Ordering::Relaxed);
-            spinning = true;
-            active = Instant::now();
-            continue;
-        }
-        let mut fds = [
-            libc::pollfd {
-                fd: tx_wake,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if poll_ready { fd } else { -1 },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if poll_ready { 2 } else { 1 };
-        let ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: if poll_ready { 10_000_000 } else { 25_000 },
-        };
-        // SAFETY: fds has length nfds and ts is initialized.
-        let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
-        r.worker_sleeping.store(false, Ordering::Release);
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        if ready > 0
-            && poll_ready
-            && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
-        }
-        if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-            drain_eventfd(tx_wake);
-        }
-        if ready > 0 {
+        if wait_for_work(
+            tx_wake,
+            poll_ready.then_some(fd),
+            &r.worker_sleeping,
+            &r.tx_head,
+            &r.tx_tail,
+            &r.stop,
+        )? {
             active = Instant::now();
             spinning = true;
         }
     }
     Ok(())
+}
+
+impl ThreadedLink {
+    fn can_submit_with_limit(&self, limit: usize) -> bool {
+        let (error, tx_head, tx_tail) = match &self.mode {
+            RingKind::Generic(r) => (&r.error, &r.tx_head, &r.tx_tail),
+            RingKind::Direct(r) => (&r.error, &r.tx_head, &r.tx_tail),
+        };
+        if error.load(Ordering::Acquire) {
+            return false;
+        }
+        let t = tx_tail.val.load(Ordering::Relaxed);
+        if t.wrapping_sub(self.cached_tx_head.get()) < limit {
+            return true;
+        }
+        let h = tx_head.val.load(Ordering::Acquire);
+        self.cached_tx_head.set(h);
+        t.wrapping_sub(h) < limit
+    }
 }
 
 impl StreamTransport for ThreadedLink {
@@ -965,37 +973,11 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn can_submit_direct(&self) -> bool {
-        let (error, tx_head, tx_tail) = match &self.mode {
-            RingKind::Generic(r) => (&r.error, &r.tx_head, &r.tx_tail),
-            RingKind::Direct(r) => (&r.error, &r.tx_head, &r.tx_tail),
-        };
-        if error.load(Ordering::Acquire) {
-            return false;
-        }
-        let t = tx_tail.val.load(Ordering::Relaxed);
-        if t.wrapping_sub(self.cached_tx_head.get()) < RING_CAP {
-            return true;
-        }
-        let h = tx_head.val.load(Ordering::Acquire);
-        self.cached_tx_head.set(h);
-        t.wrapping_sub(h) < RING_CAP
+        self.can_submit_with_limit(RING_CAP)
     }
 
     fn can_submit_data(&self) -> bool {
-        let (error, tx_head, tx_tail) = match &self.mode {
-            RingKind::Generic(r) => (&r.error, &r.tx_head, &r.tx_tail),
-            RingKind::Direct(r) => (&r.error, &r.tx_head, &r.tx_tail),
-        };
-        if error.load(Ordering::Acquire) {
-            return false;
-        }
-        let t = tx_tail.val.load(Ordering::Relaxed);
-        if t.wrapping_sub(self.cached_tx_head.get()) < RING_CAP - 8 {
-            return true;
-        }
-        let h = tx_head.val.load(Ordering::Acquire);
-        self.cached_tx_head.set(h);
-        t.wrapping_sub(h) < RING_CAP - 8
+        self.can_submit_with_limit(RING_CAP - 8)
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
@@ -1021,14 +1003,7 @@ impl StreamTransport for ThreadedLink {
         };
         match &self.mode {
             RingKind::Generic(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
                 if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
                     let h = r.tx_head.val.load(Ordering::Acquire);
@@ -1054,14 +1029,7 @@ impl StreamTransport for ThreadedLink {
                 Ok(Some(id))
             }
             RingKind::Direct(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
                 if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
                     let h = r.tx_head.val.load(Ordering::Acquire);
@@ -1102,14 +1070,7 @@ impl StreamTransport for ThreadedLink {
     ) -> Result<FastPoll> {
         match &self.mode {
             RingKind::Generic(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if h == t {
@@ -1135,14 +1096,7 @@ impl StreamTransport for ThreadedLink {
                 Ok(res)
             }
             RingKind::Direct(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if h == t {
@@ -1189,14 +1143,7 @@ impl StreamTransport for ThreadedLink {
     ) -> Result<usize> {
         match &self.mode {
             RingKind::Generic(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let start_h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if start_h == t {
@@ -1254,14 +1201,7 @@ impl StreamTransport for ThreadedLink {
                 Ok(count)
             }
             RingKind::Direct(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return Err(r
-                        .cause
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or(Error::Disconnected));
-                }
+                take_error(&r.error, &r.cause)?;
                 let start_h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if start_h == t {
