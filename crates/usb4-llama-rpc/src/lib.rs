@@ -56,6 +56,8 @@ struct Stream {
     rx_mr: OwnedMr,
     pipeline_send: bool,
     tx_window: usize,
+    rx_window: usize,
+    pending_recv: bool,
     staged: usize,
     pending_send: usize,
     received: usize,
@@ -133,8 +135,16 @@ impl Stream {
         }
         while !data.is_empty() {
             if self.received == self.consumed {
-                self.qp
-                    .post_standing_recv(RECV_WR, &self.rx_mr, 0..WINDOW, STREAM_TAG)?;
+                if !self.pending_recv {
+                    let offset = self.rx_window * WINDOW;
+                    self.qp.post_standing_recv(
+                        RECV_WR,
+                        &self.rx_mr,
+                        offset..offset + WINDOW,
+                        STREAM_TAG,
+                    )?;
+                    self.pending_recv = true;
+                }
                 // Arm the reply buffer before waiting for the request send completion.
                 // TX completion polling drives the RX queue as well.
                 self.submit()?;
@@ -168,6 +178,7 @@ impl Stream {
                 } else {
                     self.rx.poll_blocking(TIMEOUT)?
                 };
+                self.pending_recv = false;
                 if completion.status != WcStatus::Success {
                     return Err(Error::Disconnected);
                 }
@@ -184,10 +195,29 @@ impl Stream {
                 self.consumed = 0;
             }
             allow_idle = false;
-            let take = data.len().min(self.received - self.consumed);
-            self.rx_mr.read_bytes(self.consumed, &mut data[..take])?;
+            let (take, read_off, prepost_window) = plan_rx_copy(
+                data.len(),
+                self.received,
+                self.consumed,
+                self.rx_window,
+                self.pending_recv,
+            );
+            if let Some(next_win) = prepost_window {
+                let next_off = next_win * WINDOW;
+                self.qp.post_standing_recv(
+                    RECV_WR,
+                    &self.rx_mr,
+                    next_off..next_off + WINDOW,
+                    STREAM_TAG,
+                )?;
+                self.pending_recv = true;
+            }
+            self.rx_mr.read_bytes(read_off, &mut data[..take])?;
             self.consumed += take;
             data = &mut data[take..];
+            if self.consumed == self.received && self.pending_recv {
+                self.rx_window ^= 1;
+            }
         }
         Ok(())
     }
@@ -207,7 +237,10 @@ impl Usb4RpcConnection {
             tx_windows * WINDOW,
             AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
         )?;
-        let rx_mr = pd.alloc_mr(WINDOW, AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE)?;
+        let rx_mr = pd.alloc_mr(
+            2 * WINDOW,
+            AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+        )?;
         Ok(Self(Arc::new(Connection {
             stream: Mutex::new(Stream {
                 qp,
@@ -217,6 +250,8 @@ impl Usb4RpcConnection {
                 rx_mr,
                 pipeline_send,
                 tx_window: 0,
+                rx_window: 0,
+                pending_recv: false,
                 staged: 0,
                 pending_send: 0,
                 received: 0,
@@ -509,6 +544,20 @@ pub unsafe extern "C" fn usb4_rpc_close(conn: *mut Usb4RpcConnection) {
     });
 }
 
+/// Compute `(copy_len, rx_mr_offset, optional_prepost_window)` for the next buffered RX read.
+fn plan_rx_copy(
+    remaining: usize,
+    received: usize,
+    consumed: usize,
+    rx_window: usize,
+    pending_recv: bool,
+) -> (usize, usize, Option<usize>) {
+    let take = remaining.min(received - consumed);
+    let read_off = rx_window * WINDOW + consumed;
+    let prepost_window = (remaining > take && !pending_recv).then_some(rx_window ^ 1);
+    (take, read_off, prepost_window)
+}
+
 /// # Safety
 /// `listener` is null or a uniquely owned listener handle. No accept may be active.
 #[unsafe(no_mangle)]
@@ -520,4 +569,54 @@ pub unsafe extern "C" fn usb4_rpc_close_listener(listener: *mut Usb4RpcListener)
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_buffered_rx_plan_preposts_without_stray_recv() {
+        let mut rx_window = 0usize;
+        let mut pending_recv = false;
+        let mut consumed = 0usize;
+        let mut remaining = 2 * WINDOW + 17;
+
+        // First call: single-byte recv_after_idle on a 2*WINDOW + 17 message.
+        let mut received = WINDOW;
+        let (take, off, prepost) = plan_rx_copy(1, received, consumed, rx_window, pending_recv);
+        assert_eq!((take, off, prepost), (1, 0, None));
+        consumed += take;
+        remaining -= 1;
+
+        // Second call: recv_exact for remaining 2*WINDOW + 16 bytes across 3 chunks.
+        let mut posted_windows = Vec::new();
+        while remaining > 0 {
+            if received == consumed {
+                if !pending_recv {
+                    posted_windows.push(rx_window);
+                }
+                pending_recv = false;
+                received = remaining.min(WINDOW);
+                consumed = 0;
+            }
+            let (take, read_off, prepost) =
+                plan_rx_copy(remaining, received, consumed, rx_window, pending_recv);
+            assert_eq!(read_off, rx_window * WINDOW + consumed);
+            if let Some(next_win) = prepost {
+                assert_ne!(next_win, rx_window);
+                posted_windows.push(next_win);
+                pending_recv = true;
+            }
+            consumed += take;
+            remaining -= take;
+            if consumed == received && pending_recv {
+                rx_window ^= 1;
+            }
+        }
+        assert_eq!(posted_windows, vec![1, 0]);
+        assert!(!pending_recv);
+        assert_eq!(consumed, 17);
+        assert_eq!(rx_window, 0);
+    }
 }

@@ -259,6 +259,7 @@ impl Service {
         let mut last_expire = last_ctrl_poll;
         let mut last_now = last_expire;
         let mut idle_spins: u32 = 0;
+        let mut spinning = true;
 
         loop {
             if stopping() {
@@ -333,15 +334,19 @@ impl Service {
             match self.tick(now, check_accept, ctrl_mask, expire_inbound) {
                 Ok(true) => {
                     idle_spins = 0;
+                    spinning = true;
                     active = now;
                 }
                 Ok(false)
-                    if (idle_spins & 15) != 0 || now.saturating_duration_since(active) < budget =>
+                    if spinning
+                        && ((idle_spins & 15) != 0
+                            || now.saturating_duration_since(active) < budget) =>
                 {
                     idle_spins = idle_spins.wrapping_add(1);
                     std::hint::spin_loop();
                 }
                 Ok(false) => {
+                    spinning = false;
                     idle_spins = 0;
                     pollfds.clear();
                     pollfds.push(libc::pollfd {
@@ -349,6 +354,7 @@ impl Service {
                         events: libc::POLLIN,
                         revents: 0,
                     });
+                    let link_start = pollfds.len();
                     for &fd in &link_fds {
                         pollfds.push(libc::pollfd {
                             fd,
@@ -356,6 +362,8 @@ impl Service {
                             revents: 0,
                         });
                     }
+                    let link_end = pollfds.len();
+                    let wake_start = pollfds.len();
                     for &ci in &self.state.active_clients {
                         if let Some(c) = self.state.clients[ci].as_ref() {
                             pollfds.push(libc::pollfd {
@@ -376,12 +384,15 @@ impl Service {
                             });
                         }
                     }
+                    self.fabric.set_consumer_sleeping(true);
                     let client_posted = self.state.active_clients.iter().any(|&ci| {
                         self.state.clients[ci]
                             .as_ref()
                             .is_some_and(|c| c.ipc.has_doorbell())
                     });
-                    if client_posted {
+                    let link_pending = self.fabric.has_pending_rx();
+                    if client_posted || link_pending {
+                        self.fabric.set_consumer_sleeping(false);
                         for &ci in &self.state.active_clients {
                             if let Some(c) = self.state.clients[ci].as_ref() {
                                 c.ipc.set_daemon_sleeping(false);
@@ -389,14 +400,21 @@ impl Service {
                         }
                         active = Instant::now();
                         last_now = active;
+                        spinning = true;
                         continue;
                     }
                     let ready = {
-                        let ts = libc::timespec {
-                            tv_sec: 0,
-                            tv_nsec: 25_000,
+                        let delay = if link_fds.len() == self.fabric.port_count() {
+                            self.fabric
+                                .next_timer_delay(now)
+                                .min(Duration::from_millis(10))
+                        } else {
+                            Duration::from_micros(25)
                         };
-                        self.fabric.set_consumer_sleeping(true);
+                        let ts = libc::timespec {
+                            tv_sec: delay.as_secs() as libc::time_t,
+                            tv_nsec: delay.subsec_nanos() as libc::c_long,
+                        };
                         // SAFETY: pollfds and ts are valid initialized structs; sigmask is null.
                         unsafe {
                             libc::ppoll(
@@ -408,15 +426,27 @@ impl Service {
                         }
                     };
                     self.fabric.set_consumer_sleeping(false);
+                    if ready > 0 {
+                        for (k, pfd) in pollfds[link_start..link_end].iter().enumerate() {
+                            if pfd.revents & libc::POLLIN != 0 {
+                                self.fabric.drain_port_wake(k);
+                            }
+                        }
+                    }
+                    let mut wake_idx = wake_start;
                     for &ci in &self.state.active_clients {
                         if let Some(c) = self.state.clients[ci].as_ref() {
                             c.ipc.set_daemon_sleeping(false);
-                            c.ipc.drain_wake();
+                            if ready > 0 && (pollfds[wake_idx].revents & libc::POLLIN) != 0 {
+                                c.ipc.drain_wake();
+                            }
+                            wake_idx += 1;
                         }
                     }
                     if ready > 0 {
                         active = Instant::now();
                         last_now = active;
+                        spinning = true;
                         if pollfds[0].revents != 0
                             || pollfds[ctrl_start..].iter().any(|p| p.revents != 0)
                         {
@@ -572,81 +602,82 @@ impl Service {
                 }
             }
 
-            if self.state.clients[ci].as_mut().unwrap().ipc.poll_doorbell() {
-                let free_mask = !self.state.clients[ci].as_ref().unwrap().active_jobs;
-                let mut m = free_mask;
-                while m != 0 {
-                    let si = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if let Some(mut d) = self.state.clients[ci].as_mut().unwrap().ipc.claim(si)? {
-                        progress = true;
-                        if d.op == OP_STATS {
-                            let mut payload = Vec::new();
-                            if d.flags == STATS_LINKS {
-                                let count = self.fabric.link_payload_bytes().len();
-                                if count > WINDOW / LINK_STATS_BYTES {
-                                    self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
-                                    continue;
-                                }
-                                payload.reserve_exact(count * LINK_STATS_BYTES);
-                                for (tx, rx) in self.fabric.link_payload_bytes() {
-                                    payload.extend_from_slice(&tx.to_le_bytes());
-                                    payload.extend_from_slice(&rx.to_le_bytes());
-                                }
+            let mut m = {
+                let c = self.state.clients[ci].as_mut().unwrap();
+                let _ = c.ipc.poll_doorbell();
+                c.ipc.take_posted_mask() & !c.active_jobs
+            };
+            while m != 0 {
+                let si = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(mut d) = self.state.clients[ci].as_mut().unwrap().ipc.claim(si)? {
+                    progress = true;
+                    if d.op == OP_STATS {
+                        let mut payload = Vec::new();
+                        if d.flags == STATS_LINKS {
+                            let count = self.fabric.link_payload_bytes().len();
+                            if count > WINDOW / LINK_STATS_BYTES {
+                                self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                                continue;
                             }
-                            d.length = payload.len() as u32;
-                            d.peer = self.fabric.node;
-                            d.connection = self.fabric.transmitted;
-                            d.request = self.fabric.received;
-                            d.listener = self.fabric.forwarded;
-                            d.flags = u32::from(self.fabric.ready());
-                            d.total = self.fabric.data_tx_bytes;
-                            d.offset = self.fabric.data_rx_bytes;
-                            self.state.clients[ci]
-                                .as_mut()
-                                .unwrap()
-                                .ipc
-                                .publish(si, d, &payload, COMPLETE)?;
-                        } else if d.op == OP_LISTEN {
-                            if self.state.listeners.len() >= LIMIT {
-                                return Err(Error::Exhausted);
+                            payload.reserve_exact(count * LINK_STATS_BYTES);
+                            for (tx, rx) in self.fabric.link_payload_bytes() {
+                                payload.extend_from_slice(&tx.to_le_bytes());
+                                payload.extend_from_slice(&rx.to_le_bytes());
                             }
-                            if d.listener >> 32
-                                != self.state.clients[ci].as_ref().unwrap().ipc.namespace
-                                || self.state.listeners.contains_key(&d.listener)
-                            {
-                                return Err(Error::Protocol("listener namespace"));
-                            }
-                            self.state.listeners.insert(d.listener, ci);
-                            self.state.clients[ci].as_mut().unwrap().ipc.publish(
-                                si,
-                                d,
-                                &[],
-                                COMPLETE,
-                            )?;
-                        } else {
-                            if d.op == OP_CONNECT {
-                                d.connection = self.state.next_id()?;
-                                d.listener = d.total;
-                            }
-                            let client = self.state.clients[ci].as_mut().unwrap();
-                            let seq = client.next_seq;
-                            client.next_seq += 1;
-                            client.set_job(
-                                si,
-                                Some(Job {
-                                    d,
-                                    seq,
-                                    phase: 0,
-                                    started: now,
-                                    cursor: 0,
-                                    progress: 0,
-                                    limit: 0,
-                                    received: 0,
-                                    mr_pinned: false,
-                                }),
-                            );
                         }
+                        d.length = payload.len() as u32;
+                        d.peer = self.fabric.node;
+                        d.connection = self.fabric.transmitted;
+                        d.request = self.fabric.received;
+                        d.listener = self.fabric.forwarded;
+                        d.flags = u32::from(self.fabric.ready());
+                        d.total = self.fabric.data_tx_bytes;
+                        d.offset = self.fabric.data_rx_bytes;
+                        self.state.clients[ci]
+                            .as_mut()
+                            .unwrap()
+                            .ipc
+                            .publish(si, d, &payload, COMPLETE)?;
+                    } else if d.op == OP_LISTEN {
+                        if self.state.listeners.len() >= LIMIT {
+                            return Err(Error::Exhausted);
+                        }
+                        if d.listener >> 32
+                            != self.state.clients[ci].as_ref().unwrap().ipc.namespace
+                            || self.state.listeners.contains_key(&d.listener)
+                        {
+                            return Err(Error::Protocol("listener namespace"));
+                        }
+                        self.state.listeners.insert(d.listener, ci);
+                        self.state.clients[ci].as_mut().unwrap().ipc.publish(
+                            si,
+                            d,
+                            &[],
+                            COMPLETE,
+                        )?;
+                    } else {
+                        if d.op == OP_CONNECT {
+                            d.connection = self.state.next_id()?;
+                            d.listener = d.total;
+                        }
+                        let client = self.state.clients[ci].as_mut().unwrap();
+                        let seq = client.next_seq;
+                        client.next_seq += 1;
+                        client.set_job(
+                            si,
+                            Some(Job {
+                                d,
+                                seq,
+                                phase: 0,
+                                started: now,
+                                cursor: 0,
+                                progress: 0,
+                                limit: 0,
+                                received: 0,
+                                mr_pinned: false,
+                            }),
+                        );
                     }
                 }
             }
@@ -678,6 +709,30 @@ impl Service {
             let Some(c) = self.state.clients[ci].as_ref() else {
                 continue;
             };
+            if c.active_jobs == 0 {
+                continue;
+            }
+            if c.active_jobs.is_power_of_two() {
+                let si = c.active_jobs.trailing_zeros() as usize;
+                if let Some(job) = c.jobs[si] {
+                    let idle_wait =
+                        job.d.op == OP_ACCEPT || (job.d.op == OP_RECV && job.phase == 0);
+                    if !idle_wait
+                        && expire_inbound
+                        && now.saturating_duration_since(job.started) > self.state.timeout
+                    {
+                        eprintln!(
+                            "IPC operation timed out (op={}, phase={}, peer={}, connection={})",
+                            job.d.op, job.phase, job.d.peer, job.d.connection
+                        );
+                        self.state.drop_client(ci)?;
+                        progress = true;
+                    } else {
+                        progress |= self.state.advance(&mut self.fabric, ci, si, job, now)?;
+                    }
+                }
+                continue;
+            }
             // Process active jobs in deterministic submission order (`op.id` for `OP_RECV`,
             // daemon intake `seq` otherwise) so wrapped IPC slot indices never reorder receives.
             let mut order = [((0u8, 0u64, 0u64), 0usize); SLOTS];
@@ -890,8 +945,12 @@ impl ServiceState {
     }
 
     fn complete(&mut self, ci: usize, si: usize, mut d: Descriptor, status: i32) -> Result<()> {
-        self.pipe_sends.remove(&(ci, si));
-        self.pipe_recvs.remove(&(ci, si));
+        if !self.pipe_sends.is_empty() {
+            self.pipe_sends.remove(&(ci, si));
+        }
+        if !self.pipe_recvs.is_empty() {
+            self.pipe_recvs.remove(&(ci, si));
+        }
         if let Some(j) = self.clients[ci].as_ref().unwrap().jobs[si] {
             if j.mr_pinned {
                 self.finish_mr_operation(ci, d.local_mr_id);
@@ -1152,10 +1211,16 @@ impl ServiceState {
                     return Ok(());
                 };
                 let key = (h.source, h.connection, h.request);
-                if self.failed_inbound_writes.contains(&key) {
+                if !self.failed_inbound_writes.is_empty()
+                    && self.failed_inbound_writes.contains(&key)
+                {
                     return Ok(());
                 }
-                let previous = self.inbound_writes.get(&key).copied();
+                let previous = if self.inbound_writes.is_empty() {
+                    None
+                } else {
+                    self.inbound_writes.get(&key).copied()
+                };
                 let total = h.total as usize;
                 let consistent = previous.is_none_or(|entry| {
                     let first = entry.header;
@@ -1196,7 +1261,9 @@ impl ServiceState {
                     None
                 };
                 if let Some(status) = status {
-                    self.inbound_writes.remove(&key);
+                    if previous.is_some() {
+                        self.inbound_writes.remove(&key);
+                    }
                     self.record_failed_inbound_write(key);
                     self.send_op_error(
                         h.source,
@@ -1210,7 +1277,13 @@ impl ServiceState {
                 let received_bytes = previous.map_or(0, |entry| entry.received_bytes) + data.len();
                 let complete = received_bytes == total;
                 if complete {
-                    self.inbound_writes.remove(&key);
+                    if previous.is_some() {
+                        self.inbound_writes.remove(&key);
+                    }
+                } else if let Some(entry) = self.inbound_writes.get_mut(&key) {
+                    entry.received_bytes = received_bytes;
+                    entry.bitmap = bitmap?;
+                    entry.started = now;
                 } else {
                     self.inbound_writes.insert(
                         key,
