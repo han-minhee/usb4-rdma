@@ -29,9 +29,12 @@ const CTRL_MSG_BYTES: usize = 24;
 #[repr(C, align(64))]
 struct ArenaHeader {
     doorbell: AtomicU64,
+    posted_mask: AtomicU64,
     daemon_sleeping: AtomicBool,
-    _pad: [u8; 55],
+    _pad: [u8; 47],
 }
+
+const _: () = assert!(size_of::<ArenaHeader>() == 64);
 
 #[repr(C, align(64))]
 struct Slot {
@@ -125,6 +128,11 @@ impl Mapping {
     fn doorbell(&self) -> &AtomicU64 {
         // SAFETY: mmap is page-aligned and starts with a zero-initialized cache-aligned ArenaHeader.
         unsafe { &(*self.ptr.as_ptr()).header.doorbell }
+    }
+
+    fn posted_mask(&self) -> &AtomicU64 {
+        // SAFETY: mmap is page-aligned and ArenaHeader begins with zero-initialized atomic fields.
+        unsafe { &(*self.ptr.as_ptr()).header.posted_mask }
     }
 
     fn daemon_sleeping(&self) -> &AtomicBool {
@@ -345,7 +353,7 @@ impl Client {
                 (&mut *s.data.get())[..data.len()].copy_from_slice(data);
             }
             s.state.store(POSTED, Ordering::Release);
-            self.map.doorbell().fetch_add(1, Ordering::SeqCst);
+            self.map.posted_mask().fetch_or(1u64 << i, Ordering::SeqCst);
             if self.map.daemon_sleeping().load(Ordering::SeqCst) {
                 wake_eventfd(self.wake_fd.as_raw_fd());
             }
@@ -466,7 +474,17 @@ impl ServerClient {
     }
 
     pub fn has_doorbell(&self) -> bool {
-        self.map.doorbell().load(Ordering::SeqCst) != self.seen_doorbell
+        self.map.posted_mask().load(Ordering::SeqCst) != 0
+            || self.map.doorbell().load(Ordering::SeqCst) != self.seen_doorbell
+    }
+
+    /// Atomically claim and clear the bitmask of newly posted IPC slots.
+    pub fn take_posted_mask(&mut self) -> u64 {
+        if self.map.posted_mask().load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            self.map.posted_mask().swap(0, Ordering::AcqRel)
+        }
     }
 
     /// Returns true once whenever the client has published new slot activity.

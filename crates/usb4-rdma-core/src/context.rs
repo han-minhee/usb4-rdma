@@ -1,5 +1,6 @@
 //! Context, ProtectionDomain, CompletionQueue, and multi-window RDMA progress engine.
 
+use crate::fast_hash::FastMap;
 use crate::ipc::*;
 use crate::{
     Error, Result,
@@ -11,7 +12,7 @@ use crate::{
     qp::{ConnectionRequest, Listener, QueuePair},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     os::fd::OwnedFd,
     path::Path,
     sync::{Arc, Mutex},
@@ -87,16 +88,18 @@ pub(crate) struct PendingOp {
 pub(crate) struct ContextInner {
     pub client: Client,
     pub last_alive: Instant,
+    pub last_now: Instant,
+    pub poll_count: u32,
     failed: bool,
     pub next_cq_id: u64,
     pub next_listener_low: u32,
     pub next_local_mr_key: u64,
     pub next_wire_request: u64,
     pub next_op_id: u64,
-    pub cqs: BTreeMap<u64, VecDeque<WorkCompletion>>,
-    pub qp_send_seq: BTreeMap<u64, u64>,
-    pub qp_send_active: BTreeMap<u64, u64>,
-    pub qp_send_queued: BTreeMap<u64, VecDeque<u64>>,
+    pub cqs: FastMap<u64, VecDeque<WorkCompletion>>,
+    pub qp_send_seq: FastMap<u64, u64>,
+    pub qp_send_active: FastMap<u64, u64>,
+    pub qp_send_queued: FastMap<u64, VecDeque<u64>>,
     pub ops: Vec<PendingOp>,
     finished_ops: Vec<(u64, WorkCompletion)>,
     pub op_timeout: Duration,
@@ -129,13 +132,13 @@ impl ContextInner {
         let ordered_send = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
         self.ops.push(op);
         if ordered_send {
-            if let std::collections::btree_map::Entry::Vacant(e) = self.qp_send_active.entry(qp_id)
-            {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.qp_send_active.entry(qp_id) {
                 e.insert(id);
             } else {
                 self.qp_send_queued.entry(qp_id).or_default().push_back(id);
             }
         }
+        self.last_now = Instant::now();
         self.drive_all()
     }
 
@@ -165,7 +168,14 @@ impl ContextInner {
         if self.failed {
             return Ok(());
         }
-        let now = Instant::now();
+        let now = if (self.poll_count & 31) == 0 {
+            let t = Instant::now();
+            self.last_now = t;
+            t
+        } else {
+            self.last_now
+        };
+        self.poll_count = self.poll_count.wrapping_add(1);
         if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(20) {
             if self.client.alive().is_err() {
                 self.fail_pending();
@@ -205,6 +215,9 @@ impl ContextInner {
             Ok(())
         })();
 
+        if !finished.is_empty() {
+            self.last_now = Instant::now();
+        }
         for (id, wc) in finished.drain(..) {
             if let Some(pos) = ops.iter().position(|o| o.id == id) {
                 let op = ops.remove(pos);
@@ -680,12 +693,11 @@ impl ContextInner {
                 if op.err_status.is_some() {
                     return Ok(None);
                 }
-                let max_inflight =
-                    if matches!(op.target, LocalTarget::SharedMr { .. }) && op.total_len > WINDOW {
-                        PIPELINE_WINDOWS
-                    } else {
-                        1
-                    };
+                let max_inflight = if op.total_len > WINDOW {
+                    PIPELINE_WINDOWS
+                } else {
+                    1
+                };
                 while op.in_flight.len() < max_inflight
                     && (op.cursor < op.total_len || (op.total_len == 0 && !op.posted_zero))
                 {
@@ -750,20 +762,23 @@ pub struct Context {
 impl Context {
     pub fn open(socket: impl AsRef<Path>) -> Result<Self> {
         let client = Client::connect(socket.as_ref())?;
+        let now = Instant::now();
         Ok(Self {
             inner: Arc::new(Mutex::new(ContextInner {
                 client,
-                last_alive: Instant::now(),
+                last_alive: now,
+                last_now: now,
+                poll_count: 0,
                 failed: false,
                 next_cq_id: 1,
                 next_listener_low: 1,
                 next_local_mr_key: 1u64 << 63,
                 next_wire_request: 1,
                 next_op_id: 1,
-                cqs: BTreeMap::new(),
-                qp_send_seq: BTreeMap::new(),
-                qp_send_active: BTreeMap::new(),
-                qp_send_queued: BTreeMap::new(),
+                cqs: FastMap::with_capacity_and_hasher(8, Default::default()),
+                qp_send_seq: FastMap::with_capacity_and_hasher(8, Default::default()),
+                qp_send_active: FastMap::with_capacity_and_hasher(8, Default::default()),
+                qp_send_queued: FastMap::with_capacity_and_hasher(8, Default::default()),
                 ops: Vec::with_capacity(MAX_PENDING_OPS),
                 finished_ops: Vec::with_capacity(MAX_PENDING_OPS),
                 op_timeout: DEFAULT_OP_TIMEOUT,
@@ -959,6 +974,36 @@ impl CompletionQueue {
         }; 1];
         let n = self.poll(&mut buf)?;
         Ok((n == 1).then_some(buf[0]))
+    }
+
+    /// Pop one completion without re-driving the progress engine.
+    pub(crate) fn poll_cached_one(&self) -> Result<Option<WorkCompletion>> {
+        let mut inner = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        let Some(q) = inner.cqs.get_mut(&self.id) else {
+            return Err(Error::Stale);
+        };
+        Ok(q.pop_front())
+    }
+
+    /// Drive progress once and pop up to one completion from each queue under a single lock.
+    pub(crate) fn poll_pair(
+        &self,
+        other: &CompletionQueue,
+    ) -> Result<(Option<WorkCompletion>, Option<WorkCompletion>)> {
+        if !Arc::ptr_eq(&self.inner, &other.inner) {
+            return Err(Error::InvalidArg(
+                "completion queues belong to different contexts",
+            ));
+        }
+        let mut inner = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        inner.drive_all()?;
+        let first = inner.cqs.get_mut(&self.id).ok_or(Error::Stale)?.pop_front();
+        let second = inner
+            .cqs
+            .get_mut(&other.id)
+            .ok_or(Error::Stale)?
+            .pop_front();
+        Ok((first, second))
     }
 
     pub fn poll_blocking(&self, timeout: Duration) -> Result<WorkCompletion> {

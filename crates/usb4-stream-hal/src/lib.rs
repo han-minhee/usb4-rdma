@@ -95,6 +95,32 @@ pub trait StreamTransport: Send {
     }
 
     fn set_consumer_sleeping(&self, _sleeping: bool) {}
+
+    fn has_pending_rx(&self) -> bool {
+        false
+    }
+
+    fn drain_wake_fd(&self) {}
+
+    fn poll_fast_batch(
+        &mut self,
+        max: usize,
+        on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
+        on_event: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<usize> {
+        let mut count = 0;
+        while count < max {
+            match self.poll_fast(on_rx)? {
+                FastPoll::Delivered => count += 1,
+                FastPoll::Event(event) => {
+                    on_event(event)?;
+                    count += 1;
+                }
+                FastPoll::None => break,
+            }
+        }
+        Ok(count)
+    }
 }
 
 /// Cooperative exclusive ownership follows the opened device inode, including

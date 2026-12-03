@@ -1,4 +1,4 @@
-use super::rma::{self, Job as RmaJob, RMA_MAX_CHUNK, Request as RmaRequest};
+use super::rma::{self, Job as RmaJob, PendingRmaReply, RMA_MAX_CHUNK, Request as RmaRequest};
 use super::wire::{
     ADDRESS_BYTES, Address, EAGER_LIMIT, HELLO_BYTES, Header, Kind, Link, MAX_MESSAGE, Transport,
     USB_BULK_CHUNK, Usb, invalid, sdk,
@@ -157,7 +157,7 @@ struct Peer {
     last_offer: u64,
     pending_eager_acks: usize,
     control: VecDeque<Header>,
-    rma_reply: Option<Header>,
+    rma_reply: Option<PendingRmaReply>,
     reply_bytes: Vec<u8>,
 }
 
@@ -222,7 +222,7 @@ impl Endpoint {
             sends: VecDeque::with_capacity(REQUESTS),
             memory: HostMemory::new(256).map_err(sdk)?,
             rma: VecDeque::with_capacity(REQUESTS),
-            rma_scratch: vec![0; EAGER_LIMIT],
+            rma_scratch: Vec::new(),
             posted: VecDeque::with_capacity(REQUESTS),
             offers: VecDeque::with_capacity(PEERS * CREDITS),
             eager_bytes: vec![0; PEERS * CREDITS * EAGER_LIMIT].into_boxed_slice(),
@@ -255,7 +255,7 @@ impl Endpoint {
             pending_eager_acks: 0,
             control: VecDeque::with_capacity(CREDITS * 2),
             rma_reply: None,
-            reply_bytes: vec![0; EAGER_LIMIT],
+            reply_bytes: Vec::new(),
         });
         Ok((self.peers.len() - 1) as u64)
     }
@@ -813,7 +813,8 @@ impl Endpoint {
             link.stage(header, &[])?;
             return Ok(true);
         }
-        if let Some(mut header) = self.peers[peer].rma_reply {
+        if let Some(reply) = self.peers[peer].rma_reply {
+            let mut header = reply.header();
             let can_send = if header.body <= EAGER_LIMIT {
                 link.can_send_small()
             } else {
@@ -822,7 +823,8 @@ impl Endpoint {
             if can_send {
                 self.peers[peer].rma_reply = None;
                 self.attach_eager_ack(peer, &mut header);
-                link.stage(header, &self.peers[peer].reply_bytes[..header.body])?;
+                let memory = &self.memory;
+                link.stage_with(header, None, |dst| reply.write_body(memory, dst))?;
                 return Ok(true);
             }
         }
@@ -836,10 +838,20 @@ impl Endpoint {
                 .any(|send| send.peer == peer && send.id < job.id)
             && ((job.next_is_bulk(max_rma) && link.can_send_bulk())
                 || (!job.next_is_bulk(max_rma) && link.can_send_small()))
-            && let Some(mut header) = job.prepare(&mut self.rma_scratch, max_rma)
+            && let Some((mut header, offset, len)) = job.prepare_header(max_rma)
         {
             self.attach_eager_ack(peer, &mut header);
-            link.stage(header, &self.rma_scratch[..header.body])?;
+            // Borrow `job` from `self.rma` after `attach_eager_ack` so the closure reads directly
+            // from the user buffer into `link` without an intermediate `rma_scratch` copy.
+            let job = self
+                .rma
+                .iter()
+                .find(|job| job.peer == peer && job.id == header.id)
+                .expect("prepared RMA job exists");
+            link.stage_with(header, None, |dst| {
+                job.encode_body(offset, len, dst);
+                Ok(())
+            })?;
             return Ok(true);
         }
         if link.can_send_bulk()
@@ -1046,11 +1058,10 @@ impl Endpoint {
                 if peer.rma_reply.is_some() {
                     return Err(invalid());
                 }
-                peer.rma_reply = Some(rma::target(
+                peer.rma_reply = Some(rma::parse_target(
                     &mut self.memory,
                     h,
                     body,
-                    &mut peer.reply_bytes,
                     USB_BULK_CHUNK,
                 )?);
             }
