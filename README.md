@@ -16,26 +16,20 @@
 
 [Rust crate guide](crates/README.md) · [Roadmap](docs/ROADMAP.md)
 
-## Baseline performance (v0.1)
+## Host performance
 
-Measured between two Ryzen AI Max+ 395 / Radeon 8060S hosts connected by two 40 Gbit/s USB4 cables vs. 10 GbE TCP:
+Measured on December 5, 2026 at `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts with two 40 Gbit/s USB4 cables and 10 GbE.
 
-| Workload | 10 GbE TCP | Dual USB4 (`--backend usb4-busy-poll`) |
+| Workload | 10 GbE TCP | Dual USB4 (4 streams) |
 | --- | ---: | ---: |
-| 16 MiB full-duplex RDMA write (4 streams) | 4.69 Gbit/s | **73.81 Gbit/s** (74.17 paired) |
-| 16 MiB unidirectional RDMA write / read (4 streams) | 9.39 Gbit/s | **41.92 / 42.20 Gbit/s** |
-| 64 B host RDMA write / read p50 | 33.8 µs | **13.6 / 13.1 µs** |
-| 1 MiB host `f32` SUM AllReduce p50 (algbw) | 3,609 µs (0.29 GB/s) | **293.9 µs (3.55 GB/s)** |
-| 64 MiB Open MPI one-way goodput | 9.40 Gbit/s | **12.04 Gbit/s** |
-| 16 MiB RCCL BF16 AllReduce p50 | 16.11 ms | **10.78 ms** |
-| Qwen Flash Next TP=2 (`1,024` tokens, `c=4`) TTFT / throughput | 5.90 s / 15.43 tok/s | **2.67 s / 23.94 tok/s** |
+| 16 MiB full duplex, both directions combined | 16.31 Gbit/s | **76.46 Gbit/s** |
+| 16 MiB one-way goodput (USB4 write / read) | 9.37 Gbit/s | **38.44 / 40.65 Gbit/s** |
+| 64 B ping-pong half-RTT p50 | 34.9 µs | **6.7 µs** |
+| 1 MiB host `f32` SUM AllReduce p50 | 1,270 µs | **299.1 µs** |
 
-![16 MiB full-duplex goodput across 10 GbE and USB4](benchmarks/results/roofline-duplex.png)
-
-[Latency & write plots](benchmarks/README.md#host-rdma-and-layered-roofline) ·
-[MPI results](benchmarks/README.md#native-mpi) ·
-[RCCL results](benchmarks/README.md#rocm-rccl) ·
-[Inference results](benchmarks/README.md#two-host-rocm-inference)
+[Benchmark results and run settings](benchmarks/README.md#december-5-2026) ·
+[Stock llama.cpp serving](benchmarks/README.md#stock-llamacpp-serving) ·
+[v0.1 results and plots](benchmarks/README.md#v01-baselines)
 
 ## Docs
 
