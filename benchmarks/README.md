@@ -1,8 +1,67 @@
 # Benchmarks
 
-Measured on two FEVM FAEX1 hosts (Ryzen AI Max+ 395 / Radeon 8060S) over two 40 Gbit/s USB4 Gen3x2 cables (`76.38 Gbit/s` raw line rate after framing) vs. 10 GbE TCP. See [docs/BENCHMARK.md](../docs/BENCHMARK.md) for reproduction commands.
+See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
-## Host RDMA and layered roofline
+## December 5, 2026
+
+### Host RDMA and 10 GbE TCP
+
+Measured at `usb4-rdma` commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The USB4 fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. The table reports the median across the three trials. [Run receipt and per-stream counters](results/transport-20261205.json)
+
+| Metric | Dual USB4 | 10 GbE TCP |
+| --- | ---: | ---: |
+| 64 B ping-pong half-RTT p50 | 6.69 µs | 34.90 µs |
+| 64 B RDMA write / read completion p50 | 12.04 / 11.47 µs | — |
+| 64 KiB RDMA write / read completion p50 | 49.24 / 47.68 µs | — |
+| 16 MiB one-way write / read goodput | 38.44 / 40.65 Gbit/s | 9.37 Gbit/s |
+| 16 MiB combined full-duplex goodput | 76.46 Gbit/s | 16.31 Gbit/s |
+| 1 MiB host `f32` SUM AllReduce p50 | 299.1 µs | 1,270.5 µs |
+
+The USB4 duplex result ranged from 72.90 to 76.63 Gbit/s. All three trials completed the RDMA CRC32 and AllReduce value checks. Each USB4 stream's sent bytes matched its peer's received bytes.
+
+### USB4 GGML RPC byte stream
+
+Three trials per setting on the same four-stream fabric, with 100 measured CRC32-checked exchanges per cell. Values are medians across trials. Round-trip timing includes the peer's CRC32 response. The payload counters matched all warmup and measured bytes in each direction. [Run receipt](results/rpc-stream-20261205.json)
+
+| Metric | One send window | Two pipelined send windows |
+| --- | ---: | ---: |
+| 64 B RTT p50, active | 24.16 µs | 25.20 µs |
+| 64 B RTT p50 after 10 ms idle | 53.38 µs | 57.21 µs |
+| 16 MiB verified goodput | 16.10 Gbit/s | 16.74 Gbit/s |
+
+### Native Open MPI over USB4
+
+Open MPI 5.0.11 with libfabric 2.7.0 and one rank per host on the four-stream fabric. Two timed trials exited cleanly after verifying the received data. [Run receipt](results/native-mpi-20261205.json)
+
+| Metric | Dual USB4 median |
+| --- | ---: |
+| 8 B ping-pong half-RTT p50 | 15.04 µs |
+| 8 KiB ping-pong half-RTT p50 | 26.99 µs |
+| 16 MiB one-way goodput | 29.52 Gbit/s |
+| 64 MiB one-way goodput | 33.17 Gbit/s |
+
+Additional USB4 trials aborted with OFI progress errors during transfer or shutdown. The 10 GbE MPI control failed to connect its ranks.
+
+RCCL 2.30.7 selected `Usb4Rdma` on both ranks and stopped at a TCP bootstrap connection error.
+
+### Stock llama.cpp serving
+
+Gemma 4 31B IT Q8_0 on stock `llama-server` at upstream commit `0a06981`, built with ROCm 10.1 for Radeon 8060S. Both configurations used the same weights, F16 KV cache, four 2,048-token slots, and 64 generated tokens per request. The two-GPU run used the 1:1 layer-split setting and stock RPC over 10 GbE TCP. Each cell used one warmup burst and five timed bursts with prompt reuse disabled. [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing and output receipts](results/llama-serving-20261205.json)
+
+| Prompt tokens | Concurrency | Single-GPU TTFT p50 | Two-GPU TCP TTFT p50 | Single-GPU aggregate | Two-GPU TCP aggregate |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 0.76 s | 0.78 s | 6.09 tok/s | 5.70 tok/s |
+| 1,024 | 1 | 5.53 s | 4.01 s | 4.06 tok/s | 4.28 tok/s |
+| 128 | 4 | 2.94 s | 2.28 s | 18.91 tok/s | 18.30 tok/s |
+| 1,024 | 4 | 16.84 s | 11.33 s | 7.28 tok/s | 8.98 tok/s |
+
+TTFT is the median client time to the first generated token. Aggregate throughput is the median burst rate, including prompt evaluation. Forty-six of 50 paired requests produced identical output token sequences. The receipt also records the server's prefill and decode rates.
+
+## v0.1 baselines
+
+Measured on two FEVM FAEX1 hosts (Ryzen AI Max+ 395 / Radeon 8060S) over two 40 Gbit/s USB4 Gen3x2 cables (`76.38 Gbit/s` raw line rate after framing) vs. 10 GbE TCP.
+
+### Host RDMA and layered roofline
 
 [One-way writes](results/roofline-write.png) · [Full duplex](results/roofline-duplex.png) · [Latency](results/roofline-latency.png) · [Goodput scaling](results/roofline-goodput-scaling.png) · [Latency scaling](results/roofline-latency-scaling.png) · [Host AllReduce](results/roofline-allreduce.png)
 
@@ -21,7 +80,7 @@ Measured on two FEVM FAEX1 hosts (Ryzen AI Max+ 395 / Radeon 8060S) over two 40 
 | Host `f32` AllReduce 1 MiB p50 / algbw | **293.9 µs** / **3.55 GB/s** | 3,609.3 µs / 0.29 GB/s |
 | Host `f32` AllReduce 4 MiB p50 / algbw | **1,303.6 µs** / **3.24 GB/s** | 14,276.0 µs / 0.29 GB/s |
 
-## Native MPI
+### Native MPI
 
 [MPI goodput](results/native-mpi-goodput.png) · [MPI ping-pong](results/native-mpi-latency.png) · [Session receipts](results/native-mpi.json) · [Soak receipts](results/native-mpi-stability.json)
 
@@ -32,7 +91,7 @@ Measured on two FEVM FAEX1 hosts (Ryzen AI Max+ 395 / Radeon 8060S) over two 40 
 
 Bonded 8 KiB half-RTT: `403 µs` p50 / `962 µs` p99 (`47 / 50 µs` on 10 GbE). A 4-rank 30-minute soak completed `2,197,656` verified rounds and exited nonzero in `1.91 s` on controlled peer stop.
 
-## ROCm RCCL
+### ROCm RCCL
 
 [8 KiB latency](results/rccl-link-8kib.png) · [16 MiB latency](results/rccl-link-16mib.png) · [Link receipts](results/link-profile-20261125.json) · [Suite receipts](results/rccl-v01.json)
 
@@ -45,7 +104,7 @@ Two-rank BF16 AllReduce (Ring, Simple, 1 channel, slower rank reported):
 | 2 cables, readiness | 0.291 ms | 1.205 ms | 11.90 ms |
 | 2 cables, busy polling | 0.193 ms | 1.628 ms | **10.78 ms** |
 
-## Two-host ROCm inference
+### Two-host ROCm inference
 
 [Qwen TTFT](results/llm-v01-qwen-ttft.png) · [Qwen throughput](results/llm-v01-qwen-throughput.png) · [Gemma TTFT](results/llm-v01-gemma-ttft.png) · [Gemma throughput](results/llm-v01-gemma-throughput.png) · [Receipts](results/llm-v01.json)
 
