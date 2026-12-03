@@ -12,7 +12,7 @@ use std::{
     os::fd::RawFd,
     time::{Duration, Instant},
 };
-use usb4_stream_hal::{Event, FastPoll, StreamTransport};
+use usb4_stream_hal::{Event, StreamTransport};
 
 type LocalRxCallback<'a> = &'a mut dyn FnMut(FrameHeader, &[u8]) -> Result<()>;
 
@@ -49,6 +49,7 @@ pub struct LinkFailure {
 
 struct Port {
     peer: NodeId,
+    speed_mbps: u64,
     backend: Box<dyn StreamTransport>,
     ready: bool,
     nonce: u64,
@@ -65,6 +66,7 @@ struct Port {
     incoming_control: VecDeque<Packet>,
     credits: [usize; 2],
     receive_credits: [usize; 2],
+    pending_credit_return: [usize; 2],
     turn: bool,
     inflight_bytes: u64,
     control_burst: usize,
@@ -78,6 +80,7 @@ pub struct Fabric {
     pub routes: Routes,
     ports: Vec<Port>,
     depth: usize,
+    credit_threshold: usize,
     delivered: VecDeque<(usize, Packet)>,
     delivered_control: VecDeque<Packet>,
     failed: bool,
@@ -87,7 +90,10 @@ pub struct Fabric {
     active_probe_interval: Duration,
     last_timers_check: Option<Instant>,
     peer_ports: FastMap<NodeId, Vec<usize>>,
+    tx_routes: FastMap<(NodeId, NodeId), (NodeId, bool)>,
+    rx_routes: FastMap<(NodeId, NodeId), (NodeId, bool)>,
     assignments: FastMap<(u32, u32, u64, u64), usize>,
+    pending_events: Vec<Event>,
     pub transmitted: u64,
     pub received: u64,
     pub forwarded: u64,
@@ -126,7 +132,8 @@ impl Fabric {
         let mut ports = Vec::new();
         let now = Instant::now();
         for backend in links {
-            let peer = backend.capabilities().peer;
+            let caps = backend.capabilities();
+            let peer = caps.peer;
             if !c
                 .links
                 .iter()
@@ -144,6 +151,7 @@ impl Fabric {
             control.push_back(Packet::new(hello, &routes.digest)?);
             ports.push(Port {
                 peer,
+                speed_mbps: caps.speed_mbps.max(1) as u64,
                 backend,
                 ready: false,
                 nonce,
@@ -160,6 +168,7 @@ impl Fabric {
                 incoming_control: VecDeque::with_capacity(depth * 4),
                 credits: [0; 2],
                 receive_credits: [0; 2],
+                pending_credit_return: [0; 2],
                 turn: false,
                 inflight_bytes: 0,
                 control_burst: 0,
@@ -205,14 +214,29 @@ impl Fabric {
             }
             peer_ports.insert(peer, ordered);
         }
+        let mut tx_routes = FastMap::with_capacity_and_hasher(64, Default::default());
+        let mut rx_routes = FastMap::with_capacity_and_hasher(64, Default::default());
+        for (&(src, dst), path) in routes.iter_paths() {
+            if let Some(pos) = path.iter().position(|&n| n == node) {
+                let direct = path.len() == 2;
+                if pos + 1 < path.len() {
+                    tx_routes.insert((src, dst), (path[pos + 1], direct));
+                }
+                if pos > 0 {
+                    rx_routes.insert((src, dst), (path[pos - 1], direct));
+                }
+            }
+        }
         let capacity = ports.len() * depth * 2;
         let control_capacity = ports.len() * depth * 4;
+        let credit_threshold = (depth / 4).clamp(1, 16);
         Ok(Self {
             pool: PacketPool::new(ports.len() * depth * 2 + 16),
             node,
             routes,
             ports,
             depth,
+            credit_threshold,
             delivered: VecDeque::with_capacity(capacity),
             delivered_control: VecDeque::with_capacity(control_capacity),
             failed: false,
@@ -222,7 +246,10 @@ impl Fabric {
             active_probe_interval: Duration::from_millis(1),
             last_timers_check: None,
             peer_ports,
+            tx_routes,
+            rx_routes,
             assignments: FastMap::with_capacity_and_hasher(2048, Default::default()),
+            pending_events: Vec::with_capacity(64),
             transmitted: 0,
             received: 0,
             forwarded: 0,
@@ -411,11 +438,20 @@ impl Fabric {
     }
 
     fn select_port(&self, header: &FrameHeader) -> Result<Option<(usize, bool, Option<usize>)>> {
-        let next = self
-            .routes
-            .next(header.source, header.destination, self.node)?
-            .ok_or(Error::Protocol("cannot send to self"))?;
-        let direct = self.routes.path(header.source, header.destination)?.len() == 2;
+        let (next, direct) = match self
+            .tx_routes
+            .get(&(header.source, header.destination))
+            .copied()
+        {
+            Some(entry) => entry,
+            None => {
+                let _ = self
+                    .routes
+                    .next(header.source, header.destination, self.node)?
+                    .ok_or(Error::Protocol("cannot send to self"))?;
+                unreachable!()
+            }
+        };
         let data = header.kind.is_data_plane();
         let key = (
             header.source,
@@ -456,8 +492,7 @@ impl Fabric {
             }
             let queued =
                 (p.direct.len() + p.transit.len()) as u64 * CHUNK as u64 + p.inflight_bytes;
-            let cost = queued.saturating_mul(1_000_000)
-                / p.backend.capabilities().speed_mbps.max(1) as u64;
+            let cost = queued.saturating_mul(1_000_000) / p.speed_mbps;
             let credit_stalled = data && p.credits[usize::from(!direct)] == 0;
             let candidate = (
                 credit_stalled,
@@ -515,6 +550,19 @@ impl Fabric {
         Ok(true)
     }
 
+    fn return_credit(&mut self, port: usize, class: usize, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let p = &mut self.ports[port];
+        p.pending_credit_return[class] += count;
+        if p.pending_credit_return[class] >= self.credit_threshold {
+            let flush = std::mem::take(&mut p.pending_credit_return[class]);
+            self.credit(port, class, flush)?;
+        }
+        Ok(())
+    }
+
     fn credit(&mut self, port: usize, class: usize, count: usize) -> Result<()> {
         if count == 0 {
             return Ok(());
@@ -551,7 +599,7 @@ impl Fabric {
         }
         if let Some((port, p)) = self.delivered.pop_front() {
             if p.header.kind.is_data_plane() {
-                self.credit(port, usize::from(p.header.flags & FLAG_DIRECT == 0), 1)?;
+                self.return_credit(port, usize::from(p.header.flags & FLAG_DIRECT == 0), 1)?;
             }
             return Ok(Some(p));
         }
@@ -603,6 +651,59 @@ impl Fabric {
         for p in &self.ports {
             p.backend.set_consumer_sleeping(sleeping);
         }
+    }
+
+    pub fn port_count(&self) -> usize {
+        self.ports.len()
+    }
+
+    pub fn has_pending_rx(&self) -> bool {
+        self.ports.iter().any(|p| p.backend.has_pending_rx())
+    }
+
+    pub fn drain_port_wake(&self, index: usize) {
+        if let Some(p) = self.ports.get(index) {
+            p.backend.drain_wake_fd();
+        }
+    }
+
+    pub fn next_timer_delay(&self, now: Instant) -> Duration {
+        let base_interval = (self.startup_timeout / 4).max(Duration::from_millis(1));
+        let mut min_delay = base_interval;
+        for p in &self.ports {
+            if p.ready {
+                let hb_rem = self
+                    .startup_timeout
+                    .saturating_sub(now.saturating_duration_since(p.last_pong));
+                min_delay = min_delay.min(hb_rem);
+                let recent = p
+                    .last_transfer
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1));
+                let probe_interval = if recent {
+                    base_interval.min(self.active_probe_interval)
+                } else {
+                    base_interval
+                };
+                let probe_rem =
+                    probe_interval.saturating_sub(now.saturating_duration_since(p.last_probe));
+                min_delay = min_delay.min(probe_rem);
+                if let Some(last) = p.last_transfer
+                    && recent
+                {
+                    let active_rem =
+                        Duration::from_secs(1).saturating_sub(now.saturating_duration_since(last));
+                    min_delay = min_delay.min(active_rem);
+                }
+            } else {
+                let startup_rem = self
+                    .startup_timeout
+                    .saturating_sub(now.saturating_duration_since(self.started));
+                let probe_rem =
+                    base_interval.saturating_sub(now.saturating_duration_since(p.last_probe));
+                min_delay = min_delay.min(startup_rem).min(probe_rem);
+            }
+        }
+        min_delay.max(Duration::from_micros(25))
     }
 
     fn poll_with(&mut self, now: Instant, on_local: Option<LocalRxCallback<'_>>) -> Result<bool> {
@@ -769,176 +870,210 @@ impl Fabric {
                 progress = true;
             }
             let mut credit_delta = [0usize; 2];
-            for _ in 0..64 {
-                let polled = if let Some(cb) = on_local.as_deref_mut() {
-                    let p = &mut self.ports[i];
-                    let node = self.node;
-                    let epoch = self.routes.epoch;
-                    let routes = &self.routes;
-                    let can_deliver_data = self.delivered.is_empty() && p.incoming.is_empty();
-                    let can_deliver_control =
-                        self.delivered_control.is_empty() && p.incoming_control.is_empty();
-                    let rx_credits = &mut p.receive_credits;
-                    let p_data_rx = &mut p.data_rx_bytes;
-                    let p_last_transfer = &mut p.last_transfer;
-                    let peer = p.peer;
-                    let peer_nonce = p.peer_nonce;
-                    let f_received = &mut self.received;
-                    let f_data_rx = &mut self.data_rx_bytes;
-                    let mut on_rx = |h: FrameHeader, payload: &[u8]| -> Result<bool> {
-                        let data_credit = h.kind.is_data_plane();
-                        let can_deliver = if data_credit {
-                            can_deliver_data
-                        } else {
-                            can_deliver_control
-                        };
-                        if !can_deliver
-                            || h.destination != node
-                            || matches!(
-                                h.kind,
-                                Kind::Hello
-                                    | Kind::HelloAck
-                                    | Kind::Ping
-                                    | Kind::Pong
-                                    | Kind::Credit
-                            )
-                        {
-                            return Ok(false);
-                        }
-                        if h.epoch != epoch {
-                            return Err(Error::Protocol("epoch mismatch"));
-                        }
-                        if peer_nonce.is_none() {
-                            return Err(Error::Protocol("traffic before hello"));
-                        }
-                        routes.verify_previous(h.source, h.destination, node, peer)?;
-                        *p_last_transfer = Some(now);
-                        *f_received += 1;
-                        if data_credit {
-                            let direct = routes.path(h.source, h.destination)?.len() == 2;
-                            if (h.flags & FLAG_DIRECT != 0) != direct {
-                                return Err(Error::Protocol("incorrect traffic class"));
-                            }
-                            let class = usize::from(!direct);
-                            rx_credits[class] = rx_credits[class]
-                                .checked_sub(1)
-                                .ok_or(Error::Protocol("data without hop credit"))?;
-                            credit_delta[class] += 1;
-                        }
-                        if h.counts_data_bytes() {
-                            *f_data_rx += h.length as u64;
-                            *p_data_rx += h.length as u64;
-                        }
-                        cb(h, payload)?;
-                        Ok(true)
+            self.pending_events.clear();
+            let polled = if let Some(cb) = on_local.as_deref_mut() {
+                let p = &mut self.ports[i];
+                let node = self.node;
+                let epoch = self.routes.epoch;
+                let routes = &self.routes;
+                let rx_routes = &self.rx_routes;
+                let can_deliver_data = self.delivered.is_empty() && p.incoming.is_empty();
+                let can_deliver_control =
+                    self.delivered_control.is_empty() && p.incoming_control.is_empty();
+                let rx_credits = &mut p.receive_credits;
+                let p_data_rx = &mut p.data_rx_bytes;
+                let p_last_transfer = &mut p.last_transfer;
+                let peer = p.peer;
+                let peer_nonce = p.peer_nonce;
+                let f_received = &mut self.received;
+                let f_data_rx = &mut self.data_rx_bytes;
+                let events = &mut self.pending_events;
+                let mut on_rx = |h: FrameHeader, payload: &[u8]| -> Result<bool> {
+                    let data_credit = h.kind.is_data_plane();
+                    let can_deliver = if data_credit {
+                        can_deliver_data
+                    } else {
+                        can_deliver_control
                     };
-                    p.backend.poll_fast(&mut on_rx)
-                } else {
-                    self.ports[i]
-                        .backend
-                        .poll()
-                        .map(|event| event.map_or(FastPoll::None, FastPoll::Event))
-                };
-                let fast = polled.inspect_err(|_| {
-                    self.record_link_failure(i, LinkFailureCause::PollError);
-                })?;
-                match fast {
-                    FastPoll::Delivered => {
-                        progress = true;
+                    if !can_deliver
+                        || h.destination != node
+                        || matches!(
+                            h.kind,
+                            Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong | Kind::Credit
+                        )
+                    {
+                        return Ok(false);
                     }
-                    FastPoll::Event(event) => {
-                        progress = true;
-                        match event {
-                            Event::Closed => {
-                                self.record_link_failure(i, LinkFailureCause::Closed);
-                                return Err(Error::Disconnected);
+                    if h.epoch != epoch {
+                        return Err(Error::Protocol("epoch mismatch"));
+                    }
+                    if peer_nonce.is_none() {
+                        return Err(Error::Protocol("traffic before hello"));
+                    }
+                    let (expected_prev, direct) =
+                        match rx_routes.get(&(h.source, h.destination)).copied() {
+                            Some(entry) => entry,
+                            None => {
+                                routes.verify_previous(h.source, h.destination, node, peer)?;
+                                unreachable!()
                             }
-                            Event::Sent(_, bytes) => {
-                                self.ports[i].inflight_bytes = self.ports[i]
-                                    .inflight_bytes
-                                    .checked_sub(bytes as u64)
-                                    .ok_or(Error::Protocol("completion bytes"))?;
+                        };
+                    if expected_prev != peer {
+                        return Err(Error::Protocol("unexpected previous hop"));
+                    }
+                    *p_last_transfer = Some(now);
+                    *f_received += 1;
+                    if data_credit {
+                        if (h.flags & FLAG_DIRECT != 0) != direct {
+                            return Err(Error::Protocol("incorrect traffic class"));
+                        }
+                        let class = usize::from(!direct);
+                        rx_credits[class] = rx_credits[class]
+                            .checked_sub(1)
+                            .ok_or(Error::Protocol("data without hop credit"))?;
+                        credit_delta[class] += 1;
+                    }
+                    if h.counts_data_bytes() {
+                        *f_data_rx += h.length as u64;
+                        *p_data_rx += h.length as u64;
+                    }
+                    cb(h, payload)?;
+                    Ok(true)
+                };
+                p.backend
+                    .poll_fast_batch(64, &mut on_rx, &mut |ev| {
+                        events.push(ev);
+                        Ok(())
+                    })
+                    .map(|n| n > 0)
+            } else {
+                let mut any = false;
+                let events = &mut self.pending_events;
+                for _ in 0..64 {
+                    match self.ports[i].backend.poll()? {
+                        Some(ev) => {
+                            any = true;
+                            let closed = matches!(ev, Event::Closed);
+                            events.push(ev);
+                            if closed {
+                                break;
                             }
-                            Event::Received(packet) => {
-                                let h = packet.header;
-                                if !matches!(
-                                    h.kind,
-                                    Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong
-                                ) {
-                                    self.ports[i].last_transfer = Some(now);
+                        }
+                        None => break,
+                    }
+                }
+                Ok(any)
+            };
+            let had_activity = polled.inspect_err(|_| {
+                self.record_link_failure(i, LinkFailureCause::PollError);
+            })?;
+            if had_activity {
+                progress = true;
+            }
+            let mut events = std::mem::take(&mut self.pending_events);
+            let event_res = (|| -> Result<()> {
+                for event in events.drain(..) {
+                    match event {
+                        Event::Closed => {
+                            self.record_link_failure(i, LinkFailureCause::Closed);
+                            return Err(Error::Disconnected);
+                        }
+                        Event::Sent(_, bytes) => {
+                            self.ports[i].inflight_bytes = self.ports[i]
+                                .inflight_bytes
+                                .checked_sub(bytes as u64)
+                                .ok_or(Error::Protocol("completion bytes"))?;
+                        }
+                        Event::Received(packet) => {
+                            let h = packet.header;
+                            if !matches!(
+                                h.kind,
+                                Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong
+                            ) {
+                                self.ports[i].last_transfer = Some(now);
+                            }
+                            self.received += 1;
+                            if h.epoch != self.routes.epoch {
+                                return Err(Error::Protocol("epoch mismatch"));
+                            }
+                            if matches!(h.kind, Kind::Hello | Kind::HelloAck) {
+                                self.handshake(i, &packet, now)?;
+                            } else if matches!(h.kind, Kind::Ping | Kind::Pong) {
+                                self.heartbeat(i, h, now)?;
+                            } else if h.kind == Kind::Credit {
+                                if self.ports[i].peer_nonce.is_none() {
+                                    return Err(Error::Protocol("credit before hello"));
                                 }
-                                self.received += 1;
-                                if h.epoch != self.routes.epoch {
-                                    return Err(Error::Protocol("epoch mismatch"));
+                                if h.source != self.ports[i].peer
+                                    || h.destination != self.node
+                                    || h.flags > 1
+                                    || h.aux == 0
+                                {
+                                    return Err(Error::Protocol("credit identity"));
                                 }
-                                if matches!(h.kind, Kind::Hello | Kind::HelloAck) {
-                                    self.handshake(i, &packet, now)?;
-                                } else if matches!(h.kind, Kind::Ping | Kind::Pong) {
-                                    self.heartbeat(i, h, now)?;
-                                } else if h.kind == Kind::Credit {
-                                    if self.ports[i].peer_nonce.is_none() {
-                                        return Err(Error::Protocol("credit before hello"));
-                                    }
-                                    if h.source != self.ports[i].peer
-                                        || h.destination != self.node
-                                        || h.flags > 1
-                                        || h.aux == 0
-                                    {
-                                        return Err(Error::Protocol("credit identity"));
-                                    }
-                                    let credit = &mut self.ports[i].credits[h.flags as usize];
-                                    *credit = credit
-                                        .checked_add(h.aux as usize)
-                                        .filter(|&n| n <= self.depth)
-                                        .ok_or(Error::Protocol("credit overflow"))?;
-                                } else {
-                                    if self.ports[i].peer_nonce.is_none() {
-                                        return Err(Error::Protocol("traffic before hello"));
-                                    }
-                                    self.routes.verify_previous(
-                                        h.source,
-                                        h.destination,
-                                        self.node,
-                                        self.ports[i].peer,
-                                    )?;
-                                    if h.kind.is_data_plane() {
-                                        let direct =
-                                            self.routes.path(h.source, h.destination)?.len() == 2;
-                                        if (h.flags & FLAG_DIRECT != 0) != direct {
-                                            return Err(Error::Protocol("incorrect traffic class"));
+                                let credit = &mut self.ports[i].credits[h.flags as usize];
+                                *credit = credit
+                                    .checked_add(h.aux as usize)
+                                    .filter(|&n| n <= self.depth)
+                                    .ok_or(Error::Protocol("credit overflow"))?;
+                            } else {
+                                if self.ports[i].peer_nonce.is_none() {
+                                    return Err(Error::Protocol("traffic before hello"));
+                                }
+                                let peer = self.ports[i].peer;
+                                let (expected_prev, direct) =
+                                    match self.rx_routes.get(&(h.source, h.destination)).copied() {
+                                        Some(entry) => entry,
+                                        None => {
+                                            self.routes.verify_previous(
+                                                h.source,
+                                                h.destination,
+                                                self.node,
+                                                peer,
+                                            )?;
+                                            unreachable!()
                                         }
-                                        let available = &mut self.ports[i].receive_credits
-                                            [usize::from(!direct)];
-                                        *available = available
-                                            .checked_sub(1)
-                                            .ok_or(Error::Protocol("data without hop credit"))?;
-                                    }
-                                    if h.counts_data_bytes() {
-                                        self.data_rx_bytes += h.length as u64;
-                                        self.ports[i].data_rx_bytes += h.length as u64;
-                                    }
-                                    let port = &mut self.ports[i];
-                                    let (queue, limit) = if h.kind.is_data_plane() {
-                                        (&mut port.incoming, self.depth * 2)
-                                    } else {
-                                        (&mut port.incoming_control, self.depth * 4)
                                     };
-                                    if queue.len() >= limit {
-                                        return Err(Error::Exhausted);
-                                    }
-                                    queue.push_back(packet);
+                                if expected_prev != peer {
+                                    return Err(Error::Protocol("unexpected previous hop"));
                                 }
+                                if h.kind.is_data_plane() {
+                                    if (h.flags & FLAG_DIRECT != 0) != direct {
+                                        return Err(Error::Protocol("incorrect traffic class"));
+                                    }
+                                    let available =
+                                        &mut self.ports[i].receive_credits[usize::from(!direct)];
+                                    *available = available
+                                        .checked_sub(1)
+                                        .ok_or(Error::Protocol("data without hop credit"))?;
+                                }
+                                if h.counts_data_bytes() {
+                                    self.data_rx_bytes += h.length as u64;
+                                    self.ports[i].data_rx_bytes += h.length as u64;
+                                }
+                                let port = &mut self.ports[i];
+                                let (queue, limit) = if h.kind.is_data_plane() {
+                                    (&mut port.incoming, self.depth * 2)
+                                } else {
+                                    (&mut port.incoming_control, self.depth * 4)
+                                };
+                                if queue.len() >= limit {
+                                    return Err(Error::Exhausted);
+                                }
+                                queue.push_back(packet);
                             }
                         }
                     }
-                    FastPoll::None => break,
                 }
-            }
-            if credit_delta[0] > 0 {
-                self.credit(i, 0, credit_delta[0])?;
-            }
-            if credit_delta[1] > 0 {
-                self.credit(i, 1, credit_delta[1])?;
+                Ok(())
+            })();
+            events.clear();
+            self.pending_events = events;
+            event_res?;
+            for (class, &delta) in credit_delta.iter().enumerate() {
+                if delta > 0 {
+                    self.return_credit(i, class, delta)?;
+                }
             }
         }
         for i in 0..self.ports.len() {
@@ -958,7 +1093,11 @@ impl Fabric {
                         if let Some(cb) = on_local.as_deref_mut() {
                             cb(header, packet.data())?;
                             if !control {
-                                self.credit(i, usize::from(header.flags & FLAG_DIRECT == 0), 1)?;
+                                self.return_credit(
+                                    i,
+                                    usize::from(header.flags & FLAG_DIRECT == 0),
+                                    1,
+                                )?;
                             }
                         } else if control
                             && self.delivered_control.len() < self.delivered_control.capacity()
@@ -981,7 +1120,7 @@ impl Fabric {
                         }
                         self.forwarded += 1;
                         if !control {
-                            self.credit(i, 1, 1)?;
+                            self.return_credit(i, 1, 1)?;
                         }
                     }
                     if control {
@@ -1441,5 +1580,84 @@ mod tests {
         assert_eq!(counts[1].0, 0);
         assert_eq!(counts[2].0, CHUNK as u64);
         assert_eq!(counts[3].0, 0);
+    }
+
+    #[test]
+    fn coalesced_credits_avoid_single_frame_ack_and_never_stall() {
+        let mut c = pair_cluster(1000);
+        c.queue_depth = 128;
+        let (a, b) = link_pair();
+        let mut f0 = Fabric::new(&c, 0, vec![Box::new(a)]).unwrap();
+        let mut f1 = Fabric::new(&c, 1, vec![Box::new(b)]).unwrap();
+        let now = Instant::now();
+        for step in 0..20 {
+            let t = now + Duration::from_millis(step);
+            f0.poll_at(t).unwrap();
+            f1.poll_at(t).unwrap();
+            if f0.ready() && f1.ready() {
+                break;
+            }
+        }
+        assert!(f0.ready() && f1.ready());
+
+        // Send a single data frame; receiver should coalesce credit return instead of emitting
+        // a Kind::Credit frame immediately.
+        let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 1, 7);
+        h.connection = 1;
+        h.request = 1;
+        h.total = 64;
+        assert!(
+            f0.try_send_direct_at(h, 64, now, &mut |buf| {
+                buf.fill(0x11);
+                Ok(())
+            })
+            .unwrap()
+        );
+        for _ in 0..5 {
+            f0.poll_and_deliver_at(now, |_, _| Ok(())).unwrap();
+            f1.poll_and_deliver_at(now, |_, _| Ok(())).unwrap();
+        }
+        assert_eq!(f1.ports[0].pending_credit_return[0], 1);
+        assert!(f1.ports[0].control.is_empty());
+
+        // Stream > 2 * depth frames; coalesced credits must return and never stall.
+        let mut delivered = 1usize;
+        for req in 2..=300u64 {
+            h.request = req;
+            let t = now + Duration::from_millis(req);
+            while !f0
+                .try_send_direct_at(h, 64, t, &mut |buf| {
+                    buf.fill(req as u8);
+                    Ok(())
+                })
+                .unwrap()
+            {
+                f0.poll_and_deliver_at(t, |_, _| Ok(())).unwrap();
+                f1.poll_and_deliver_at(t, |_, _| {
+                    delivered += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            f0.poll_and_deliver_at(t, |_, _| Ok(())).unwrap();
+            f1.poll_and_deliver_at(t, |_, _| {
+                delivered += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let settle = now + Duration::from_millis(400);
+        for _ in 0..32 {
+            f0.poll_and_deliver_at(settle, |_, _| Ok(())).unwrap();
+            f1.poll_and_deliver_at(settle, |_, _| {
+                delivered += 1;
+                Ok(())
+            })
+            .unwrap();
+            if delivered == 300 {
+                break;
+            }
+        }
+        assert_eq!(delivered, 300);
     }
 }

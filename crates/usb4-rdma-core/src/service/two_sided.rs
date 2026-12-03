@@ -266,28 +266,27 @@ impl ServiceState {
             }
         }
         let header_base = self.header(Kind::Data, d);
+        let ps = self.pipe_sends.get_mut(&(ci, si)).unwrap();
+        let mrs = &self.mrs;
         for _ in 0..64 {
-            let next_chunk = {
-                let ps = self.pipe_sends.get(&(ci, si)).unwrap();
-                ps.windows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| w.active && w.sent < w.len)
-                    .min_by_key(|(_, w)| w.offset + w.sent)
-                    .map(|(idx, w)| (idx, w.offset + w.sent, (w.len - w.sent).min(CHUNK)))
-            };
+            let next_chunk = ps
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.active && w.sent < w.len)
+                .min_by_key(|(_, w)| w.offset + w.sent)
+                .map(|(idx, w)| (idx, w.offset + w.sent, (w.len - w.sent).min(CHUNK)));
             let Some((w_idx, data_off, n)) = next_chunk else {
                 break;
             };
             let mut h = header_base;
             h.offset = data_off as u64;
             let read_off = d.local_offset + data_off as u64;
-            let mrs = &self.mrs;
             let mut fill = |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
             if !fabric.try_send_direct_at(h, n, now, &mut fill)? {
                 break;
             }
-            self.pipe_sends.get_mut(&(ci, si)).unwrap().windows[w_idx].sent += n;
+            ps.windows[w_idx].sent += n;
             j.started = now;
             progressed = true;
         }

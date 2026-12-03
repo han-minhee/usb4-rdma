@@ -102,6 +102,8 @@ impl StagePool {
 struct State {
     client: Client,
     last_alive: Instant,
+    last_now: Instant,
+    poll_count: u32,
     contexts: Pool<()>,
     comms: Pool<Comm>,
     mrs: Pool<Mr>,
@@ -268,9 +270,12 @@ pub unsafe extern "C" fn init(
                     .transpose()
                     .map_err(map_error)?
             };
+            let now = Instant::now();
             *state = Some(State {
                 client,
-                last_alive: Instant::now(),
+                last_alive: now,
+                last_now: now,
+                poll_count: 0,
                 contexts: Pool::new(256),
                 comms: Pool::new(256),
                 mrs: Pool::new(2048),
@@ -830,8 +835,8 @@ impl State {
         Ok(())
     }
 
-    fn progress(&mut self, rid: u64) -> std::result::Result<Request, c_int> {
-        let result = self.progress_inner(rid);
+    fn progress(&mut self, rid: u64, now: Instant) -> std::result::Result<Request, c_int> {
+        let result = self.progress_inner(rid, now);
         if matches!(result, Err(SYSTEM)) {
             self.failed = true;
             #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -842,8 +847,7 @@ impl State {
         result
     }
 
-    fn progress_inner(&mut self, rid: u64) -> std::result::Result<Request, c_int> {
-        let now = Instant::now();
+    fn progress_inner(&mut self, rid: u64, now: Instant) -> std::result::Result<Request, c_int> {
         if now.saturating_duration_since(self.last_alive) >= Duration::from_millis(50) {
             self.client.alive().map_err(map_error)?;
             self.last_alive = now;
@@ -852,11 +856,12 @@ impl State {
         if r.buffers[..r.n].iter().all(|b| b.done) {
             return Ok(r);
         }
-        if r.started.elapsed() > Duration::from_secs(30) {
+        if now.saturating_duration_since(r.started) > Duration::from_secs(30) {
             self.failed = true;
             return Err(SYSTEM);
         }
         let comm = *self.comms.get(r.comm).map_err(map_error)?;
+        let mut mutated = false;
         for b in &mut r.buffers[..r.n] {
             if b.h2d_flushing {
                 #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -870,16 +875,22 @@ impl State {
                     {
                         b.h2d_flushing = false;
                         b.done = true;
+                        mutated = true;
                     }
                 }
                 #[cfg(not(any(feature = "rocm", feature = "cuda")))]
                 {
                     b.h2d_flushing = false;
                     b.done = true;
+                    mutated = true;
                 }
                 continue;
             }
+            let had_slot = b.slot.is_some();
             self.post_buffer(rid, comm, r.send, b)?;
+            if b.slot.is_some() != had_slot {
+                mutated = true;
+            }
             let Some(slot) = b.slot else { continue };
             match self.client.state(slot).map_err(map_error)? {
                 READY if !r.send => {
@@ -943,10 +954,12 @@ impl State {
                     b.offset += d.length as usize;
                     b.total = d.total as usize;
                     self.client.consume(slot).map_err(map_error)?;
-                    r.started = Instant::now();
+                    r.started = now;
+                    mutated = true;
                 }
                 COMPLETE => {
-                    r.started = Instant::now();
+                    r.started = now;
+                    mutated = true;
                     if let Some(stage_idx) = b.stage_slot {
                         let d = self.client.finish(slot).map_err(map_error)?;
                         b.slot = None;
@@ -1066,7 +1079,9 @@ impl State {
                 _ => {}
             }
         }
-        *self.requests.get_mut(rid).map_err(map_error)? = r;
+        if mutated {
+            *self.requests.get_mut(rid).map_err(map_error)? = r;
+        }
         Ok(r)
     }
 }
@@ -1126,7 +1141,9 @@ pub unsafe extern "C" fn isend(
         unsafe {
             *out = pointer(rid);
         }
-        s.progress(rid)?;
+        let now = Instant::now();
+        s.last_now = now;
+        s.progress(rid, now)?;
         Ok(())
     })
 }
@@ -1214,7 +1231,9 @@ pub unsafe extern "C" fn irecv(
         unsafe {
             *out = pointer(rid);
         }
-        s.progress(rid)?;
+        let now = Instant::now();
+        s.last_now = now;
+        s.progress(rid, now)?;
         Ok(())
     })
 }
@@ -1231,10 +1250,18 @@ pub unsafe extern "C" fn test(request: *mut c_void, done: *mut c_int, sizes: *mu
         let Some(mut s) = lock()? else { return Ok(()) };
         let rid = id(request);
         s.requests.get(rid).map_err(map_error)?;
+        let now = if (s.poll_count & 31) == 0 {
+            let t = Instant::now();
+            s.last_now = t;
+            t
+        } else {
+            s.last_now
+        };
+        s.poll_count = s.poll_count.wrapping_add(1);
         let mut ids = [0u64; 256];
         let count = s.requests.active_ids(&mut ids);
         for &active in &ids[..count] {
-            s.progress(active)?;
+            s.progress(active, now)?;
         }
         let r = *s.requests.get(rid).map_err(map_error)?;
         if r.buffers[..r.n].iter().all(|b| b.done) {

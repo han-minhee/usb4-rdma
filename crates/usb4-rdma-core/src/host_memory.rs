@@ -75,6 +75,11 @@ impl HostMemory {
         self.entries.remove(&key).map(|_| ()).ok_or(Error::Stale)
     }
 
+    pub fn can_read(&self, key: u64, offset: u64, len: usize) -> Result<()> {
+        self.range(key, offset, len, AccessFlags::REMOTE_READ)
+            .map(|_| ())
+    }
+
     pub fn read(&self, key: u64, offset: u64, out: &mut [u8]) -> Result<()> {
         let src = self.range(key, offset, out.len(), AccessFlags::REMOTE_READ)?;
         // SAFETY: registration retains this readable range. Copy permits overlap.

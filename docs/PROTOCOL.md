@@ -32,7 +32,7 @@ Frames use little-endian fields, a **104-byte header**, and `0..=32768` bytes of
 
 ## OFI / Libfabric tagged framing (`U4F4`)
 
-Over established `QueuePair` connections (`Transport::Usb`), `usb4-ofi-provider` layers a lightweight `32`-byte `U4F4` header over pre-registered `64 × 16 KiB` small slots and `2 × 8 MiB` bulk slots via `RDMA_WRITE_WITH_IMM` credit signaling:
+Over established `QueuePair` connections (`Transport::Usb`), `usb4-ofi-provider` layers a lightweight `32`-byte `U4F4` header over pre-registered `64 × 64 KiB` small slots and `2 × 8 MiB` bulk slots via `RDMA_WRITE_WITH_IMM` credit signaling:
 
-- **`Eager <= 16 KiB` & ack piggybacking**: Small messages inline into small slots and direct-match pre-posted receives; in-order eager completions piggyback cumulative `ack_eager` counts in header byte `28` (and bits `16..23` of `CREDIT_IMM_FLAG` immediates), eliminating separate `Done` round trips.
-- **Bulk RMA**: Large `RmaWrite` / `RmaResult` transfers (`> 16 KiB`, up to `4 MiB` per chunk) share the `8 MiB` bulk slot ring instead of capping at `16 KiB`.
+- **`Eager <= 64 KiB` & ack piggybacking**: Small messages inline into small slots and direct-match pre-posted receives; in-order eager completions piggyback cumulative `ack_eager` counts in header byte `28` (and bits `16..23` of `CREDIT_IMM_FLAG` immediates), eliminating separate `Done` round trips, while standalone `Credit` signaling uses 0-byte `RDMA_WRITE_WITH_IMM`.
+- **Bulk RMA**: Large `RmaWrite` / `RmaResult` transfers (`> 64 KiB`, up to `8 MiB` per chunk) share the `8 MiB` bulk slot ring directly into/out of registered `Usb` TX/RX MRs without intermediate scratch copies.
