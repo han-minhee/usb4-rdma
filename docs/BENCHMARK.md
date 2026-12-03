@@ -1,8 +1,8 @@
-# Reproduce benchmarks
+# Benchmarks
 
 ## 1. Host RDMA vs. 10 GbE TCP
 
-`scripts/bench-usb4-vs-eth.py` runs `usb4-rdma-ctl bench` across latency (`rdma_write`, `rdma_read`, `rdma_send_recv`, `tcp_pingpong`), bandwidth (`rdma_write_uni`, `rdma_read_uni`, `rdma_duplex`, `tcp_uni`, `tcp_duplex`), and 2-node `f32` SUM AllReduce with CRC32 verification and daemon link-counter checks.
+`scripts/bench-usb4-vs-eth.py` runs `usb4-rdma-ctl bench` across latency (`rdma_write`, `rdma_read`, `rdma_send_recv`, `tcp_pingpong`), bandwidth (`rdma_write_uni`, `rdma_read_uni`, `rdma_duplex`, `tcp_uni`, `tcp_duplex`), and 2-node `f32` SUM AllReduce with CRC32 verification and daemon link-counter checks (`--artifacts-dir` defaults to `target/release`).
 
 ```sh
 # Preflight
@@ -12,12 +12,11 @@ python3 scripts/bench-usb4-vs-eth.py preflight --host-a <node0> --host-b <node1>
 python3 scripts/bench-usb4-vs-eth.py run \
   --host-a <node0> --host-b <node1> --eth-b <node1-eth-ip> \
   --services-a <svcA0>,<svcA1> --services-b <svcB0>,<svcB1> \
-  --artifacts-dir ./linux-release-bin \
   --backend usb4-busy-poll --streams-per-cable 2 \
   --output results-dual.json
 ```
 
-Use `--backend usb4` (readiness polling), `--backend uring` (`throttling=0`), or `--fresh-endpoints` as needed.
+Use `--backend usb4` (readiness polling), `--backend uring` (`throttling=0`), or `--fresh-endpoints` as needed. When invoking `usb4-rdma-ctl bench` directly, `--rdma-socket` (alias `--socket`) defaults to `$USB4_RDMA_SOCKET`, `--peer` defaults to port `19400`, and size flags accept `K`/`M`/`G` binary suffixes (for example `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
 
 ### Raw character-device ceiling (`stream-roofline.c`)
 
@@ -31,17 +30,7 @@ cc -O3 -std=c11 -Wall -Wextra -Werror benchmarks/stream-roofline.c -o stream-roo
 
 ### GGML RPC
 
-For the GGML RPC byte stream, use `benchmarks/rpc-stream.py` with each peer's
-local daemon socket and matching `libusb4_rpc.so`. Start the server with
-`--handle PATH`, copy its 20-byte handle to the client, and use identical
-`--cell BYTES,IDLE_MS` and `--rounds` values. Report checksum-verified RTT
-and bulk throughput together with both daemon counter deltas. For the
-two-window experiment, set `USB4_RPC_PIPELINE_SEND=1` on both processes.
-
-The first counterbalanced single-cable run on the readiness backend
-measured 7.08 Gbit/s with one send window and 7.12 Gbit/s with two at
-16 MiB plus 17 bytes. Every measured payload passed the peer checksum.
-The bonded run returned an I/O error opening the second stream device.
+For the GGML RPC byte stream, use `benchmarks/rpc-stream.py` with each peer's local daemon socket and matching `libusb4_rpc.so`. Start the server with `--handle PATH`, copy its 20-byte handle to the client, and pass matching `--cell BYTES,IDLE_MS` and `--rounds` arguments. Verify checksum-clean RTT and throughput alongside `usb4-rdma-ctl monitor --links` deltas (set `USB4_RPC_PIPELINE_SEND=1` on both peers to pipeline two `8 MiB` send windows).
 
 ## 2. Open MPI and RCCL collectives
 

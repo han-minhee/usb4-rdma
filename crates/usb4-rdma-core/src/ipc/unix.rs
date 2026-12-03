@@ -26,6 +26,8 @@ const CTRL_REG_MR: u32 = 1;
 const CTRL_DEREG_MR: u32 = 2;
 const CTRL_MSG_BYTES: usize = 24;
 
+/// Cache-aligned IPC wakeup header: `doorbell` notifies `READY -> CONSUMED` client updates;
+/// `posted_mask` bit `i` announces a newly `POSTED` slot `i` without a 64-slot scan.
 #[repr(C, align(64))]
 struct ArenaHeader {
     doorbell: AtomicU64,

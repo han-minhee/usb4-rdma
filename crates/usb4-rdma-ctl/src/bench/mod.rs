@@ -37,27 +37,32 @@ pub(crate) enum TransportSelect {
 pub(crate) enum Command {
     /// Transfer and verify raw USB4STREAM bytes, independently of RDMA framing.
     Raw {
-        #[arg(long)]
+        /// ConfigFS endpoint directory.
+        #[arg(short = 'e', long)]
         endpoint: PathBuf,
-        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        /// Total bytes to transfer (accepts K/M/G suffixes).
+        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size)]
         bytes: u64,
+        /// Run as receiver and verify incoming pattern bytes.
         #[arg(long)]
         receive: bool,
+        /// Use busy-poll (`busy_poll=1`) endpoint mapping.
         #[arg(long)]
         busy_poll: bool,
+        /// Transfer timeout in seconds.
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
     /// Run benchmark responder on the peer node.
     Server {
-        /// Control TCP bind address (e.g. 0.0.0.0:19400 or 198.51.100.2:19400).
-        #[arg(long, default_value = "0.0.0.0:19400")]
+        /// Control TCP bind address (e.g. `0.0.0.0:19400` or `198.51.100.2:19400`).
+        #[arg(short = 'b', long, default_value = "0.0.0.0:19400")]
         bind: String,
-        /// Optional local `usb4-rdma-ctl` Unix socket path.
-        #[arg(long)]
+        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
+        #[arg(short = 's', long, alias = "socket")]
         rdma_socket: Option<PathBuf>,
-        /// Size of the pre-allocated RDMA memory region in bytes (default 64 MiB).
-        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        /// Pre-allocated RDMA memory region size (accepts K/M/G suffixes).
+        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize)]
         mr_bytes: usize,
         /// Handle one client session and exit cleanly.
         #[arg(long)]
@@ -65,11 +70,11 @@ pub(crate) enum Command {
     },
     /// Run benchmark initiator and compare USB4 RDMA vs Ethernet TCP.
     Client {
-        /// Server control TCP address (e.g. 198.51.100.2:19400).
-        #[arg(long)]
+        /// Server control TCP address (`host[:port]`, default port `19400`).
+        #[arg(short = 'p', long)]
         peer: String,
-        /// Optional local `usb4-rdma-ctl` Unix socket path.
-        #[arg(long)]
+        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
+        #[arg(short = 's', long, alias = "socket")]
         rdma_socket: Option<PathBuf>,
         /// Which benchmark suites to execute.
         #[arg(long, value_enum, default_value = "all")]
@@ -77,44 +82,65 @@ pub(crate) enum Command {
         /// Which transports to benchmark.
         #[arg(long, value_enum, default_value = "both")]
         only: TransportSelect,
-        /// Comma-separated latency message sizes in bytes.
-        #[arg(long, default_value = "64,4096,65536,262144,1048576")]
+        /// Comma-separated latency message sizes (accepts K/M/G suffixes).
+        #[arg(long, default_value = "64,4K,64K,256K,1M")]
         lat_sizes: String,
-        /// Comma-separated bandwidth message sizes in bytes.
-        #[arg(long, default_value = "65536,1048576,4194304,16777216")]
+        /// Comma-separated bandwidth message sizes (accepts K/M/G suffixes).
+        #[arg(long, default_value = "64K,1M,4M,16M")]
         bw_sizes: String,
-        /// Comma-separated f32 element counts for 2-node AllReduce.
+        /// Comma-separated `f32` element counts for 2-node AllReduce.
         #[arg(long, default_value = "16384,262144,1048576")]
         allreduce_elems: String,
-        /// Latency measured iterations per size.
+        /// Measured latency iterations per size.
         #[arg(long, default_value_t = 100)]
         lat_iters: usize,
-        /// Latency warmup iterations per size.
+        /// Warmup iterations before latency timing.
         #[arg(long, default_value_t = 10)]
         warmup: usize,
-        /// Target total bytes transferred per bandwidth test point (default 128 MiB).
-        #[arg(long, default_value_t = 128 * 1024 * 1024)]
+        /// Target total bytes transferred per bandwidth test point (accepts K/M/G suffixes).
+        #[arg(long, default_value = "128M", value_parser = super::parse_byte_size)]
         bw_total_bytes: u64,
-        /// Size of the local RDMA memory region in bytes (default 64 MiB).
-        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        /// Local RDMA memory region size (accepts K/M/G suffixes).
+        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize)]
         mr_bytes: usize,
         /// Optional path to write structured JSON results.
-        #[arg(long)]
+        #[arg(short = 'o', long)]
         json: Option<PathBuf>,
     },
 }
 
 fn parse_sizes(s: &str) -> Result<Vec<usize>> {
     s.split(',')
+        .map(|field| super::parse_byte_size_usize(field).map_err(anyhow::Error::msg))
+        .collect()
+}
+
+fn parse_positive_counts(s: &str) -> Result<Vec<usize>> {
+    s.split(',')
         .map(|field| {
-            let size = field
+            let count = field
                 .trim()
                 .parse::<usize>()
-                .context("expected a positive size")?;
-            ensure!(size > 0, "benchmark sizes must be positive");
-            Ok(size)
+                .context("expected a positive element count")?;
+            ensure!(count > 0, "element counts must be positive");
+            Ok(count)
         })
         .collect()
+}
+
+fn normalize_peer(peer: &str) -> String {
+    let trimmed = peer.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if rest.contains("]:") {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}:19400");
+    }
+    if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:19400")
+    }
 }
 
 fn fill_pattern(buf: &mut [u8], seed: u8) {
@@ -175,7 +201,7 @@ fn run_server(
     let listener = TcpListener::bind(bind).with_context(|| format!("bind control {bind}"))?;
     let local_ip = listener.local_addr()?.ip();
     eprintln!(
-        "usb4-rdma-bench server listening on {}",
+        "usb4-rdma-ctl bench server listening on {}",
         listener.local_addr()?
     );
 
@@ -580,26 +606,41 @@ fn handle_client(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_client(
-    peer: &str,
-    rdma_socket: Option<&PathBuf>,
+struct ClientOpts<'a> {
+    peer: &'a str,
+    rdma_socket: Option<&'a PathBuf>,
     suite: Suite,
     only: TransportSelect,
-    lat_sizes: &[usize],
-    bw_sizes: &[usize],
-    allreduce_elems: &[usize],
+    lat_sizes: &'a [usize],
+    bw_sizes: &'a [usize],
+    allreduce_elems: &'a [usize],
     lat_iters: usize,
     warmup: usize,
     bw_total_bytes: u64,
     mr_bytes: usize,
-    json_out: Option<&PathBuf>,
-) -> Result<()> {
+    json_out: Option<&'a PathBuf>,
+}
+
+fn run_client(opts: ClientOpts<'_>) -> Result<()> {
+    let ClientOpts {
+        peer,
+        rdma_socket,
+        suite,
+        only,
+        lat_sizes,
+        bw_sizes,
+        allreduce_elems,
+        lat_iters,
+        warmup,
+        bw_total_bytes,
+        mr_bytes,
+        json_out,
+    } = opts;
     let want_rdma = !matches!(only, TransportSelect::Tcp) && rdma_socket.is_some();
     let want_tcp = !matches!(only, TransportSelect::Rdma);
 
     if matches!(only, TransportSelect::Rdma) && rdma_socket.is_none() {
-        anyhow::bail!("--rdma-socket is required when --only rdma");
+        anyhow::bail!("--rdma-socket (or USB4_RDMA_SOCKET) is required when --only rdma");
     }
 
     let ctrl = TcpStream::connect(peer).with_context(|| format!("connect control {peer}"))?;
@@ -1276,7 +1317,10 @@ pub(crate) fn run(command: Command) -> Result<()> {
             rdma_socket,
             mr_bytes,
             once,
-        } => run_server(&bind, rdma_socket.as_ref(), mr_bytes, once),
+        } => {
+            let rdma_socket = super::resolve_optional_socket(rdma_socket);
+            run_server(&bind, rdma_socket.as_ref(), mr_bytes, once)
+        }
         Command::Client {
             peer,
             rdma_socket,
@@ -1296,23 +1340,42 @@ pub(crate) fn run(command: Command) -> Result<()> {
                 warmup.checked_add(lat_iters).is_some(),
                 "iteration count overflow"
             );
+            let peer = normalize_peer(&peer);
+            let rdma_socket = super::resolve_optional_socket(rdma_socket);
             let lat_sizes = parse_sizes(&lat_sizes)?;
             let bw_sizes = parse_sizes(&bw_sizes)?;
-            let allreduce_elems = parse_sizes(&allreduce_elems)?;
-            run_client(
-                &peer,
-                rdma_socket.as_ref(),
+            let allreduce_elems = parse_positive_counts(&allreduce_elems)?;
+            run_client(ClientOpts {
+                peer: &peer,
+                rdma_socket: rdma_socket.as_ref(),
                 suite,
                 only,
-                &lat_sizes,
-                &bw_sizes,
-                &allreduce_elems,
+                lat_sizes: &lat_sizes,
+                bw_sizes: &bw_sizes,
+                allreduce_elems: &allreduce_elems,
                 lat_iters,
                 warmup,
                 bw_total_bytes,
                 mr_bytes,
-                json.as_ref(),
-            )
+                json_out: json.as_ref(),
+            })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_defaults_to_port_19400_and_parses_size_lists() {
+        assert_eq!(normalize_peer("198.51.100.2"), "198.51.100.2:19400");
+        assert_eq!(normalize_peer("198.51.100.2:20000"), "198.51.100.2:20000");
+        assert_eq!(normalize_peer("[::1]:19400"), "[::1]:19400");
+        assert_eq!(normalize_peer("[::1]"), "[::1]:19400");
+        assert_eq!(
+            parse_sizes("64,4K,1M").unwrap(),
+            vec![64, 4096, 1024 * 1024]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Smoke test verifying `usb4-rdma-bench` end-to-end against two emulated daemons + loopback TCP.
+//! Smoke test verifying `usb4-rdma-ctl bench` end-to-end against two emulated daemons + loopback TCP.
 
 use std::{
     fs,
