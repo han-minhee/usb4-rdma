@@ -1,0 +1,512 @@
+{
+  "date": "2026-12-05",
+  "usb4_rdma_commit": "d4d724910b6b588fa7345aeb561357908cdf50e9",
+  "fabric": "Same dual-cable, four-stream busy-poll configuration as transport-20261205.json",
+  "method": "CRC32 response, one warmup per cell, 100 measured rounds per cell",
+  "runs": [
+    {
+      "pipeline_send": false,
+      "trial": 1,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 24.315,
+          "rtt_us_p99": 83.695,
+          "verified_gbps": 0.021056960723833024
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 130.341,
+          "rtt_us_p99": 143.445,
+          "verified_gbps": 0.003928157678704322
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 45.404,
+          "rtt_us_p99": 50.262,
+          "verified_gbps": 2.886794115055942
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 566.868,
+          "rtt_us_p99": 749.276,
+          "verified_gbps": 14.798168180246547
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8334.275,
+          "rtt_us_p99": 8502.536,
+          "verified_gbps": 16.104307573244224
+        }
+      ]
+    },
+    {
+      "pipeline_send": false,
+      "trial": 2,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 19.766,
+          "rtt_us_p99": 42.389,
+          "verified_gbps": 0.02590306587068704
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 53.3835,
+          "rtt_us_p99": 132.705,
+          "verified_gbps": 0.009590978485861736
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 47.3475,
+          "rtt_us_p99": 50.764,
+          "verified_gbps": 2.7682982206029885
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 595.756,
+          "rtt_us_p99": 884.154,
+          "verified_gbps": 14.080610182692244
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8388.034,
+          "rtt_us_p99": 8515.841,
+          "verified_gbps": 16.00109489303453
+        }
+      ]
+    },
+    {
+      "pipeline_send": false,
+      "trial": 3,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 24.165,
+          "rtt_us_p99": 50.413,
+          "verified_gbps": 0.021187668115042416
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 53.043,
+          "rtt_us_p99": 124.731,
+          "verified_gbps": 0.009652546047546331
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 47.513,
+          "rtt_us_p99": 50.563,
+          "verified_gbps": 2.7586555258560814
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 573.1745,
+          "rtt_us_p99": 738.405,
+          "verified_gbps": 14.635347525055634
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8331.85,
+          "rtt_us_p99": 8627.397,
+          "verified_gbps": 16.10899476106747
+        }
+      ]
+    },
+    {
+      "pipeline_send": true,
+      "trial": 1,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 21.094,
+          "rtt_us_p99": 66.533,
+          "verified_gbps": 0.02427230492083057
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 53.193,
+          "rtt_us_p99": 66.333,
+          "verified_gbps": 0.009625326640723403
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 48.314,
+          "rtt_us_p99": 58.719,
+          "verified_gbps": 2.7129196506188684
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 565.2,
+          "rtt_us_p99": 923.878,
+          "verified_gbps": 14.841840056617126
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8036.4895,
+          "rtt_us_p99": 8229.802,
+          "verified_gbps": 16.701039427725252
+        }
+      ]
+    },
+    {
+      "pipeline_send": true,
+      "trial": 2,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 25.1965,
+          "rtt_us_p99": 44.262,
+          "verified_gbps": 0.020320282578929615
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 132.0345,
+          "rtt_us_p99": 143.536,
+          "verified_gbps": 0.003877774369577648
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 49.617,
+          "rtt_us_p99": 54.661,
+          "verified_gbps": 2.641675232279259
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 565.856,
+          "rtt_us_p99": 729.689,
+          "verified_gbps": 14.824633829101398
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8018.221,
+          "rtt_us_p99": 8191.651,
+          "verified_gbps": 16.73909062870679
+        }
+      ]
+    },
+    {
+      "pipeline_send": true,
+      "trial": 3,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          },
+          {
+            "submitted_payload_bytes": 451768960,
+            "received_payload_bytes": 2020
+          },
+          {
+            "submitted_payload_bytes": 450101248,
+            "received_payload_bytes": 0
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          },
+          {
+            "submitted_payload_bytes": 2020,
+            "received_payload_bytes": 451768960
+          },
+          {
+            "submitted_payload_bytes": 0,
+            "received_payload_bytes": 450101248
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 27.751,
+          "rtt_us_p99": 91.449,
+          "verified_gbps": 0.01844978559331195
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 57.206,
+          "rtt_us_p99": 141.862,
+          "verified_gbps": 0.008950110128308219
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 45.6145,
+          "rtt_us_p99": 53.409,
+          "verified_gbps": 2.8734722511482094
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 565.3,
+          "rtt_us_p99": 910.954,
+          "verified_gbps": 14.839214576331152
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8009.429,
+          "rtt_us_p99": 8516.491,
+          "verified_gbps": 16.757465232540298
+        }
+      ]
+    }
+  ]
+}
