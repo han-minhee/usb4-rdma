@@ -35,7 +35,7 @@ def measure_request(url, prompt, gate):
     first = None
     generated = []
     final = None
-    with urlopen(request, timeout=120) as response:
+    with urlopen(request, timeout=300) as response:
         for line in response:
             if not line.startswith(b"data: "):
                 continue
@@ -80,19 +80,34 @@ def measure_burst(pool, rng, url, prompt_tokens, concurrency):
     return {"aggregate_tok_s": (concurrency * OUTPUT_TOKENS) / elapsed, "requests": results}
 
 
+def positive_int(text):
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="HTTP base URL of the running server")
+    parser.add_argument("--prompt-tokens", nargs="+", type=positive_int, help="Prompt lengths to measure")
+    parser.add_argument("--concurrency", type=positive_int, help="Requests per measured burst")
+    parser.add_argument("--repeats", type=positive_int, default=REPEATS, help="Measured bursts per cell")
     args = parser.parse_args()
     completion_url = args.url.rstrip("/") + "/completion"
     rng = random.Random(SEED)
     cells = []
-    with ThreadPoolExecutor(max_workers=max(concurrency for _, concurrency in CELLS)) as pool:
-        for prompt_tokens, concurrency in CELLS:
+    workloads = CELLS
+    if args.prompt_tokens or args.concurrency:
+        lengths = args.prompt_tokens or (128, 1024)
+        concurrency_values = (args.concurrency,) if args.concurrency else (1, 4)
+        workloads = [(length, count) for count in concurrency_values for length in lengths]
+    with ThreadPoolExecutor(max_workers=max(concurrency for _, concurrency in workloads)) as pool:
+        for prompt_tokens, concurrency in workloads:
             measure_burst(pool, rng, completion_url, prompt_tokens, concurrency)
             bursts = [
                 measure_burst(pool, rng, completion_url, prompt_tokens, concurrency)
-                for _ in range(REPEATS)
+                for _ in range(args.repeats)
             ]
             cells.append({"prompt_tokens": prompt_tokens, "concurrency": concurrency, "bursts": bursts})
             print(f"Completed {prompt_tokens} prompt tokens at concurrency {concurrency}", file=sys.stderr)

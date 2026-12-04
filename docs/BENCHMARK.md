@@ -69,12 +69,13 @@ Set `MODEL_GGUF` to the first shard of the Qwen3.8 Flash Next GGUF and keep all 
 "$BUILD/bin/ggml-rpc-server" -H "$PEER_IP" -p 50052
 
 "$BUILD/bin/llama-server" --model "$MODEL_GGUF" \
-  --host 127.0.0.1 --port 8080 -ngl 999 -c 8192 -np 4 \
-  -b 2048 -ub 256 -t 8 -tb 8 -fa on -ctk f16 -ctv f16 \
+  --host 127.0.0.1 --port 8080 -ngl 999 -c 32768 -np 1 \
+  -b 2048 -ub 256 -t 8 -tb 8 -fa on -ctk q8_0 -ctv q8_0 \
   --cache-ram 0 --ctx-checkpoints 0 --no-ui -lv 4 \
   --rpc "$PEER_IP:50052" --split-mode layer --tensor-split 1,1
 
-python3 benchmarks/llama-serving.py --url http://127.0.0.1:8080 > llama-serving.json
+python3 benchmarks/llama-serving.py --url http://127.0.0.1:8080 \
+  --prompt-tokens 512 30720 --concurrency 1 --repeats 3 > llama-serving.json
 ```
 
 For the USB4 arm, apply [the transport adapter](../adapters/llama-rpc/README.md) to a second checkout of the same upstream revision. Build it with the same CMake options and pass `-DCMAKE_LIBRARY_PATH="$U4RD_LIB"`, where `U4RD_LIB` contains the built Rust plugin. Start the [USB4 fabric](QUICKSTART.md) with two streams per cable and the busy-poll backend. On both hosts, set `GGML_RPC_USB4=1`, point `USB4_RDMA_SOCKET` to the local daemon socket, and add `U4RD_LIB` to `LD_LIBRARY_PATH`. Repeat the same serving commands with the adapted binaries, model, and layer split. Read `usb4-rdma-ctl monitor --links` on both daemons after model load and again after the timed requests.
