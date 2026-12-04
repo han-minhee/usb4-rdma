@@ -1,19 +1,9 @@
 pub mod configfs;
-#[cfg(target_os = "macos")]
-pub mod macos_doctor;
 pub mod memory;
-#[cfg(windows)]
-pub mod ndv2;
 pub mod stream;
-#[cfg(target_os = "macos")]
-pub mod tb_rdma;
-pub mod tb_rdma_proto;
-#[cfg(target_os = "linux")]
 pub mod threaded;
-#[cfg(all(feature = "uring", target_os = "linux"))]
+#[cfg(feature = "uring")]
 pub mod uring;
-#[cfg(windows)]
-pub mod windows_doctor;
 
 use usb4_proto::{
     NodeId, Result,
@@ -23,8 +13,6 @@ use usb4_proto::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportKind {
     Usb4Stream,
-    WindowsNdUsb4,
-    MacOsTbRdma,
     Emulated,
 }
 
@@ -71,7 +59,6 @@ pub trait StreamTransport: Send {
     }
     fn shutdown(&mut self) -> Result<()>;
 
-    #[cfg(unix)]
     fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
         None
     }
@@ -112,65 +99,10 @@ pub trait StreamTransport: Send {
 
 /// Cooperative exclusive ownership follows the opened device inode, including
 /// across bind mounts. The kernel releases it when this descriptor closes.
-#[cfg(unix)]
 pub fn claim_device(file: &std::fs::File) -> Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: flock operates only on the live owned FD and retains no pointers.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// Cooperative exclusive ownership on Windows via non-blocking byte-range lock.
-#[cfg(windows)]
-pub fn claim_device(file: &std::fs::File) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
-
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        event: *mut std::ffi::c_void,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LockFileEx(
-            h_file: *mut std::ffi::c_void,
-            dw_flags: u32,
-            dw_reserved: u32,
-            n_number_of_bytes_to_lock_low: u32,
-            n_number_of_bytes_to_lock_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-
-    let mut ov = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        event: std::ptr::null_mut(),
-    };
-    // SAFETY: `file.as_raw_handle()` is a live OS handle and `ov` is a valid stack OVERLAPPED.
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle().cast(),
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut ov,
-        )
-    };
-    if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())

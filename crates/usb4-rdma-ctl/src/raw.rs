@@ -1,7 +1,11 @@
-use anyhow::Result;
-use std::{path::Path, time::Duration};
+use anyhow::{Result, ensure};
+use std::{
+    io::{Read, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
+use usb4_stream_hal::{configfs, stream::open_device};
 
-#[cfg(target_os = "linux")]
 pub fn run(
     endpoint: &Path,
     bytes: u64,
@@ -9,13 +13,6 @@ pub fn run(
     busy_poll: bool,
     timeout: Duration,
 ) -> Result<()> {
-    use anyhow::ensure;
-    use std::{
-        io::{Read, Write},
-        time::Instant,
-    };
-    use usb4_stream_hal::{configfs, stream::open_device};
-
     ensure!(
         bytes > 0 && !timeout.is_zero(),
         "a positive byte count and timeout are required"
@@ -66,17 +63,4 @@ pub fn run(
         serde_json::json!({"bytes": done, "receive": receive, "gbps": done as f64 * 8e-9 / start.elapsed().as_secs_f64(), "validated_payload": receive})
     );
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn run(
-    _endpoint: &Path,
-    _bytes: u64,
-    _receive: bool,
-    _busy_poll: bool,
-    _timeout: Duration,
-) -> Result<()> {
-    anyhow::bail!(
-        "`bench raw` requires Linux USB4STREAM. Use the daemon benchmarks on other platforms."
-    )
 }
