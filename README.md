@@ -18,7 +18,7 @@
 
 ## Host performance
 
-Measured on December 5, 2026 at `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts with two 40 Gbit/s USB4 cables and 10 GbE.
+Measured at usb4-rdma commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts with two 40 Gbit/s USB4 cables and 10 GbE.
 
 | Workload | 10 GbE TCP | Dual USB4 (4 streams) |
 | --- | ---: | ---: |
@@ -27,9 +27,18 @@ Measured on December 5, 2026 at `d4d7249` between two Ryzen AI Max+ 395 / Radeon
 | 64 B ping-pong half-RTT p50 | 34.9 µs | **6.7 µs** |
 | 1 MiB host `f32` SUM AllReduce p50 | 1,270 µs | **299.1 µs** |
 
-[Benchmark results and run settings](benchmarks/README.md#december-5-2026) ·
-[Stock llama.cpp serving](benchmarks/README.md#stock-llamacpp-serving) ·
-[v0.1 results and plots](benchmarks/README.md#v01-baselines)
+[Host benchmark results](benchmarks/README.md#current-benchmarks) · [v0.1 results and plots](benchmarks/README.md#v01-baselines)
+
+## Dual-GPU llama.cpp serving
+
+Qwen3.8 Flash Next with a mixed IQ4_NL GGUF on two Radeon 8060S GPUs. Each request used a 1,024-token prompt and generated 64 tokens at concurrency four.
+
+| RPC transport | Time to first token p50 | Aggregate throughput |
+| --- | ---: | ---: |
+| Stock llama.cpp RPC over 10 GbE | 5.64 s | 19.99 tok/s |
+| USB4 RDMA over two cables | 6.30 s | 21.16 tok/s |
+
+[Serving results for all workloads](benchmarks/README.md#dual-gpu-llamacpp-serving)
 
 ## Docs
 
