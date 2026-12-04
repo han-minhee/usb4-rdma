@@ -50,9 +50,10 @@ def measure_request(url, prompt, gate):
             if chunk.get("stop"):
                 final = chunk
     end = time.perf_counter()
-    if final is None or first is None or len(generated) != OUTPUT_TOKENS:
-        raise RuntimeError(f"Incomplete stream, received {len(generated)} tokens")
+    if final is None or first is None:
+        raise RuntimeError(f"Incomplete stream, received {len(generated)} token IDs")
     timings = final["timings"]
+    # The stream can contain fewer token IDs than the server generated.
     if timings["prompt_n"] != len(prompt) or timings["predicted_n"] != OUTPUT_TOKENS:
         raise RuntimeError(f"Unexpected token counts in server timings: {timings}")
     return {
@@ -60,6 +61,7 @@ def measure_request(url, prompt, gate):
         "elapsed_s": end - start,
         "prefill_tok_s": timings["prompt_per_second"],
         "decode_tok_s": timings["predicted_per_second"],
+        "streamed_tokens": len(generated),
         "output_sha256": hashlib.sha256(json.dumps(generated).encode()).hexdigest(),
     }
 
