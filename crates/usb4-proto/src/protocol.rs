@@ -1,6 +1,8 @@
 use crate::{Error, NodeId, Result};
 use std::sync::Arc;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, byteorder::little_endian as le};
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian as le,
+};
 
 pub const CHUNK: usize = 32 * 1024;
 pub const HEADER: usize = 104;
@@ -342,7 +344,7 @@ pub(crate) fn verify_crc(bytes: &[u8]) -> Result<()> {
 }
 
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct WireHeader {
     magic: [u8; 4],
     version: le::U16,
@@ -395,43 +397,32 @@ pub fn decode_header(bytes: &[u8]) -> Result<FrameHeader> {
 }
 
 fn write_header(h: &FrameHeader, out: &mut [u8]) {
-    out[..HEADER].fill(0);
-    out[..4].copy_from_slice(&MAGIC);
-    put16(out, 4, VERSION);
-    put16(out, 6, h.kind as u16);
-    for (o, v) in [
-        (8, h.length),
-        (12, h.flags),
-        (16, h.source),
-        (20, h.destination),
-        (24, h.hops),
-        (28, h.tag_or_imm as u32),
-        (100, (h.tag_or_imm >> 32) as u32),
-    ] {
-        put32(out, o, v);
-    }
-    for (o, v) in [
-        (32, h.epoch),
-        (40, h.connection),
-        (48, h.request),
-        (56, h.offset),
-        (64, h.total),
-        (72, h.rkey),
-        (80, h.remote_offset),
-        (88, h.aux),
-    ] {
-        put64(out, o, v);
-    }
+    let wire = WireHeader {
+        magic: MAGIC,
+        version: le::U16::new(VERSION),
+        kind: le::U16::new(h.kind as u16),
+        length: le::U32::new(h.length),
+        flags: le::U32::new(h.flags),
+        source: le::U32::new(h.source),
+        destination: le::U32::new(h.destination),
+        hops: le::U32::new(h.hops),
+        tag_or_imm: le::U32::new(h.tag_or_imm as u32),
+        epoch: le::U64::new(h.epoch),
+        connection: le::U64::new(h.connection),
+        request: le::U64::new(h.request),
+        offset: le::U64::new(h.offset),
+        total: le::U64::new(h.total),
+        rkey: le::U64::new(h.rkey),
+        remote_offset: le::U64::new(h.remote_offset),
+        aux: le::U64::new(h.aux),
+        crc: le::U32::new(0),
+        tag_high: le::U32::new((h.tag_or_imm >> 32) as u32),
+    };
+    out[..HEADER].copy_from_slice(wire.as_bytes());
 }
 
-fn put16(b: &mut [u8], o: usize, v: u16) {
-    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
-}
 fn put32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
-}
-fn put64(b: &mut [u8], o: usize, v: u64) {
-    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 #[cfg(test)]
 mod tests {

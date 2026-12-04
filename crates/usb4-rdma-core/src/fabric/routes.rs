@@ -1,9 +1,9 @@
-use crate::{Error, NodeId, Result, config::Cluster};
+use crate::{Error, NodeId, Result, config::Cluster, fast_hash::FastMap};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone)]
 pub struct Routes {
-    paths: BTreeMap<(NodeId, NodeId), Vec<NodeId>>,
+    paths: FastMap<(NodeId, NodeId), Vec<NodeId>>,
     pub digest: [u8; 32],
     pub epoch: u64,
 }
@@ -23,7 +23,8 @@ impl Routes {
                 }
             }
         }
-        let mut paths = BTreeMap::new();
+        let mut paths =
+            FastMap::with_capacity_and_hasher(adj.len() * adj.len(), Default::default());
         for &a in adj.keys() {
             for &b in adj.keys() {
                 let path = if a == b {
@@ -65,6 +66,10 @@ impl Routes {
             .get(&(source, destination))
             .map(Vec::as_slice)
             .ok_or_else(|| Error::Config("unknown route".into()))
+    }
+
+    pub(crate) fn iter_paths(&self) -> impl Iterator<Item = (&(NodeId, NodeId), &[NodeId])> {
+        self.paths.iter().map(|(k, v)| (k, v.as_slice()))
     }
 
     pub fn next(

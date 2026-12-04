@@ -1,11 +1,11 @@
 use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     collections::VecDeque,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -196,6 +196,7 @@ unsafe impl Sync for DirectRings {}
 pub struct ThreadedLink {
     caps: LinkCapabilities,
     mode: RingKind,
+    cached_tx_head: Cell<usize>,
     next_tx_id: u64,
     pool: usb4_proto::protocol::PacketPool,
     handle: Option<JoinHandle<()>>,
@@ -241,6 +242,7 @@ impl ThreadedLink {
         Ok(Self {
             caps,
             mode: RingKind::Generic(rings),
+            cached_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
             handle: Some(handle),
@@ -301,6 +303,7 @@ impl ThreadedLink {
         Ok(Self {
             caps,
             mode: RingKind::Direct(rings),
+            cached_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
             handle: Some(handle),
@@ -317,6 +320,7 @@ impl Drop for ThreadedLink {
 fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64) -> Result<()> {
     let budget = Duration::from_micros(spin_us);
     let mut active = Instant::now();
+    let mut spinning = true;
     let link_fd = backend.raw_fd();
     let busy_poll = link_fd.is_none();
     let tx_wake = r.tx_wake_fd.as_raw_fd();
@@ -435,41 +439,49 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
         }
         if pushed_rx {
             r.rx_tail.val.store(rx_t, Ordering::Release);
-            if r.service_sleeping.load(Ordering::Acquire) {
+            fence(Ordering::SeqCst);
+            if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_eventfd(rx_wake);
             }
         }
 
         if progressed {
             idle_spins = 0;
+            spinning = true;
             if r.tx_tail.val.load(Ordering::Acquire) == tx_h {
                 active = Instant::now();
             }
             continue;
         }
-        idle_spins = idle_spins.wrapping_add(1);
-        if (idle_spins & 31) != 0 || active.elapsed() < budget {
-            if !busy_poll {
-                // Brief backoff so IRQ-driven streams do not hammer kernel read() -> mutex_trylock.
-                for _ in 0..4 {
-                    std::hint::spin_loop();
-                    if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
-                        break;
+        if spinning {
+            idle_spins = idle_spins.wrapping_add(1);
+            if (idle_spins & 31) != 0 || active.elapsed() < budget {
+                if !busy_poll {
+                    // Brief backoff so IRQ-driven streams do not hammer kernel read() -> mutex_trylock.
+                    for _ in 0..4 {
+                        std::hint::spin_loop();
+                        if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
+                            break;
+                        }
                     }
+                } else {
+                    std::hint::spin_loop();
                 }
-            } else {
-                std::hint::spin_loop();
+                continue;
             }
-            continue;
+            spinning = false;
+            idle_spins = 0;
         }
-        idle_spins = 0;
 
         // Brief ppoll wait on link RX + TX wakeup eventfd.
-        r.worker_sleeping.store(true, Ordering::Release);
+        r.worker_sleeping.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if r.tx_head.val.load(Ordering::Acquire) != r.tx_tail.val.load(Ordering::Acquire)
             || r.stop.load(Ordering::Acquire)
         {
             r.worker_sleeping.store(false, Ordering::Relaxed);
+            spinning = true;
+            active = Instant::now();
             continue;
         }
         let mut fds = [
@@ -487,7 +499,11 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
         let nfds = if link_fd.is_some() { 2 } else { 1 };
         let ts = libc::timespec {
             tv_sec: 0,
-            tv_nsec: 25_000,
+            tv_nsec: if link_fd.is_some() {
+                10_000_000
+            } else {
+                25_000
+            },
         };
         // SAFETY: fds has length nfds and ts is initialized.
         let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
@@ -504,7 +520,10 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
         if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
             drain_eventfd(tx_wake);
         }
-        active = Instant::now();
+        if ready > 0 {
+            active = Instant::now();
+            spinning = true;
+        }
     }
     Ok(())
 }
@@ -518,6 +537,7 @@ fn stream_worker_loop(
     let fd = file.as_raw_fd();
     let budget = Duration::from_micros(spin_us);
     let mut active = Instant::now();
+    let mut spinning = true;
     let tx_wake = r.tx_wake_fd.as_raw_fd();
     let rx_wake = r.rx_wake_fd.as_raw_fd();
     let mut idle_spins: u32 = 0;
@@ -531,24 +551,27 @@ fn stream_worker_loop(
     while !r.stop.load(Ordering::Acquire) {
         let mut progressed = false;
 
-        // 1. Encode newly posted TX frames in place and flush up to 16 frames via writev.
+        // 1. Encode each TX batch right before write/writev so frames stay hot in L2 cache.
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
         let tx_t = r.tx_tail.val.load(Ordering::Acquire);
-        while encoded_t != tx_t {
-            let idx = encoded_t & (RING_CAP - 1);
-            // SAFETY: Worker exclusively reads header/payload and writes header+CRC in tx_slots[idx]
-            // between encoded_t and tx_tail published by Service.
-            let slot = unsafe { &mut *r.tx_slots[idx].get() };
-            let h = slot.header;
-            Packet::encode_header_and_crc(&mut slot.frame, &h)?;
-            slot.written = 0;
-            encoded_t = encoded_t.wrapping_add(1);
-        }
-
         let mut completed_bytes: u64 = 0;
         let mut tx_done_count = 0usize;
         while tx_h != tx_t && tx_done_count < 4 {
             let count = tx_t.wrapping_sub(tx_h).min(8);
+            let batch_end = tx_h.wrapping_add(count);
+            while {
+                let rem = batch_end.wrapping_sub(encoded_t);
+                rem > 0 && rem <= RING_CAP
+            } {
+                let idx = encoded_t & (RING_CAP - 1);
+                // SAFETY: Worker exclusively reads header/payload and writes header+CRC in
+                // tx_slots[idx] between encoded_t and tx_tail published by Service.
+                let slot = unsafe { &mut *r.tx_slots[idx].get() };
+                let h = slot.header;
+                Packet::encode_header_and_crc(&mut slot.frame, &h)?;
+                slot.written = 0;
+                encoded_t = encoded_t.wrapping_add(1);
+            }
             let n = if count == 1 {
                 let idx = tx_h & (RING_CAP - 1);
                 // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
@@ -613,13 +636,15 @@ fn stream_worker_loop(
             r.tx_completed_bytes
                 .fetch_add(completed_bytes, Ordering::Release);
             r.tx_head.val.store(tx_h, Ordering::Release);
-            if r.service_sleeping.load(Ordering::Acquire) {
+            fence(Ordering::SeqCst);
+            if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_eventfd(rx_wake);
             }
         }
 
         if !poll_ready && completed_bytes > 0 && r.tx_tail.val.load(Ordering::Acquire) != tx_h {
             idle_spins = 0;
+            spinning = true;
             active = Instant::now();
             continue;
         }
@@ -641,10 +666,28 @@ fn stream_worker_loop(
                 )
             };
             let base_ptr = slab_view.as_ptr() as usize;
-            while rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) < RING_CAP {
-                let Some((header, payload)) = framer.frame(slab_view)? else {
-                    break;
+            let mut cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
+            let mut added = 0usize;
+            loop {
+                if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
+                    cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
+                    if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
+                        break;
+                    }
+                }
+                let frame = match framer.frame(slab_view) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) => {
+                        if added > 0 {
+                            r.slab_live[cur_slab]
+                                .val
+                                .fetch_add(added, Ordering::Relaxed);
+                        }
+                        return Err(e);
+                    }
                 };
+                let (header, payload) = frame;
                 let idx = *rx_t & (RING_CAP - 1);
                 let off = payload.as_ptr() as usize - base_ptr;
                 let len = payload.len();
@@ -655,11 +698,16 @@ fn stream_worker_loop(
                 slot.start = off;
                 slot.len = len;
                 slot.header = header;
-                r.slab_live[cur_slab].val.fetch_add(1, Ordering::Relaxed);
+                added += 1;
                 framer.consume();
                 *rx_t = rx_t.wrapping_add(1);
                 *pushed_rx = true;
                 *progressed = true;
+            }
+            if added > 0 {
+                r.slab_live[cur_slab]
+                    .val
+                    .fetch_add(added, Ordering::Relaxed);
             }
             Ok(())
         };
@@ -771,7 +819,8 @@ fn stream_worker_loop(
         }
         if pushed_rx {
             r.rx_tail.val.store(rx_t, Ordering::Release);
-            if r.service_sleeping.load(Ordering::Acquire) {
+            fence(Ordering::SeqCst);
+            if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_eventfd(rx_wake);
             }
         }
@@ -781,35 +830,42 @@ fn stream_worker_loop(
 
         if progressed {
             idle_spins = 0;
+            spinning = true;
             if r.tx_tail.val.load(Ordering::Acquire) == tx_h {
                 active = Instant::now();
             }
             continue;
         }
-        idle_spins = idle_spins.wrapping_add(1);
-        if (idle_spins & 31) != 0 || active.elapsed() < budget {
-            if poll_ready {
-                for _ in 0..4 {
-                    std::hint::spin_loop();
-                    if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
-                        break;
+        if spinning {
+            idle_spins = idle_spins.wrapping_add(1);
+            if (idle_spins & 31) != 0 || active.elapsed() < budget {
+                if poll_ready {
+                    for _ in 0..4 {
+                        std::hint::spin_loop();
+                        if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
+                            break;
+                        }
+                    }
+                } else {
+                    let iters = if idle_spins >= 64 { 4 } else { 1 };
+                    for _ in 0..iters {
+                        std::hint::spin_loop();
                     }
                 }
-            } else {
-                let iters = if idle_spins >= 64 { 4 } else { 1 };
-                for _ in 0..iters {
-                    std::hint::spin_loop();
-                }
+                continue;
             }
-            continue;
+            spinning = false;
+            idle_spins = 0;
         }
-        idle_spins = 0;
 
-        r.worker_sleeping.store(true, Ordering::Release);
+        r.worker_sleeping.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if r.tx_head.val.load(Ordering::Acquire) != r.tx_tail.val.load(Ordering::Acquire)
             || r.stop.load(Ordering::Acquire)
         {
             r.worker_sleeping.store(false, Ordering::Relaxed);
+            spinning = true;
+            active = Instant::now();
             continue;
         }
         let mut fds = [
@@ -827,7 +883,7 @@ fn stream_worker_loop(
         let nfds = if poll_ready { 2 } else { 1 };
         let ts = libc::timespec {
             tv_sec: 0,
-            tv_nsec: 25_000,
+            tv_nsec: if poll_ready { 10_000_000 } else { 25_000 },
         };
         // SAFETY: fds has length nfds and ts is initialized.
         let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
@@ -847,7 +903,10 @@ fn stream_worker_loop(
         if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
             drain_eventfd(tx_wake);
         }
-        active = Instant::now();
+        if ready > 0 {
+            active = Instant::now();
+            spinning = true;
+        }
     }
     Ok(())
 }
@@ -872,56 +931,71 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn set_consumer_sleeping(&self, sleeping: bool) {
+        let ord = if sleeping {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        match &self.mode {
+            RingKind::Generic(r) => r.service_sleeping.store(sleeping, ord),
+            RingKind::Direct(r) => r.service_sleeping.store(sleeping, ord),
+        }
+    }
+
+    fn has_pending_rx(&self) -> bool {
         match &self.mode {
             RingKind::Generic(r) => {
-                r.service_sleeping.store(sleeping, Ordering::Release);
-                if !sleeping {
-                    drain_eventfd(r.rx_wake_fd.as_raw_fd());
-                }
+                r.error.load(Ordering::SeqCst)
+                    || r.rx_head.val.load(Ordering::Relaxed) != r.rx_tail.val.load(Ordering::SeqCst)
             }
             RingKind::Direct(r) => {
-                r.service_sleeping.store(sleeping, Ordering::Release);
-                if !sleeping {
-                    drain_eventfd(r.rx_wake_fd.as_raw_fd());
-                }
+                r.error.load(Ordering::SeqCst)
+                    || r.rx_head.val.load(Ordering::Relaxed) != r.rx_tail.val.load(Ordering::SeqCst)
+                    || r.tx_completed_bytes.load(Ordering::SeqCst) != 0
             }
         }
+    }
+
+    fn drain_wake_fd(&self) {
+        let fd = match &self.mode {
+            RingKind::Generic(r) => r.rx_wake_fd.as_raw_fd(),
+            RingKind::Direct(r) => r.rx_wake_fd.as_raw_fd(),
+        };
+        drain_eventfd(fd);
     }
 
     fn can_submit_direct(&self) -> bool {
-        match &self.mode {
-            RingKind::Generic(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return false;
-                }
-                let h = r.tx_head.val.load(Ordering::Acquire);
-                let t = r.tx_tail.val.load(Ordering::Relaxed);
-                t.wrapping_sub(h) < RING_CAP
-            }
-            RingKind::Direct(r) => {
-                if r.error.load(Ordering::Acquire) {
-                    return false;
-                }
-                let h = r.tx_head.val.load(Ordering::Acquire);
-                let t = r.tx_tail.val.load(Ordering::Relaxed);
-                t.wrapping_sub(h) < RING_CAP
-            }
+        let (error, tx_head, tx_tail) = match &self.mode {
+            RingKind::Generic(r) => (&r.error, &r.tx_head, &r.tx_tail),
+            RingKind::Direct(r) => (&r.error, &r.tx_head, &r.tx_tail),
+        };
+        if error.load(Ordering::Acquire) {
+            return false;
         }
+        let t = tx_tail.val.load(Ordering::Relaxed);
+        if t.wrapping_sub(self.cached_tx_head.get()) < RING_CAP {
+            return true;
+        }
+        let h = tx_head.val.load(Ordering::Acquire);
+        self.cached_tx_head.set(h);
+        t.wrapping_sub(h) < RING_CAP
     }
 
     fn can_submit_data(&self) -> bool {
-        match &self.mode {
-            RingKind::Generic(r) => {
-                let h = r.tx_head.val.load(Ordering::Acquire);
-                let t = r.tx_tail.val.load(Ordering::Relaxed);
-                !r.error.load(Ordering::Acquire) && t.wrapping_sub(h) < RING_CAP - 8
-            }
-            RingKind::Direct(r) => {
-                let h = r.tx_head.val.load(Ordering::Acquire);
-                let t = r.tx_tail.val.load(Ordering::Relaxed);
-                !r.error.load(Ordering::Acquire) && t.wrapping_sub(h) < RING_CAP - 8
-            }
+        let (error, tx_head, tx_tail) = match &self.mode {
+            RingKind::Generic(r) => (&r.error, &r.tx_head, &r.tx_tail),
+            RingKind::Direct(r) => (&r.error, &r.tx_head, &r.tx_tail),
+        };
+        if error.load(Ordering::Acquire) {
+            return false;
         }
+        let t = tx_tail.val.load(Ordering::Relaxed);
+        if t.wrapping_sub(self.cached_tx_head.get()) < RING_CAP - 8 {
+            return true;
+        }
+        let h = tx_head.val.load(Ordering::Acquire);
+        self.cached_tx_head.set(h);
+        t.wrapping_sub(h) < RING_CAP - 8
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
@@ -940,6 +1014,11 @@ impl StreamTransport for ThreadedLink {
         if len > CHUNK {
             return Err(Error::Protocol("payload exceeds chunk"));
         }
+        let cap = if header.kind.is_data_plane() {
+            RING_CAP - 8
+        } else {
+            RING_CAP
+        };
         match &self.mode {
             RingKind::Generic(r) => {
                 if r.error.load(Ordering::Acquire) {
@@ -950,12 +1029,13 @@ impl StreamTransport for ThreadedLink {
                         .take()
                         .unwrap_or(Error::Disconnected));
                 }
-                let h = r.tx_head.val.load(Ordering::Acquire);
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
-                if t.wrapping_sub(h) >= RING_CAP
-                    || (header.kind.is_data_plane() && !self.can_submit_data())
-                {
-                    return Ok(None);
+                if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
+                    let h = r.tx_head.val.load(Ordering::Acquire);
+                    self.cached_tx_head.set(h);
+                    if t.wrapping_sub(h) >= cap {
+                        return Ok(None);
+                    }
                 }
                 let id = self.next_tx_id;
                 self.next_tx_id = id.checked_add(1).ok_or(Error::Exhausted)?;
@@ -967,7 +1047,8 @@ impl StreamTransport for ThreadedLink {
                 slot.len = len;
                 fill(&mut slot.payload[..len])?;
                 r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
-                if r.worker_sleeping.load(Ordering::Acquire) {
+                fence(Ordering::SeqCst);
+                if r.worker_sleeping.load(Ordering::Relaxed) {
                     wake_eventfd(r.tx_wake_fd.as_raw_fd());
                 }
                 Ok(Some(id))
@@ -981,15 +1062,13 @@ impl StreamTransport for ThreadedLink {
                         .take()
                         .unwrap_or(Error::Disconnected));
                 }
-                let h = r.tx_head.val.load(Ordering::Acquire);
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
-                let cap = if header.kind.is_data_plane() {
-                    RING_CAP - 8
-                } else {
-                    RING_CAP
-                };
-                if t.wrapping_sub(h) >= cap {
-                    return Ok(None);
+                if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
+                    let h = r.tx_head.val.load(Ordering::Acquire);
+                    self.cached_tx_head.set(h);
+                    if t.wrapping_sub(h) >= cap {
+                        return Ok(None);
+                    }
                 }
                 let id = self.next_tx_id;
                 self.next_tx_id = id.checked_add(1).ok_or(Error::Exhausted)?;
@@ -1001,7 +1080,8 @@ impl StreamTransport for ThreadedLink {
                 slot.written = 0;
                 fill(&mut slot.frame[HEADER..HEADER + len])?;
                 r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
-                if r.worker_sleeping.load(Ordering::Acquire) {
+                fence(Ordering::SeqCst);
+                if r.worker_sleeping.load(Ordering::Relaxed) {
                     wake_eventfd(r.tx_wake_fd.as_raw_fd());
                 }
                 Ok(Some(id))
@@ -1101,6 +1181,158 @@ impl StreamTransport for ThreadedLink {
         }
     }
 
+    fn poll_fast_batch(
+        &mut self,
+        max: usize,
+        on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
+        on_event: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<usize> {
+        match &self.mode {
+            RingKind::Generic(r) => {
+                if r.error.load(Ordering::Acquire) {
+                    return Err(r
+                        .cause
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or(Error::Disconnected));
+                }
+                let start_h = r.rx_head.val.load(Ordering::Relaxed);
+                let t = r.rx_tail.val.load(Ordering::Acquire);
+                if start_h == t {
+                    return Ok(0);
+                }
+                struct GenericGuard<'a> {
+                    r: &'a SharedRings,
+                    h: usize,
+                    start_h: usize,
+                }
+                impl Drop for GenericGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.h != self.start_h {
+                            self.r.rx_head.val.store(self.h, Ordering::Release);
+                        }
+                    }
+                }
+                let mut guard = GenericGuard {
+                    r,
+                    h: start_h,
+                    start_h,
+                };
+                let mut count = 0usize;
+                while count < max && guard.h != t {
+                    let idx = guard.h & (RING_CAP - 1);
+                    // SAFETY: Service exclusively reads rx_slots[rx_head] between rx_head and rx_tail.
+                    let slot = unsafe { &*r.rx_slots[idx].get() };
+                    match slot.kind {
+                        RxKind::Frame => {
+                            let payload = &slot.payload[..slot.len];
+                            if on_rx(slot.header, payload)? {
+                                guard.h = guard.h.wrapping_add(1);
+                                count += 1;
+                            } else {
+                                let p = self.pool.packet(slot.header, payload)?;
+                                guard.h = guard.h.wrapping_add(1);
+                                count += 1;
+                                on_event(Event::Received(p))?;
+                            }
+                        }
+                        RxKind::Sent => {
+                            let ev = Event::Sent(slot.id, slot.len);
+                            guard.h = guard.h.wrapping_add(1);
+                            count += 1;
+                            on_event(ev)?;
+                        }
+                        RxKind::Closed => {
+                            guard.h = guard.h.wrapping_add(1);
+                            count += 1;
+                            on_event(Event::Closed)?;
+                            break;
+                        }
+                    }
+                }
+                Ok(count)
+            }
+            RingKind::Direct(r) => {
+                if r.error.load(Ordering::Acquire) {
+                    return Err(r
+                        .cause
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or(Error::Disconnected));
+                }
+                let start_h = r.rx_head.val.load(Ordering::Relaxed);
+                let t = r.rx_tail.val.load(Ordering::Acquire);
+                if start_h == t {
+                    return Ok(0);
+                }
+                struct DirectGuard<'a> {
+                    r: &'a DirectRings,
+                    h: usize,
+                    start_h: usize,
+                    slab_dec: [usize; RX_SLAB_COUNT],
+                }
+                impl Drop for DirectGuard<'_> {
+                    fn drop(&mut self) {
+                        for (slab, &dec) in self.slab_dec.iter().enumerate() {
+                            if dec > 0 {
+                                self.r.slab_live[slab].val.fetch_sub(dec, Ordering::Release);
+                            }
+                        }
+                        if self.h != self.start_h {
+                            self.r.rx_head.val.store(self.h, Ordering::Release);
+                        }
+                    }
+                }
+                let mut guard = DirectGuard {
+                    r,
+                    h: start_h,
+                    start_h,
+                    slab_dec: [0; RX_SLAB_COUNT],
+                };
+                let mut count = 0usize;
+                while count < max && guard.h != t {
+                    let idx = guard.h & (RING_CAP - 1);
+                    // SAFETY: Service exclusively reads rx_slots[rx_head] between rx_head and rx_tail.
+                    let slot = unsafe { &*r.rx_slots[idx].get() };
+                    match slot.kind {
+                        RxKind::Frame => {
+                            let slab = slot.slab;
+                            // SAFETY: Worker published [start..start+len] via rx_tail Release and
+                            // keeps slab_live[slab] > 0 until DirectGuard::drop decrements below.
+                            let payload = unsafe {
+                                std::slice::from_raw_parts(
+                                    r.rx_slabs[slab][slot.start].get() as *const u8,
+                                    slot.len,
+                                )
+                            };
+                            if on_rx(slot.header, payload)? {
+                                guard.slab_dec[slab] += 1;
+                                guard.h = guard.h.wrapping_add(1);
+                                count += 1;
+                            } else {
+                                let p = self.pool.packet(slot.header, payload)?;
+                                guard.slab_dec[slab] += 1;
+                                guard.h = guard.h.wrapping_add(1);
+                                count += 1;
+                                on_event(Event::Received(p))?;
+                            }
+                        }
+                        RxKind::Sent => unreachable!(),
+                        RxKind::Closed => {
+                            guard.h = guard.h.wrapping_add(1);
+                            count += 1;
+                            on_event(Event::Closed)?;
+                            break;
+                        }
+                    }
+                }
+                Ok(count)
+            }
+        }
+    }
+
     fn flush(&mut self) -> Result<()> {
         let (worker_sleeping, tx_head, tx_tail, tx_wake_fd) = match &self.mode {
             RingKind::Generic(r) => (
@@ -1139,5 +1371,162 @@ impl StreamTransport for ThreadedLink {
             let _ = handle.join();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransportKind;
+    use std::os::unix::net::UnixStream;
+
+    fn test_caps(peer: u32) -> LinkCapabilities {
+        LinkCapabilities {
+            peer,
+            speed_mbps: 40_000,
+            controller_group: 0,
+            transport_kind: TransportKind::Emulated,
+            kernel_copies: false,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        }
+    }
+
+    fn spawn_stream_pair(spin_us: u64) -> (ThreadedLink, ThreadedLink) {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let link_a = ThreadedLink::spawn_stream(
+            std::fs::File::from(OwnedFd::from(a)),
+            test_caps(1),
+            spin_us,
+            true,
+        )
+        .unwrap();
+        let link_b = ThreadedLink::spawn_stream(
+            std::fs::File::from(OwnedFd::from(b)),
+            test_caps(0),
+            spin_us,
+            true,
+        )
+        .unwrap();
+        (link_a, link_b)
+    }
+
+    #[test]
+    fn idle_stream_worker_sleeps_without_spinning_and_wakes() {
+        let (mut a, mut b) = spawn_stream_pair(50);
+        // Let the initial spin budget elapse so both workers enter ppoll sleep.
+        std::thread::sleep(Duration::from_millis(5));
+        let RingKind::Direct(ra) = &a.mode else {
+            unreachable!();
+        };
+        let RingKind::Direct(rb) = &b.mode else {
+            unreachable!();
+        };
+        assert!(ra.worker_sleeping.load(Ordering::Acquire));
+        assert!(rb.worker_sleeping.load(Ordering::Acquire));
+
+        let mut hdr = FrameHeader::control(Kind::Data, 0, 1, 7);
+        hdr.total = 4;
+        hdr.length = 4;
+        assert!(
+            a.try_submit_with(&hdr, &mut |out| {
+                out.copy_from_slice(b"ping");
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        );
+        a.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = None;
+        while received.is_none() {
+            assert!(Instant::now() < deadline, "idle worker wakeup timed out");
+            let _ = b
+                .poll_fast_batch(
+                    8,
+                    &mut |h, payload| {
+                        received = Some((h.kind, payload.to_vec()));
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(received, Some((Kind::Data, b"ping".to_vec())));
+    }
+
+    #[test]
+    fn poll_fast_batch_drains_burst_and_releases_slabs_on_error() {
+        let (mut a, mut b) = spawn_stream_pair(200);
+        let payload = vec![0xA5u8; 1024];
+        for seq in 0..16u64 {
+            let mut hdr = FrameHeader::control(Kind::Data, 0, 1, 9);
+            hdr.request = seq;
+            hdr.total = payload.len() as u64;
+            hdr.length = payload.len() as u32;
+            assert!(
+                a.try_submit_with(&hdr, &mut |out| {
+                    out.copy_from_slice(&payload);
+                    Ok(())
+                })
+                .unwrap()
+                .is_some()
+            );
+        }
+        a.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = Vec::new();
+        while got.len() < 8 {
+            assert!(Instant::now() < deadline, "burst delivery timed out");
+            let err = b.poll_fast_batch(
+                16,
+                &mut |h, data| {
+                    assert_eq!(data, payload.as_slice());
+                    if got.len() == 4 {
+                        return Err(Error::Disconnected);
+                    }
+                    got.push(h.request);
+                    Ok(true)
+                },
+                &mut |_| Ok(()),
+            );
+            if err.is_err() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // Drain remaining frames after callback error to ensure slab refcounts and rx_head
+        // stay consistent and the remaining 12 frames arrive intact.
+        while got.len() < 16 {
+            assert!(Instant::now() < deadline, "post-error drain timed out");
+            let _ = b
+                .poll_fast_batch(
+                    16,
+                    &mut |h, data| {
+                        assert_eq!(data, payload.as_slice());
+                        got.push(h.request);
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(got, (0..16).collect::<Vec<_>>());
+        let RingKind::Direct(rb) = &b.mode else {
+            unreachable!();
+        };
+        assert!(!b.has_pending_rx());
+        assert!(
+            rb.slab_live
+                .iter()
+                .all(|s| s.val.load(Ordering::Acquire) == 0)
+        );
     }
 }
