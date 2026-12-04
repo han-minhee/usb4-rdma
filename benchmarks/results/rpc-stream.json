@@ -1,7 +1,6 @@
 {
-  "date": "2026-12-05",
   "usb4_rdma_commit": "d4d724910b6b588fa7345aeb561357908cdf50e9",
-  "fabric": "Same dual-cable, four-stream busy-poll configuration as transport-20261205.json",
+  "fabric": "Same dual-cable, four-stream busy-poll configuration as host-rdma.json",
   "method": "CRC32 response, one warmup per cell, 100 measured rounds per cell",
   "runs": [
     {

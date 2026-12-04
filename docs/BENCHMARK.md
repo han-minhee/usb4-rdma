@@ -52,7 +52,7 @@ For Ethernet TCP controls, set `NCCL_NET=Socket NCCL_NET_PLUGIN=none NCCL_SOCKET
 
 For native MPI latency and bandwidth, follow the [Open MPI setup](MPI.md). Pass `-np 2 --map-by ppr:1:node` and the same OFI settings to `mpirun`, then invoke `mpi-qualify --bench`.
 
-## 3. Stock llama.cpp serving
+## 3. Dual-GPU llama.cpp serving
 
 Build an unmodified [upstream llama.cpp checkout](https://github.com/ggml-org/llama.cpp) at the revision in the benchmark receipt. Build both targets on the two Radeon hosts.
 
@@ -63,7 +63,7 @@ cmake -S "$LLAMA_CPP" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$BUILD" --target llama-server ggml-rpc-server
 ```
 
-For the two-GPU TCP run, start the upstream worker on the second host's private Ethernet interface. For the single-GPU run, omit `--rpc`, `--split-mode`, and `--tensor-split` from the HTTP server command.
+Set `MODEL_GGUF` to the first shard of the Qwen3.8 Flash Next GGUF and keep all shards in the same directory. For the TCP control, start the stock worker on the second host's private Ethernet interface and run the HTTP server on the first host.
 
 ```sh
 "$BUILD/bin/ggml-rpc-server" -H "$PEER_IP" -p 50052
@@ -71,13 +71,15 @@ For the two-GPU TCP run, start the upstream worker on the second host's private 
 "$BUILD/bin/llama-server" --model "$MODEL_GGUF" \
   --host 127.0.0.1 --port 8080 -ngl 999 -c 8192 -np 4 \
   -b 2048 -ub 256 -t 8 -tb 8 -fa on -ctk f16 -ctv f16 \
-  --cache-ram 0 --ctx-checkpoints 0 --no-ui \
+  --cache-ram 0 --ctx-checkpoints 0 --no-ui -lv 4 \
   --rpc "$PEER_IP:50052" --split-mode layer --tensor-split 1,1
 
 python3 benchmarks/llama-serving.py --url http://127.0.0.1:8080 > llama-serving.json
 ```
 
-The driver sends fixed-length synthetic token prompts to the streaming HTTP `/completion` endpoint with prompt reuse disabled. It measures time to the first generated token at the client, records the server's prefill and decode rates, and divides the burst's output tokens by its wall time for aggregate throughput. Stock Linux RPC uses TCP in this setup. Use the [GGML RPC byte-stream benchmark](#ggml-rpc) to measure the USB4 transport adapter.
+For the USB4 arm, apply [the transport adapter](../adapters/llama-rpc/README.md) to a second checkout of the same upstream revision. Build it with the same CMake options and pass `-DCMAKE_LIBRARY_PATH="$U4RD_LIB"`, where `U4RD_LIB` contains the built Rust plugin. Start the [USB4 fabric](QUICKSTART.md) with two streams per cable and the busy-poll backend. On both hosts, set `GGML_RPC_USB4=1`, point `USB4_RDMA_SOCKET` to the local daemon socket, and add `U4RD_LIB` to `LD_LIBRARY_PATH`. Repeat the same serving commands with the adapted binaries, model, and layer split. Read `usb4-rdma-ctl monitor --links` on both daemons after model load and again after the timed requests.
+
+The driver sends fixed-length synthetic token prompts to the streaming HTTP `/completion` endpoint with prompt reuse disabled. It measures time to the first streamed token at the client, records the server's prefill and decode rates, and divides the server-reported output token count by the burst's wall time for aggregate throughput.
 
 ## 4. Two-host TP=2 inference (SGLang)
 
