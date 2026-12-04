@@ -38,14 +38,13 @@ Copy [examples/two-node.toml](../examples/two-node.toml) or [examples/dual-link.
 ```sh
 install -d -m 0700 "$HOME/.local/run/usb4-rdma"
 export USB4_RDMA_SOCKET="$HOME/.local/run/usb4-rdma/node.sock"
-usb4-rdma-ctl serve --config cluster.toml --node "$NODE_ID" \
-  --socket "$USB4_RDMA_SOCKET" --backend uring
+usb4-rdma-ctl serve -c cluster.toml -n "$NODE_ID"
 ```
 
-Use `NODE_ID=0` on host A and `NODE_ID=1` on host B (`--backend usb4` for readiness moderation, or `--backend usb4-busy-poll` for busy-poll endpoints). Verify readiness and byte counters:
+Use `NODE_ID=0` on host A and `NODE_ID=1` on host B. `serve` reads `$USB4_RDMA_SOCKET` by default and selects `--backend uring` on Linux (`--backend usb4` for readiness moderation, `--backend usb4-busy-poll` for busy-poll endpoints). Verify readiness and byte counters:
 
 ```sh
-usb4-rdma-ctl monitor --socket "$USB4_RDMA_SOCKET" --links
+usb4-rdma-ctl monitor --links
 ```
 
 Containers need read access to ConfigFS, rw access to `/dev/tbstream*`, the mounted socket directory under the daemon UID, and `io_uring_*` syscalls permitted if using `--backend uring`.
