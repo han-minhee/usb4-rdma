@@ -31,14 +31,16 @@ Measured at usb4-rdma commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 80
 
 ## Dual-GPU llama.cpp serving
 
-Qwen3.8 Flash Next with a mixed IQ4_NL GGUF on two Radeon 8060S GPUs. Each request used a 1,024-token prompt and generated 64 tokens at concurrency four.
+Qwen3.8 Flash Next (mixed IQ4_NL) on two Radeon 8060S GPUs with concurrency one, a 32,768-token context, and Q8_0 for both K and V. Each request generated 64 tokens. Rates are medians.
 
-| RPC transport | Time to first token p50 | Aggregate throughput |
-| --- | ---: | ---: |
-| Stock llama.cpp RPC over 10 GbE | 5.64 s | 19.99 tok/s |
-| USB4 RDMA over two cables | 6.30 s | 21.16 tok/s |
+| Prompt tokens | RPC transport | Prefill (tok/s) | Decode (tok/s) |
+| ---: | --- | ---: | ---: |
+| 512 | Stock llama.cpp RPC over 10 GbE | 443.28 | 18.83 |
+| 512 | USB4 RDMA over two cables | 466.57 | 21.10 |
+| 30,720 | Stock llama.cpp RPC over 10 GbE | 484.20 | 15.86 |
+| 30,720 | USB4 RDMA over two cables | 509.67 | 17.74 |
 
-[Serving results for all workloads](benchmarks/README.md#dual-gpu-llamacpp-serving)
+USB4 RDMA improved long-prompt prefill by 5% and decode by 12% over stock RPC. [Serving methodology and results](benchmarks/README.md#dual-gpu-llamacpp-serving)
 
 ## Docs
 
