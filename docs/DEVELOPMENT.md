@@ -22,8 +22,10 @@ For the 4-rank OFI emulation check, run `make -C adapters/ofi && sh adapters/ofi
 Requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).
 
 - `serve`, `monitor`, and `bench` fall back to `$USB4_RDMA_SOCKET` when `--socket` / `--rdma-socket` is omitted.
+- `serve --pin-cores <bool>` pins `Service` and per-link `ThreadedLink` workers onto distinct primary L3/CCD physical cores (defaults `true` for `usb4` and `usb4-busy-poll`).
+- `bench --inflight <N>` pipelines `1..=32` concurrent one-sided `RDMA_WRITE` / `RDMA_READ` operations in bandwidth sub-benchmarks.
 - Byte-size flags (`--max-mr-bytes`, `--mr-bytes`, `--bytes`, `--bw-total-bytes`, `--lat-sizes`, `--bw-sizes`) accept `K`/`M`/`G` binary suffixes (`64K`, `4M`, `2G`).
-- Idle `Service` and `ThreadedLink` workers sleep in `ppoll` after `--spin-us` elapses without polling CPU timers.
+- Idle `Service` and `ThreadedLink` workers sleep in `ppoll` after `--spin-us` elapses without polling CPU timers, and blocking CQ waits use paired `eventfd` notifications (`client_wake_fd`).
 
 ## Fault reporting and coordinated stops
 

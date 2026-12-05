@@ -17,7 +17,7 @@ python3 scripts/bench-usb4-vs-eth.py run \
   --lat-iters 300 --warmup 30 --output results-dual.json
 ```
 
-Use `--backend usb4` (readiness polling), `--backend uring` (`throttling=0`), or `--fresh-endpoints` as needed. When invoking `usb4-rdma-ctl bench` directly, `--rdma-socket` (alias `--socket`) defaults to `$USB4_RDMA_SOCKET`, `--peer` defaults to port `19400`, and size flags accept `K`/`M`/`G` binary suffixes (for example `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
+Use `--backend usb4` (readiness polling), `--backend uring` (`throttling=0`), `--inflight 8` (pipelined RDMA bandwidth), or `--fresh-endpoints` as needed. When invoking `usb4-rdma-ctl bench` directly, `--rdma-socket` (alias `--socket`) defaults to `$USB4_RDMA_SOCKET`, `--peer` defaults to port `19400`, and size flags accept `K`/`M`/`G` binary suffixes (for example `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
 
 ### Raw character-device ceiling (`stream-roofline.c`)
 
@@ -31,7 +31,7 @@ cc -O3 -std=c11 -Wall -Wextra -Werror benchmarks/stream-roofline.c -o stream-roo
 
 ### GGML RPC
 
-For the GGML RPC byte stream, use `benchmarks/rpc-stream.py` with each peer's local daemon socket and matching `libusb4_rpc.so`. Start the server with `--handle PATH`, copy its 20-byte handle to the client, and pass matching `--cell BYTES,IDLE_MS` and `--rounds` arguments. Verify checksum-clean RTT and throughput alongside `usb4-rdma-ctl monitor --links` deltas (set `USB4_RPC_PIPELINE_SEND=1` on both peers to pipeline two `8 MiB` send windows).
+For the GGML RPC byte stream, use `benchmarks/rpc-stream.py` with each peer's local daemon socket and matching `libusb4_rpc.so`. Start the server with `--handle PATH`, copy its 20-byte handle to the client, and pass matching `--cell BYTES,IDLE_MS` and `--rounds` arguments. Verify checksum-clean RTT and throughput alongside `usb4-rdma-ctl monitor --links` deltas (`USB4_RPC_PIPELINE_SEND` defaults to enabled for two `8 MiB` send windows; set `USB4_RPC_PIPELINE_SEND=0` to disable).
 
 ## 2. Open MPI and RCCL collectives
 
