@@ -8,6 +8,7 @@ use crate::{
     protocol::{
         CHUNK, EAGER_INLINE_MAX, FLAG_DIRECT, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind,
     },
+    rdma::AccessFlags,
     reassembly::mark_window_bitmap,
 };
 use crate::{Fabric, LinkFailure};
@@ -19,6 +20,7 @@ use std::{
 const LIMIT: usize = 2048;
 const MAX_INBOUND_RDMA_WRITES: usize = 256;
 const MAX_READ_RESPONDERS: usize = 256;
+pub(super) const PIPE_WINDOWS: usize = 8;
 
 const ERR_OP_SEND: u32 = 1;
 const ERR_OP_RDMA_WRITE: u32 = 2;
@@ -108,7 +110,7 @@ struct PipeSendWin {
 struct PipeSendState {
     next_grant_off: usize,
     completed_bytes: usize,
-    windows: [PipeSendWin; 4],
+    windows: [PipeSendWin; PIPE_WINDOWS],
 }
 
 impl PipeSendState {
@@ -116,7 +118,7 @@ impl PipeSendState {
         Self {
             next_grant_off: 0,
             completed_bytes: 0,
-            windows: [PipeSendWin::default(); 4],
+            windows: [PipeSendWin::default(); PIPE_WINDOWS],
         }
     }
 }
@@ -134,7 +136,7 @@ struct PipeRecvState {
     total: usize,
     granted_until: usize,
     completed_bytes: usize,
-    windows: [PipeRecvWin; 4],
+    windows: [PipeRecvWin; PIPE_WINDOWS],
 }
 
 struct ServiceState {
@@ -486,6 +488,9 @@ impl Service {
         };
         if !self.state.outgoing.is_empty() {
             progress |= Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?;
+        }
+        if !self.state.read_responders.is_empty() {
+            progress |= self.state.advance_read_responders(&mut self.fabric, now)?;
         }
 
         if check_accept && let Some(ipc) = self.state.server.accept()? {
@@ -999,6 +1004,101 @@ impl ServiceState {
         }
     }
 
+    fn try_direct_eager_rts(
+        &mut self,
+        ci: usize,
+        h: FrameHeader,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<bool> {
+        if self
+            .imm_notices
+            .iter()
+            .any(|n| n.peer == h.source && n.connection == h.connection)
+            || self.rts.iter().any(|r| {
+                r.header.source == h.source
+                    && r.header.connection == h.connection
+                    && r.header.tag_or_imm == h.tag_or_imm
+            })
+        {
+            return Ok(false);
+        }
+        let Some(c) = self.clients[ci].as_ref() else {
+            return Ok(false);
+        };
+        if c.active_jobs == 0 {
+            return Ok(false);
+        }
+        let mut m = c.active_jobs;
+        let mut best: Option<((u64, u64), usize, Job)> = None;
+        while m != 0 {
+            let si = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some(j) = c.jobs[si]
+                && j.d.op == OP_RECV
+                && j.phase == 0
+                && j.d.peer == h.source
+                && j.d.connection == h.connection
+                && j.d.tag_or_imm == h.tag_or_imm
+            {
+                let key = (if j.d.request != 0 { j.d.request } else { j.seq }, j.seq);
+                if best.is_none_or(|(best_key, _, _)| key < best_key) {
+                    best = Some((key, si, j));
+                }
+            }
+        }
+        let Some((_, si, mut j)) = best else {
+            return Ok(false);
+        };
+        if h.total > j.d.total || (j.d.local_mr_id == 0 && (j.d.flags & FLAG_IPC_INLINE_READY) == 0)
+        {
+            return Ok(false);
+        }
+        if j.d.local_mr_id != 0 {
+            if self
+                .mrs
+                .begin_local_transfer(
+                    ci,
+                    j.d.local_mr_id,
+                    j.d.local_offset,
+                    h.total,
+                    AccessFlags::LOCAL_WRITE,
+                )
+                .is_err()
+            {
+                return Ok(false);
+            }
+            if !data.is_empty() {
+                self.mrs
+                    .write_local(ci, j.d.local_mr_id, j.d.local_offset, data)?;
+            }
+            j.mr_pinned = true;
+        }
+        j.d.total = h.total;
+        j.d.request = h.request;
+        j.d.offset = h.total;
+        j.d.length = h.length;
+        j.started = now;
+        if j.d.local_mr_id == 0 {
+            j.d.flags |= FLAG_IPC_INLINE_READY;
+            self.clients[ci]
+                .as_mut()
+                .unwrap()
+                .ipc
+                .publish(si, j.d, data, COMPLETE)?;
+            self.clients[ci].as_mut().unwrap().set_job(si, None);
+        } else {
+            self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+            self.complete(ci, si, j.d, STATUS_OK)?;
+        }
+        let mut ack = FrameHeader::control(Kind::Ack, self.node, h.source, self.epoch);
+        ack.connection = h.connection;
+        ack.request = h.request;
+        ack.aux = h.total;
+        Self::push(&mut self.outgoing, ack)?;
+        Ok(true)
+    }
+
     fn incoming_pipe_data(
         &mut self,
         ci: usize,
@@ -1111,7 +1211,7 @@ impl ServiceState {
                 }
             }
             Kind::Rts => {
-                if self.connections.contains_key(&(h.source, h.connection)) {
+                if let Some(&conn) = self.connections.get(&(h.source, h.connection)) {
                     if (h.flags & FLAG_EAGER) != 0 {
                         if data.len() != h.length as usize
                             || h.total != data.len() as u64
@@ -1119,7 +1219,9 @@ impl ServiceState {
                         {
                             return Err(Error::Protocol("eager rts length"));
                         }
-                        self.push_rts(h, Some(data))?;
+                        if !self.try_direct_eager_rts(conn.client, h, data, now)? {
+                            self.push_rts(h, Some(data))?;
+                        }
                     } else {
                         self.push_rts(h, None)?;
                     }
@@ -1214,6 +1316,60 @@ impl ServiceState {
                 if !self.failed_inbound_writes.is_empty()
                     && self.failed_inbound_writes.contains(&key)
                 {
+                    return Ok(());
+                }
+                if h.offset == 0 && data.len() as u64 == h.total && h.total <= WINDOW as u64 {
+                    if !self.inbound_writes.is_empty() && self.inbound_writes.contains_key(&key) {
+                        self.inbound_writes.remove(&key);
+                        self.record_failed_inbound_write(key);
+                        self.send_op_error(
+                            h.source,
+                            h.connection,
+                            h.request,
+                            ERR_OP_RDMA_WRITE,
+                            STATUS_REMOTE_INVALID_REQ,
+                        )?;
+                        return Ok(());
+                    }
+                    if self
+                        .mrs
+                        .validate_and_write_remote(
+                            conn.client,
+                            h.rkey,
+                            h.remote_offset,
+                            h.total,
+                            0,
+                            data,
+                        )
+                        .is_err()
+                    {
+                        self.record_failed_inbound_write(key);
+                        self.send_op_error(
+                            h.source,
+                            h.connection,
+                            h.request,
+                            ERR_OP_RDMA_WRITE,
+                            STATUS_REMOTE_ACCESS_ERR,
+                        )?;
+                        return Ok(());
+                    }
+                    if h.flags & FLAG_WITH_IMM != 0 {
+                        Self::push(
+                            &mut self.imm_notices,
+                            ImmNotice {
+                                peer: h.source,
+                                connection: h.connection,
+                                byte_len: h.aux,
+                                imm_data: h.tag_or_imm,
+                            },
+                        )?;
+                    }
+                    let mut ack =
+                        FrameHeader::control(Kind::RdmaWriteAck, self.node, h.source, self.epoch);
+                    ack.connection = h.connection;
+                    ack.request = h.request;
+                    ack.aux = h.total;
+                    Self::push(&mut self.outgoing, ack)?;
                     return Ok(());
                 }
                 let previous = if self.inbound_writes.is_empty() {

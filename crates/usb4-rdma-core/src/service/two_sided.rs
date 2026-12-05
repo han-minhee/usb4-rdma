@@ -439,9 +439,9 @@ impl ServiceState {
                         total,
                         granted_until: 0,
                         completed_bytes: 0,
-                        windows: [PipeRecvWin::default(); 4],
+                        windows: [PipeRecvWin::default(); super::PIPE_WINDOWS],
                     };
-                    for w_idx in 0..4 {
+                    for w_idx in 0..super::PIPE_WINDOWS {
                         if ps.granted_until >= total {
                             break;
                         }
