@@ -3,6 +3,7 @@ use crate::{
     WcStatus,
 };
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
 };
@@ -14,11 +15,11 @@ pub const EAGER_LIMIT: usize = 64 * 1024;
 const MAGIC: &[u8; 4] = b"U4F4";
 const HEADER: usize = 32;
 const UNIX_WINDOW: usize = 1024 * 1024;
-pub const USB_BULK_CHUNK: usize = 8 * 1024 * 1024;
+pub const USB_BULK_CHUNK: usize = 4 * 1024 * 1024;
 const USB_SMALL_SLOTS: usize = 64;
-const USB_BULK_SLOTS: usize = 2;
+const USB_BULK_SLOTS: usize = 4;
 const SMALL_STRIDE: usize = HEADER + EAGER_LIMIT + 32; // 65,600 B (64-byte aligned)
-const BULK_STRIDE: usize = HEADER + USB_BULK_CHUNK + 32; // 8,388,672 B (64-byte aligned)
+const BULK_STRIDE: usize = HEADER + USB_BULK_CHUNK + 32; // 4,194,368 B (64-byte aligned)
 const BULK_BASE: usize = USB_SMALL_SLOTS * SMALL_STRIDE;
 const CREDIT_SLOT_OFFSET: usize = BULK_BASE + USB_BULK_SLOTS * BULK_STRIDE;
 const CREDIT_SLOT_IDX: usize = USB_SMALL_SLOTS + USB_BULK_SLOTS;
@@ -26,7 +27,7 @@ const RX_MR_BYTES: usize = CREDIT_SLOT_OFFSET + 64;
 const READY_SLOT_OFFSET: usize = CREDIT_SLOT_OFFSET + 32;
 const READY_MAGIC: u64 = 0x5534_4633_5244_5931;
 const CREDIT_IMM_FLAG: u64 = 1 << 31;
-const TX_MR_BYTES: usize = BULK_STRIDE * 2;
+const TX_MR_BYTES: usize = BULK_STRIDE * USB_BULK_SLOTS;
 const STANDING_RECVS: usize = 8;
 const HELLO_SDK_TAG: u64 = 0x4f46_4933;
 const HELLO_RX_CAP: usize = 128;
@@ -209,10 +210,9 @@ pub struct Usb {
     rdma_ready: bool,
     ready_written: bool,
     peer_ready: bool,
-    send_pending: bool,
-    active_tx_buf: usize,
-    active_tx_tag: Option<u64>,
-    completed_tx_tag: Option<u64>,
+    tx_in_flight: VecDeque<(usize, Option<u64>)>,
+    tx_buf_busy: [bool; USB_BULK_SLOTS],
+    completed_tx_tags: VecDeque<u64>,
     staged: Option<StagedTx>,
     hello_recv_pending: bool,
     hello_received: bool,
@@ -249,10 +249,9 @@ impl Usb {
             rdma_ready: false,
             ready_written: false,
             peer_ready: false,
-            send_pending: false,
-            active_tx_buf: 0,
-            active_tx_tag: None,
-            completed_tx_tag: None,
+            tx_in_flight: VecDeque::with_capacity(USB_BULK_SLOTS),
+            tx_buf_busy: [false; USB_BULK_SLOTS],
+            completed_tx_tags: VecDeque::with_capacity(USB_BULK_SLOTS),
             staged: None,
             hello_recv_pending: false,
             hello_received: false,
@@ -344,7 +343,7 @@ impl Link {
             if usb.rdma_ready {
                 return Ok(());
             }
-            if usb.peer_rkey == 0 || usb.send_pending || usb.hello_recv_pending {
+            if usb.peer_rkey == 0 || !usb.tx_in_flight.is_empty() || usb.hello_recv_pending {
                 return Err(invalid());
             }
             usb.rdma_ready = true;
@@ -362,7 +361,9 @@ impl Link {
     pub fn idle(&self) -> bool {
         match &self.transport {
             Transport::Unix(_) => self.tx_len == 0,
-            Transport::Usb(usb) => !usb.send_pending && self.tx_len == 0 && usb.staged.is_none(),
+            Transport::Usb(usb) => {
+                usb.tx_in_flight.is_empty() && self.tx_len == 0 && usb.staged.is_none()
+            }
         }
     }
 
@@ -371,9 +372,12 @@ impl Link {
             Transport::Unix(_) => self.tx_len == 0,
             Transport::Usb(usb) => {
                 if !usb.rdma_ready {
-                    !usb.send_pending && self.tx_len == 0
+                    usb.tx_in_flight.is_empty() && self.tx_len == 0
                 } else {
-                    usb.ready_written && usb.peer_ready && usb.staged.is_none()
+                    usb.ready_written
+                        && usb.peer_ready
+                        && usb.staged.is_none()
+                        && usb.tx_buf_busy.iter().any(|&busy| !busy)
                 }
             }
         }
@@ -445,7 +449,7 @@ impl Link {
                             return Err(invalid());
                         }
                         // SAFETY: `tx_ptr` is `LOCAL_WRITE`, `len <= usb.tx.len()`, and `usb.tx` is
-                        // idle because `!usb.send_pending && self.tx_len == 0`.
+                        // idle because `usb.tx_in_flight.is_empty() && self.tx_len == 0`.
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut(tx_ptr.add(HEADER), header.body)
                         };
@@ -457,11 +461,11 @@ impl Link {
                     header.ack_small = usb.unacked_small;
                     header.ack_bulk = usb.unacked_bulk;
 
-                    let tx_buf_idx = if usb.send_pending {
-                        1 - usb.active_tx_buf
-                    } else {
-                        0
-                    };
+                    let tx_buf_idx = usb
+                        .tx_buf_busy
+                        .iter()
+                        .position(|&busy| !busy)
+                        .ok_or_else(invalid)?;
                     let (staged_len, rx_offset, imm, is_bulk, is_credit) = if header.kind
                         == Kind::Credit
                     {
@@ -497,8 +501,8 @@ impl Link {
                         if base + len > usb.tx.len() {
                             return Err(invalid());
                         }
-                        // SAFETY: `tx_buf_idx` is disjoint from `active_tx_buf` while
-                        // `send_pending`, `usb.tx` is `LOCAL_WRITE`, and `base + len <= usb.tx.len()`.
+                        // SAFETY: `tx_buf_idx` is verified free in `usb.tx_buf_busy`,
+                        // `usb.tx` is `LOCAL_WRITE`, and `base + len <= usb.tx.len()`.
                         unsafe {
                             let hdr_dst = std::slice::from_raw_parts_mut(tx_ptr.add(base), HEADER);
                             header.encode(hdr_dst);
@@ -529,6 +533,7 @@ impl Link {
                             usb.next_small_slot = (usb.next_small_slot + 1) % USB_SMALL_SLOTS;
                         }
                     }
+                    usb.tx_buf_busy[tx_buf_idx] = true;
                     let staged = StagedTx {
                         tx_buf_idx,
                         len: staged_len,
@@ -536,7 +541,7 @@ impl Link {
                         imm,
                         send_tag,
                     };
-                    if !usb.send_pending {
+                    if usb.tx_in_flight.len() < USB_BULK_SLOTS {
                         let base = staged.tx_buf_idx * BULK_STRIDE;
                         match usb.pair.post_rdma_write_imm(
                             2,
@@ -547,9 +552,8 @@ impl Link {
                             staged.imm,
                         ) {
                             Ok(()) => {
-                                usb.send_pending = true;
-                                usb.active_tx_buf = staged.tx_buf_idx;
-                                usb.active_tx_tag = staged.send_tag;
+                                usb.tx_in_flight
+                                    .push_back((staged.tx_buf_idx, staged.send_tag));
                                 return Ok(());
                             }
                             Err(crate::Error::Exhausted) => {}
@@ -566,7 +570,7 @@ impl Link {
     pub fn take_sent_tag(&mut self) -> Option<u64> {
         match &mut self.transport {
             Transport::Unix(_) => None,
-            Transport::Usb(usb) => usb.completed_tx_tag.take(),
+            Transport::Usb(usb) => usb.completed_tx_tags.pop_front(),
         }
     }
 
@@ -652,15 +656,14 @@ impl Link {
             }
             Transport::Usb(usb) => {
                 if !usb.rdma_ready {
-                    if usb.send_pending
+                    if !usb.tx_in_flight.is_empty()
                         && let Some(wc) = usb.send.poll_one().map_err(sdk)?
                     {
                         if wc.status != WcStatus::Success {
                             return Err(invalid());
                         }
-                        usb.send_pending = false;
-                        if let Some(tag) = usb.active_tx_tag.take() {
-                            usb.completed_tx_tag = Some(tag);
+                        if let Some((buf_idx, _)) = usb.tx_in_flight.pop_front() {
+                            usb.tx_buf_busy[buf_idx] = false;
                         }
                         self.tx_len = 0;
                     }
@@ -696,12 +699,12 @@ impl Link {
                         usb.hello_recv_pending = false;
                         usb.hello_received = true;
                     }
-                    if !usb.send_pending && self.tx_len != 0 {
+                    if usb.tx_in_flight.is_empty() && self.tx_len != 0 {
                         match usb
                             .pair
                             .post_send(2, &usb.tx, 0..self.tx_len, HELLO_SDK_TAG)
                         {
-                            Ok(()) => usb.send_pending = true,
+                            Ok(()) => usb.tx_in_flight.push_back((0, None)),
                             Err(crate::Error::Exhausted) => {}
                             Err(error) => return Err(sdk(error)),
                         }
@@ -709,22 +712,31 @@ impl Link {
                 } else {
                     let (send_wc, mut first_recv_wc) = if self.ready.is_none() {
                         usb.send.poll_pair(&usb.recv).map_err(sdk)?
-                    } else if usb.send_pending {
+                    } else if !usb.tx_in_flight.is_empty() {
                         (usb.send.poll_one().map_err(sdk)?, None)
                     } else {
                         (None, None)
                     };
-                    if usb.send_pending
-                        && let Some(wc) = send_wc
-                    {
-                        if wc.status != WcStatus::Success {
-                            return Err(invalid());
+                    if !usb.tx_in_flight.is_empty() {
+                        let mut next_send_wc = send_wc;
+                        while !usb.tx_in_flight.is_empty() {
+                            let Some(wc) = next_send_wc
+                                .take()
+                                .or_else(|| usb.send.poll_cached_one().ok().flatten())
+                            else {
+                                break;
+                            };
+                            if wc.status != WcStatus::Success {
+                                return Err(invalid());
+                            }
+                            if let Some((buf_idx, maybe_tag)) = usb.tx_in_flight.pop_front() {
+                                usb.tx_buf_busy[buf_idx] = false;
+                                if let Some(tag) = maybe_tag {
+                                    usb.completed_tx_tags.push_back(tag);
+                                }
+                            }
+                            self.tx_len = 0;
                         }
-                        usb.send_pending = false;
-                        if let Some(tag) = usb.active_tx_tag.take() {
-                            usb.completed_tx_tag = Some(tag);
-                        }
-                        self.tx_len = 0;
                     }
                     while usb.posted_imm_recvs < STANDING_RECVS {
                         let wr = usb.next_imm_wr;
@@ -735,7 +747,7 @@ impl Link {
                             Err(error) => return Err(sdk(error)),
                         }
                     }
-                    if !usb.ready_written && !usb.send_pending {
+                    if !usb.ready_written && usb.tx_in_flight.is_empty() {
                         usb.tx
                             .write_bytes(0, &READY_MAGIC.to_le_bytes())
                             .map_err(sdk)?;
@@ -747,9 +759,8 @@ impl Link {
                             READY_SLOT_OFFSET as u64,
                         ) {
                             Ok(()) => {
-                                usb.send_pending = true;
-                                usb.active_tx_buf = 0;
-                                usb.active_tx_tag = None;
+                                usb.tx_buf_busy[0] = true;
+                                usb.tx_in_flight.push_back((0, None));
                                 usb.ready_written = true;
                             }
                             Err(crate::Error::Exhausted) => {}
@@ -815,7 +826,7 @@ impl Link {
                             self.ready = Some((header, slot_off, slot));
                         }
                     }
-                    if !usb.send_pending
+                    if usb.tx_in_flight.len() < USB_BULK_SLOTS
                         && let Some(staged) = usb.staged
                     {
                         let base = staged.tx_buf_idx * BULK_STRIDE;
@@ -828,9 +839,8 @@ impl Link {
                             staged.imm,
                         ) {
                             Ok(()) => {
-                                usb.send_pending = true;
-                                usb.active_tx_buf = staged.tx_buf_idx;
-                                usb.active_tx_tag = staged.send_tag;
+                                usb.tx_in_flight
+                                    .push_back((staged.tx_buf_idx, staged.send_tag));
                                 usb.staged = None;
                             }
                             Err(crate::Error::Exhausted) => {}
