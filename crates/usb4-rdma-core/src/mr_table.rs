@@ -6,6 +6,7 @@ use crate::{Error, Result, rdma::AccessFlags};
 use std::{cell::Cell, io::Read, os::fd::OwnedFd};
 
 pub const DEFAULT_MAX_MR_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
+const FAST_MR_CAP: usize = 4096;
 
 pub struct MappedMr {
     pub rkey: u64,
@@ -17,6 +18,7 @@ pub struct MappedMr {
 
 pub struct MrTable {
     mrs: FastMap<(usize, u64), MappedMr>,
+    fast_mrs: Vec<Option<(usize, MappedMr)>>,
     rkeys: FastMap<u64, (usize, u64)>,
     client_counts: FastMap<usize, usize>,
     last_rkey: Cell<Option<(u64, usize, u64)>>,
@@ -29,6 +31,7 @@ impl MrTable {
     pub fn new(max_total_bytes: usize) -> Self {
         Self {
             mrs: FastMap::with_capacity_and_hasher(64, Default::default()),
+            fast_mrs: Vec::with_capacity(64),
             rkeys: FastMap::with_capacity_and_hasher(64, Default::default()),
             client_counts: FastMap::with_capacity_and_hasher(16, Default::default()),
             last_rkey: Cell::new(None),
@@ -36,6 +39,30 @@ impl MrTable {
             max_total_bytes,
             next_mr_id: 1,
         }
+    }
+
+    #[inline]
+    fn get_mr(&self, client: usize, mr_id: u64) -> Option<&MappedMr> {
+        let idx = mr_id as usize;
+        if idx < self.fast_mrs.len() {
+            return self.fast_mrs[idx]
+                .as_ref()
+                .filter(|(c, _)| *c == client)
+                .map(|(_, mr)| mr);
+        }
+        self.mrs.get(&(client, mr_id))
+    }
+
+    #[inline]
+    fn get_mr_mut(&mut self, client: usize, mr_id: u64) -> Option<&mut MappedMr> {
+        let idx = mr_id as usize;
+        if idx < self.fast_mrs.len() {
+            return self.fast_mrs[idx]
+                .as_mut()
+                .filter(|(c, _)| *c == client)
+                .map(|(_, mr)| mr);
+        }
+        self.mrs.get_mut(&(client, mr_id))
     }
 
     #[inline]
@@ -96,32 +123,40 @@ impl MrTable {
         }
         self.total_mapped_bytes = new_total;
         *self.client_counts.entry(client).or_insert(0) += 1;
-        self.mrs.insert(
-            (client, mr_id),
-            MappedMr {
-                rkey,
-                access,
-                region,
-                active_ops: 0,
-                pending_dereg: false,
-            },
-        );
+        let mapped = MappedMr {
+            rkey,
+            access,
+            region,
+            active_ops: 0,
+            pending_dereg: false,
+        };
+        let idx = mr_id as usize;
+        if idx < FAST_MR_CAP {
+            if idx >= self.fast_mrs.len() {
+                self.fast_mrs.resize_with(idx + 1, || None);
+            }
+            self.fast_mrs[idx] = Some((client, mapped));
+        } else {
+            self.mrs.insert((client, mr_id), mapped);
+        }
         Ok((mr_id, rkey))
     }
 
     /// Revokes `rkey` immediately. Returns `true` if unmapped now, `false` if deferred
     /// until in-flight read responders and registered transfers finish.
     pub fn deregister(&mut self, client: usize, mr_id: u64) -> Result<bool> {
-        let Some(mr) = self.mrs.get_mut(&(client, mr_id)) else {
+        let Some(mr) = self.get_mr_mut(client, mr_id) else {
             return Err(Error::Stale);
         };
         if mr.rkey != 0 {
-            if self.last_rkey.get().is_some_and(|(k, _, _)| k == mr.rkey) {
+            let old_rkey = mr.rkey;
+            mr.rkey = 0;
+            if self.last_rkey.get().is_some_and(|(k, _, _)| k == old_rkey) {
                 self.last_rkey.set(None);
             }
-            self.rkeys.remove(&mr.rkey);
-            mr.rkey = 0;
+            self.rkeys.remove(&old_rkey);
         }
+        let mr = self.get_mr_mut(client, mr_id).unwrap();
         if mr.active_ops > 0 {
             mr.pending_dereg = true;
             return Ok(false);
@@ -131,7 +166,20 @@ impl MrTable {
     }
 
     fn remove_now(&mut self, client: usize, mr_id: u64) {
-        if let Some(mr) = self.mrs.remove(&(client, mr_id)) {
+        let idx = mr_id as usize;
+        let removed = if idx < self.fast_mrs.len() {
+            if self.fast_mrs[idx]
+                .as_ref()
+                .is_some_and(|(c, _)| *c == client)
+            {
+                self.fast_mrs[idx].take().map(|(_, mr)| mr)
+            } else {
+                None
+            }
+        } else {
+            self.mrs.remove(&(client, mr_id))
+        };
+        if let Some(mr) = removed {
             if mr.rkey != 0 {
                 if self.last_rkey.get().is_some_and(|(k, _, _)| k == mr.rkey) {
                     self.last_rkey.set(None);
@@ -151,18 +199,23 @@ impl MrTable {
     }
 
     pub fn drop_client(&mut self, client: usize) {
-        let ids: Vec<u64> = self
+        let mut ids: Vec<u64> = self
             .mrs
             .keys()
             .filter_map(|&(c, id)| (c == client).then_some(id))
             .collect();
+        for (idx, slot) in self.fast_mrs.iter().enumerate() {
+            if slot.as_ref().is_some_and(|(c, _)| *c == client) {
+                ids.push(idx as u64);
+            }
+        }
         for id in ids {
             self.remove_now(client, id);
         }
     }
 
     pub fn read_local(&self, client: usize, mr_id: u64, offset: u64, out: &mut [u8]) -> Result<()> {
-        let mr = self.mrs.get(&(client, mr_id)).ok_or(Error::Stale)?;
+        let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         if !mr.access.contains(AccessFlags::LOCAL_READ)
             && !mr.access.contains(AccessFlags::LOCAL_WRITE)
         {
@@ -180,7 +233,7 @@ impl MrTable {
         length: u64,
         access: AccessFlags,
     ) -> Result<()> {
-        let mr = self.mrs.get_mut(&(client, mr_id)).ok_or(Error::Stale)?;
+        let mr = self.get_mr_mut(client, mr_id).ok_or(Error::Stale)?;
         if mr.pending_dereg
             || !mr.access.contains(access)
             || offset
@@ -194,7 +247,7 @@ impl MrTable {
     }
 
     pub fn write_local(&self, client: usize, mr_id: u64, offset: u64, data: &[u8]) -> Result<()> {
-        let mr = self.mrs.get(&(client, mr_id)).ok_or(Error::Stale)?;
+        let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         if !mr.access.contains(AccessFlags::LOCAL_WRITE) {
             return Err(Error::AccessViolation);
         }
@@ -218,10 +271,7 @@ impl MrTable {
         if owner != target_client {
             return Err(Error::AccessViolation);
         }
-        let mr = self
-            .mrs
-            .get(&(owner, mr_id))
-            .ok_or(Error::AccessViolation)?;
+        let mr = self.get_mr(owner, mr_id).ok_or(Error::AccessViolation)?;
         if !mr.access.contains(AccessFlags::REMOTE_WRITE) {
             return Err(Error::AccessViolation);
         }
@@ -253,8 +303,7 @@ impl MrTable {
             return Err(Error::AccessViolation);
         }
         let mr = self
-            .mrs
-            .get_mut(&(owner, mr_id))
+            .get_mr_mut(owner, mr_id)
             .ok_or(Error::AccessViolation)?;
         if !mr.access.contains(AccessFlags::REMOTE_READ) {
             return Err(Error::AccessViolation);
@@ -276,14 +325,14 @@ impl MrTable {
         offset: u64,
         out: &mut [u8],
     ) -> Result<()> {
-        let mr = self.mrs.get(&(client, mr_id)).ok_or(Error::Stale)?;
+        let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
         mr.region.read_range(off, out)
     }
 
     /// Decrements `active_ops`; returns `Some(mr_id)` if a deferred deregistration just completed.
     pub fn end_operation(&mut self, client: usize, mr_id: u64) -> Option<u64> {
-        let should_remove = if let Some(mr) = self.mrs.get_mut(&(client, mr_id)) {
+        let should_remove = if let Some(mr) = self.get_mr_mut(client, mr_id) {
             mr.active_ops = mr.active_ops.saturating_sub(1);
             mr.pending_dereg && mr.active_ops == 0
         } else {

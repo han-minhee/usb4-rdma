@@ -112,6 +112,12 @@ impl SharedRegion {
         if p == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error().into());
         }
+        if mapped_len >= 2 * 1024 * 1024 {
+            // SAFETY: `p` is a valid mmap region of `mapped_len` bytes; MADV_HUGEPAGE is advisory.
+            unsafe {
+                let _ = libc::madvise(p, mapped_len, libc::MADV_HUGEPAGE);
+            }
+        }
         let ptr = NonNull::new(p.cast::<u8>()).ok_or(Error::Exhausted)?;
         Ok(Self {
             ptr,
