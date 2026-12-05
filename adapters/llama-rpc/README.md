@@ -16,3 +16,7 @@ Set `GGML_RPC_USB4=1`, `USB4_RDMA_SOCKET`, and `LD_LIBRARY_PATH` on both hosts. 
 Verify `USB4STREAM` selection in the transport log, load concurrent tensor ranges, and check payload-byte deltas on both nodes with `usb4-rdma-ctl monitor --links`. Pass `--emulated-dir <dir>` to two `usb4-rdma-ctl serve` nodes for local software verification.
 
 Run the CPU fixture with `sh adapters/llama-rpc/test.sh /path/to/llama.cpp /path/to/build`. It uploads two tensors larger than the 8 MiB stream window concurrently, reads them back, waits 35 seconds, executes a small graph, and verifies peer payload counters. The worker waits for a new command while the peer remains connected. The initial HELLO and each payload read retain the normal timeout.
+
+## Migrated Dubu appliance patches
+
+`dubu-stream.hpp`, `llama-rpc.patch`, and `llama-rpc-attention.patch` preserve the `llama.cpp` `ggml-rpc` USB4 peer-allowlist stream wrapper and indexed-attention fallback previously hosted in `dubu`.
