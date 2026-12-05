@@ -19,7 +19,9 @@ When running in containers, pass GPU devices (`/dev/kfd`, `/dev/dri`), mount the
 ## Collectives and TP=2 serving
 
 1. **Validate RCCL collectives**: Run `scripts/bench-rocm-rccl.py` (see [BENCHMARK.md](BENCHMARK.md)) and confirm `NCCL INFO Using network Usb4Rdma` and matching per-cable counters in `usb4-rdma-ctl monitor --links`.
-2. **Serve TP=2 inference**: Pass `--disable-custom-all-reduce` so TP AllReduce traffic traverses RCCL over `usb4-rdma`.
+2. **vLLM TP=2 serving**: Source [adapters/vllm/env.sh](../adapters/vllm/env.sh) or run `python3 adapters/vllm/launch.py` (passes `--disable-custom-all-reduce` so TP AllReduce traverses RCCL over `usb4-rdma`, plus tuned `NCCL_BUFFSIZE` and `NCCL_MIN_NCHANNELS`). See [adapters/vllm/README.md](../adapters/vllm/README.md).
+3. **SGLang TP=2 serving**: Source [adapters/sglang/env.sh](../adapters/sglang/env.sh) or run `python3 adapters/sglang/launch.py` (sets `--disable-custom-all-reduce` and single-node TP env). See [adapters/sglang/README.md](../adapters/sglang/README.md).
+4. **llama.cpp RPC serving**: Source [adapters/llama-rpc/env.sh](../adapters/llama-rpc/env.sh) or run `python3 adapters/llama-rpc/launch.py`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md).
 
 Reference SGLang `gfx1151` fixtures:
 

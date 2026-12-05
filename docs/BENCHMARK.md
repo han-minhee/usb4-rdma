@@ -43,6 +43,7 @@ mpirun -np 2 --hostfile hosts --map-by ppr:1:node /tmp/u4rd-mpi-smoke
 # PyTorch ROCm RCCL collectives
 export LD_LIBRARY_PATH=/opt/usb4-rdma/lib:/opt/rocm/lib:/opt/rocm/lib64
 export NCCL_NET=Usb4Rdma NCCL_NET_PLUGIN=usb4 NCCL_NET_GDR_LEVEL=LOC
+export NCCL_BUFFSIZE=16777216 NCCL_MIN_NCHANNELS=4
 export USB4_RDMA_SOCKET=/run/usb4-rdma/node.sock USB4_RDMA_SPEED_MBPS=80000
 torchrun --nnodes=2 --nproc_per_node=1 --node_rank=<0|1> \
   --master_addr=<node0-ip> --master_port=29611 scripts/bench-rocm-rccl.py
@@ -82,7 +83,9 @@ For the USB4 arm, apply [the transport adapter](../adapters/llama-rpc/README.md)
 
 The driver sends fixed-length synthetic token prompts to the streaming HTTP `/completion` endpoint with prompt reuse disabled. It measures time to the first streamed token at the client, records the server's prefill and decode rates, and divides the server-reported output token count by the burst's wall time for aggregate throughput.
 
-## 4. Two-host TP=2 inference (SGLang)
+## 4. Two-host TP=2 inference (vLLM and SGLang)
+
+Turnkey environment scripts and launchers live under [adapters/vllm/](../adapters/vllm/README.md) (`env.sh`, `launch.py`), [adapters/sglang/](../adapters/sglang/README.md) (`env.sh`, `launch.py`), and [adapters/llama-rpc/](../adapters/llama-rpc/README.md) (`env.sh`, `launch.py`). Both vLLM and SGLang require `--disable-custom-all-reduce` so TP=2 collectives traverse RCCL/NCCL over `usb4-rdma`.
 
 Start SGLang (`NODE_RANK=0` and `1`) with `--disable-custom-all-reduce` and the same `NCCL_NET=Usb4Rdma` environment:
 
