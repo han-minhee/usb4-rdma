@@ -93,7 +93,34 @@ Measured on healthy single 40 Gbit/s Gen3x2 hardware (`2` stream pairs, payload 
 - **Wave 2 (Eager & Pipelined Wire)**: `FLAG_EAGER <= 16 KiB` inline 1-RTT two-sided path in control queues (with payload byte accounting and strict FIFO ordering), 4-window (`4 × 1 MiB`) pipelined multi-window transfers for registered MRs, pipelined multi-window `RDMA_WRITE_WITH_IMM` with ordered fence, `Vec<PendingOp>` client tracking, and copy-free AllReduce summation.
 - **Wave 3 (OFI `tagged/` Engine)**: Zero-bounce direct-match for `Kind::Eager` into pre-posted receives (preserving strict unmatched-offer FIFO), piggybacked `ack_eager` flow control, 16-step `drive_step`, `8 MiB` bulk staging slots, and up to `4 MiB` `RmaWrite`/`RmaResult` bulk RMA frames.
 - **Wave 4 (GPU/Net v12 Staging & `ggml-rpc`)**: Thread-local device cache (`ensure_device`) + `STAGING_SLOTS = 8` in `usb4-gpu-staging`, lazy registered `2 × 16 MiB` host `StagePool` in `usb4-nccl-net` (`1 MiB < size <= 16 MiB`) with transparent `1 MiB` fallback and 50 ms `last_alive`, and `8 MiB` `tx_mr`/`rx_mr` stream windows + adaptive spin-then-sleep idle receive in `usb4-llama-rpc`.
-- **Wave 5 (Idle Sleep, IPC Bitmasks, Zero-Bounce OFI & Double-Buffered RX)**: Fixed idle spin-reset on `ppoll` timeout and closed `SeqCst` wake races in `usb4-stream-hal` and `Service` (dropping idle emulated CPU from ~89% to < 1%); added `posted_mask` IPC wakeups, 0/1-job tick fast path, `IntoBytes` `WireHeader` + cached `Framer` CRC, precomputed routes + coalesced fabric credits + `poll_fast_batch`, `EAGER_LIMIT = 64 KiB` / `RMA_MAX_CHUNK = 8 MiB` zero-bounce OFI RMA + 0-byte `RDMA_WRITE_WITH_IMM` credits, and double-buffered `2 × 8 MiB` `rx_mr` in `usb4-llama-rpc` (physical hardware re-measurement pending).
+- **Wave 5 (Idle Sleep, IPC Bitmasks, Zero-Bounce OFI & Double-Buffered RX)**: Fixed idle spin-reset on `ppoll` timeout and closed `SeqCst` wake races in `usb4-stream-hal` and `Service` (dropping idle emulated CPU from ~89% to < 1%); added `posted_mask` IPC wakeups, 0/1-job tick fast path, `IntoBytes` `WireHeader` + cached `Framer` CRC, precomputed routes + coalesced fabric credits + `poll_fast_batch`, `EAGER_LIMIT = 64 KiB` zero-bounce OFI RMA + 0-byte `RDMA_WRITE_WITH_IMM` credits, and double-buffered `2 × 8 MiB` `rx_mr` in `usb4-llama-rpc`.
+- **Wave 6 (CCD Core Pinning, Pipelined RDMA, Eventfd Client Wake & 4-Slot OFI)**: Added L3/CCD physical-core affinity pinning (`--pin-cores`), `16`-frame `writev` TX coalescing, `io_uring` `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG` with `RLIMIT_MEMLOCK`-bounded buffers (`<= 8 MiB` across 4 links), 3-FD `eventfd` client wakeups (`client_wake_fd`) + `poll_blocking_idle`, `MADV_HUGEPAGE` + direct-indexed `fast_mrs` + single-chunk `RdmaWrite` fast path + `PIPE_WINDOWS = 8` + up to 16 concurrent ordered `RdmaWrite` ops per QP (`bench --inflight`), flat route/cost-scale lookup in `Fabric`, aligned `f32` AllReduce summation, default-on 2-deep `usb4-llama-rpc` send pipelining, and 4-deep `4 MiB` OFI bulk pipelining.
+
+## Measured Dual-Cable Userspace Results (`4` Streams, `--backend usb4-busy-poll --queue-depth 128`)
+
+3-trial medians on healthy dual 40 Gbit/s Gen3x2 hardware (two hosts, `EPP=performance` + CPU boost enabled, and default `EPP=power` + boost disabled; CRC32/integrity verified and per-link skew `<= 1.129×`):
+
+| Layer / Workload | Main Baseline (`perf`) | Peak `perf` (Medians) | Default `power` (Medians) |
+| --- | ---: | ---: | ---: |
+| **Host RDMA Latency (p50)** | | | |
+| 64 B `rdma_write` / `rdma_read` | 12.52 / 10.51 µs | **10.98 / 10.21 µs** | 13.60 / 12.57 µs |
+| 64 B / 256 B `rdma_send_recv` | 5.80 / 6.26 µs | **5.88 / 5.67 µs** | 8.03 / 7.48 µs |
+| **Host RDMA Bandwidth** | | | |
+| 64 KiB `rdma_write_uni` (`--inflight 1` / `8`) | 1.667 GB/s | **1.666 / 2.384 GB/s** | 1.487 / 2.313 GB/s |
+| 256 KiB `rdma_duplex` (`--inflight 1` / `8`) | 7.532 GB/s | **7.523 / 10.253 GB/s (82.02 Gb/s)** | 6.672 / 9.186 GB/s |
+| 4 MiB `rdma_write_uni` (`--inflight 1` / `8`) | 4.851 GB/s | **5.045 / 5.534 GB/s (44.27 Gb/s)** | 4.793 / 5.345 GB/s |
+| 16 MiB `rdma_read_uni` (`--inflight 1` / `8`) | 5.242 GB/s | **5.474 / 5.509 GB/s (44.07 Gb/s)** | 5.281 / 5.288 GB/s |
+| 16 MiB `rdma_duplex` (`--inflight 1` / `8`) | 9.430 GB/s | **9.960 / 9.665 GB/s (79.68 Gb/s)** | 7.984 / 8.149 GB/s |
+| `f32` SUM AllReduce 1 MiB / 4 MiB | 4.376 / 3.854 GB/s | **4.383 / 4.038 GB/s** | 3.938 / 3.854 GB/s |
+| **OFI Tagged (`usb4-ofi-provider`)** | | | |
+| 64 B / 4 KiB half-RTT (p50) | 9.26 / 14.66 µs | **7.16 / 12.79 µs** | 9.83 / 15.28 µs |
+| 64 KiB half-RTT (p50 / p99) | 60.79 / 1,203.49 µs | **59.16 / 62.74 µs** | 69.69 / 77.84 µs |
+| 1 MiB uni / duplex | 2.524 / 2.414 GB/s | **3.290 / 3.543 GB/s** | 2.942 / 3.021 GB/s |
+| 16 MiB uni / duplex | 3.392 / 3.246 GB/s | **4.010 / 4.247 GB/s (33.98 Gb/s)** | 3.742 / 3.642 GB/s |
+| **Net v12 & `ggml-rpc` (`--backend usb4-busy-poll`)** | | | |
+| Net v12 64 B p50 / 16 MiB uni / duplex | 8.64 µs / 4.086 / 5.382 GB/s | **9.53 µs / 3.930 / 4.643 GB/s** | 11.32 µs / 3.593 / 4.127 GB/s |
+| `ggml-rpc` 64 B (`rpc`/`pipe`) / 1 MiB / 16 MiB | 20.85 µs / 17.65 / 20.49 Gb/s | **19.09 (20.96) µs / 18.94 / 20.15 Gb/s** | 25.43 µs / 14.70 / 16.07 Gb/s |
+| `perf stat` (daemon 16M RDMA: cyc / ins / mig) | 35.58B / 80.58B / 119 | **34.68B / 78.51B / 0** | — |
 
 ## Profiling & Measurement Methodology
 

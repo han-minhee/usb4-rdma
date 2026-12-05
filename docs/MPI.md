@@ -34,5 +34,5 @@ For Ethernet controls, select `--mca pml ob1 --mca btl tcp,self`.
 
 ## Provider scope and limits
 
-- Supports `MPI_THREAD_FUNNELED` with host buffers and pre-registered per-peer send/receive rings (`64 × 64 KiB` small slots + `2 × 8 MiB` bulk slots; ~20 MiB TX / 20 MiB RX per peer, messages up to 64 MiB; eager messages <= 64 KiB carry inline credits, bulk transfers use rendezvous or direct-ring RMA chunks up to 8 MiB).
+- Supports `MPI_THREAD_FUNNELED` with host buffers and pre-registered per-peer send/receive rings (`64 × 64 KiB` small slots + `4 × 4 MiB` bulk slots; ~16.8 MiB TX / 21 MiB RX per peer, messages up to 64 MiB; eager messages <= 64 KiB carry inline credits, bulk transfers use rendezvous or direct-ring RMA chunks up to 4 MiB).
 - Host `FI_RMA` supports single iovec, provider-assigned keys, and target manual progress (`FI_ATOMIC` and `FI_HMEM` are on the [roadmap](ROADMAP.md)).
