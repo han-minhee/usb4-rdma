@@ -207,6 +207,9 @@ enum Command {
         /// Run each link on a dedicated I/O worker (default true for `usb4` and `usb4-busy-poll`).
         #[arg(long, action = clap::ArgAction::Set)]
         threaded: Option<bool>,
+        /// Pin the reactor and link workers to physical cores on the primary L3 cache/CCD (default true for `usb4` and `usb4-busy-poll`).
+        #[arg(long, action = clap::ArgAction::Set)]
+        pin_cores: Option<bool>,
         /// Wait for a coordinated stop on an inherited Unix stream descriptor.
         #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
         shutdown_fd: Option<i32>,
@@ -265,6 +268,7 @@ fn main() -> anyhow::Result<()> {
             spin_us,
             active_probe_us,
             threaded,
+            pin_cores,
             shutdown_fd,
             shutdown_timeout_ms,
         } => cmd_serve(ServeOpts {
@@ -278,6 +282,7 @@ fn main() -> anyhow::Result<()> {
             spin_us,
             active_probe_us,
             threaded,
+            pin_cores,
             shutdown_fd,
             shutdown_timeout_ms,
         }),
@@ -367,6 +372,7 @@ struct ServeOpts<'a> {
     spin_us: Option<u64>,
     active_probe_us: Option<u64>,
     threaded: Option<bool>,
+    pin_cores: Option<bool>,
     shutdown_fd: Option<i32>,
     shutdown_timeout_ms: Option<u64>,
 }
@@ -383,6 +389,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         spin_us,
         active_probe_us,
         threaded,
+        pin_cores,
         shutdown_fd,
         shutdown_timeout_ms,
     } = opts;
@@ -392,6 +399,15 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     let spin_us = spin_us.unwrap_or(default_spin_us);
     let active_probe_us = active_probe_us.unwrap_or(default_probe_us);
     let threaded = threaded.unwrap_or(default_threaded);
+    let pin_cores = pin_cores.unwrap_or(matches!(backend, Backend::Usb4 | Backend::Usb4BusyPoll));
+    let ccd_cores = if pin_cores {
+        usb4_stream_hal::affinity::ccd_physical_cores()
+    } else {
+        Vec::new()
+    };
+    if let Some(&core0) = ccd_cores.first() {
+        usb4_stream_hal::affinity::pin_current_thread(core0);
+    }
     lifecycle::install()?;
     let c = Cluster::load(config)?;
     let stop_barrier = shutdown_fd
@@ -405,7 +421,16 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             )
         })
         .transpose()?;
-    let links = open_links(&c, node, backend, emulated_dir, sqpoll, threaded, spin_us)?;
+    let links = open_links(
+        &c,
+        node,
+        backend,
+        emulated_dir,
+        sqpoll,
+        threaded,
+        spin_us,
+        &ccd_cores,
+    )?;
     let fabric = usb4_rdma_core::Fabric::new(&c, node, links)?
         .with_active_probe_interval(Duration::from_micros(active_probe_us));
     let server = usb4_rdma_core::ipc::Server::bind(
@@ -542,6 +567,7 @@ struct LinkRuntime {
     spin_us: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_links(
     c: &Cluster,
     node: u32,
@@ -550,6 +576,7 @@ fn open_links(
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
+    ccd_cores: &[usize],
 ) -> anyhow::Result<Vec<Box<dyn StreamTransport>>> {
     c.node(node)?;
     anyhow::ensure!(
@@ -592,10 +619,12 @@ fn open_links(
             sqpoll,
             zero_copy_dma: false,
         };
+        let pin_core =
+            (!ccd_cores.is_empty()).then(|| ccd_cores[(1 + out.len()) % ccd_cores.len()]);
         let link = if emulated {
             open_emulated_link(c, node, l, dir, caps, rt)?
         } else {
-            open_native_link(c, endpoint, caps, rt)?
+            open_native_link(c, endpoint, caps, rt, pin_core)?
         };
         out.push(link);
     }
@@ -663,6 +692,7 @@ fn open_native_link(
     endpoint: &str,
     caps: LinkCapabilities,
     rt: LinkRuntime,
+    pin_core: Option<usize>,
 ) -> anyhow::Result<Box<dyn StreamTransport>> {
     let device = native_device(Path::new(endpoint), Path::new("/dev"), rt.backend)?;
     if matches!(rt.backend, Backend::Uring) {
@@ -690,8 +720,8 @@ fn open_native_link(
             .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
         let poll_ready = matches!(rt.backend, Backend::Usb4);
         Ok(Box::new(
-            usb4_stream_hal::threaded::ThreadedLink::spawn_stream(
-                file, caps, rt.spin_us, poll_ready,
+            usb4_stream_hal::threaded::ThreadedLink::spawn_stream_pinned(
+                file, caps, rt.spin_us, poll_ready, pin_core,
             )?,
         ))
     } else {

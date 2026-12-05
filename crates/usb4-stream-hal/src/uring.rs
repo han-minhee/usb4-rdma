@@ -16,7 +16,7 @@ use usb4_proto::{
     protocol::{FrameHeader, HEADER, MAX_FRAME, Packet, PacketPool},
 };
 
-const TX_CAP: usize = 16;
+const TX_CAP: usize = 32;
 
 // The pointer is stable and the allocation is never borrowed as a whole while the
 // kernel owns a range. Only the ring owner accesses the data; extra Arcs are leases.
@@ -105,11 +105,21 @@ impl UringLink {
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let mut builder = IoUring::builder();
-        if sqpoll {
+        let ring = if sqpoll {
+            let mut builder = IoUring::builder();
             builder.setup_sqpoll(2000);
-        }
-        let ring = builder.build(32)?;
+            builder.build(64)?
+        } else {
+            let mut single = IoUring::builder();
+            single
+                .setup_single_issuer()
+                .setup_defer_taskrun()
+                .setup_taskrun_flag();
+            match single.build(64) {
+                Ok(ring) => ring,
+                Err(_) => IoUring::builder().build(64)?,
+            }
+        };
         let tx = RegisteredBuffer::new(MAX_FRAME * TX_CAP);
         let rx = RegisteredBuffer::new(MAX_FRAME * 16);
         let iov = [
@@ -254,6 +264,9 @@ impl UringLink {
         let mut n = 0;
         {
             let ring = self.ring.as_mut().ok_or(Error::Disconnected)?;
+            if ring.submission().taskrun() {
+                ring.submit()?;
+            }
             for c in ring.completion() {
                 completions[n] = (c.user_data(), c.result());
                 n += 1;

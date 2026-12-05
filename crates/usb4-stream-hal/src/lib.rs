@@ -1,3 +1,4 @@
+pub mod affinity;
 pub mod configfs;
 pub mod memory;
 pub mod stream;
