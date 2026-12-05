@@ -2,11 +2,11 @@
 
 See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
-## December 5, 2026
+## Current benchmarks
 
 ### Host RDMA and 10 GbE TCP
 
-Measured at `usb4-rdma` commit `9c71d8b` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The USB4 fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. The table reports the median across the three trials. [Run receipt and per-stream counters](results/transport-20261205.json)
+Measured at `usb4-rdma` commit `9c71d8b` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The USB4 fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. The table reports the median across the three trials. [Run receipt and per-stream counters](results/host-rdma.json)
 
 | Metric | Dual USB4 | 10 GbE TCP |
 | --- | ---: | ---: |
@@ -21,7 +21,7 @@ The USB4 duplex result ranged from 72.90 to 76.63 Gbit/s. All three trials compl
 
 ### USB4 GGML RPC byte stream
 
-Three trials per setting on the same four-stream fabric, with 100 measured CRC32-checked exchanges per cell. Values are medians across trials. Round-trip timing includes the peer's CRC32 response. The payload counters matched all warmup and measured bytes in each direction. [Run receipt](results/rpc-stream-20261205.json)
+Three trials per setting on the same four-stream fabric, with 100 measured CRC32-checked exchanges per cell. Values are medians across trials. Round-trip timing includes the peer's CRC32 response. The payload counters matched all warmup and measured bytes in each direction. [Run receipt](results/rpc-stream.json)
 
 | Metric | One send window | Two pipelined send windows |
 | --- | ---: | ---: |
@@ -31,7 +31,7 @@ Three trials per setting on the same four-stream fabric, with 100 measured CRC32
 
 ### Native Open MPI over USB4
 
-Open MPI 5.0.11 with libfabric 2.7.0 and one rank per host on the four-stream fabric. Two timed trials exited cleanly after verifying the received data. [Run receipt](results/native-mpi-20261205.json)
+Open MPI 5.0.11 with libfabric 2.7.0 and one rank per host on the four-stream fabric. Two timed trials exited cleanly after verifying the received data. [Run receipt](results/native-mpi-ofi.json)
 
 | Metric | Dual USB4 median |
 | --- | ---: |
@@ -44,18 +44,18 @@ Additional USB4 trials aborted with OFI progress errors during transfer or shutd
 
 RCCL 2.30.7 selected `Usb4Rdma` on both ranks and stopped at a TCP bootstrap connection error.
 
-### Stock llama.cpp serving
+### Dual-GPU llama.cpp serving
 
-Gemma 4 31B IT Q8_0 on stock `llama-server` at upstream commit `0a06981`, built with ROCm 10.1 for Radeon 8060S. Both configurations used the same weights, F16 KV cache, four 2,048-token slots, and 64 generated tokens per request. The two-GPU run used the 1:1 layer-split setting and stock RPC over 10 GbE TCP. Each cell used one warmup burst and five timed bursts with prompt reuse disabled. [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing and output receipts](results/llama-serving-20261205.json)
+Both runs served Qwen3.8 Flash Next from the same nine-shard mixed IQ4_NL GGUF on two Radeon 8060S GPUs. They used llama.cpp commit `0a06981`, ROCm 10.1, a 1:1 layer-split setting, F16 KV cache, and four 2,048-token slots. The stock build used 10 GbE TCP RPC. The adapted build carried RPC payloads over USB4 RDMA across two 40 Gbit/s cables with two streams per cable. Each cell used one warmup burst and five timed bursts, with 64 generated tokens per request and prompt reuse disabled. [Model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) · [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next.json)
 
-| Prompt tokens | Concurrency | Single-GPU TTFT p50 | Two-GPU TCP TTFT p50 | Single-GPU aggregate | Two-GPU TCP aggregate |
+| Prompt tokens | Concurrency | Stock TCP TTFT p50 | USB4 RDMA TTFT p50 | Stock TCP aggregate | USB4 RDMA aggregate |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128 | 1 | 0.76 s | 0.78 s | 6.09 tok/s | 5.70 tok/s |
-| 1,024 | 1 | 5.53 s | 4.01 s | 4.06 tok/s | 4.28 tok/s |
-| 128 | 4 | 2.94 s | 2.28 s | 18.91 tok/s | 18.30 tok/s |
-| 1,024 | 4 | 16.84 s | 11.33 s | 7.28 tok/s | 8.98 tok/s |
+| 128 | 1 | 0.494 s | 0.475 s | 16.59 tok/s | 18.74 tok/s |
+| 1,024 | 1 | 2.022 s | 1.908 s | 11.81 tok/s | 13.10 tok/s |
+| 128 | 4 | 1.154 s | 1.103 s | 39.06 tok/s | 45.09 tok/s |
+| 1,024 | 4 | 5.637 s | 6.302 s | 19.99 tok/s | 21.16 tok/s |
 
-TTFT is the median client time to the first generated token. Aggregate throughput is the median burst rate, including prompt evaluation. Forty-six of 50 paired requests produced identical output token sequences. The receipt also records the server's prefill and decode rates.
+TTFT is the median client time to the first streamed token. Aggregate throughput is the median burst rate, including prompt evaluation. USB4 carried 29.84 GB during model load and 4.29 GB during the serving workload in both directions combined. Each stream's sent bytes matched its peer's received bytes. The server reported 64 generated tokens for every request. Twenty-seven of 50 paired requests streamed identical token sequences.
 
 ## v0.1 baselines
 

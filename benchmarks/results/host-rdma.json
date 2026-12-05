@@ -1,5 +1,4 @@
 {
-  "date": "2026-12-05",
   "usb4_rdma_commit": "9c71d8bfc41f23312be7ca5f4060fbfba84cabcb",
   "daemon_release_sha256": "09d12fdae5f6a9c7f0868a6f3bcc5b39ce4da5172c93d2c34481ac3db23834c3",
   "hosts": "Two AMD Ryzen AI Max+ 395 with Radeon 8060S",

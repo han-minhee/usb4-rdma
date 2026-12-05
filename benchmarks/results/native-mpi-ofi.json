@@ -1,12 +1,11 @@
 {
-  "date": "2026-12-05",
   "usb4_rdma_commit": "9c71d8bfc41f23312be7ca5f4060fbfba84cabcb",
   "open_mpi": "5.0.11",
   "libfabric": "2.7.0",
   "ofi_release_sha256": "c2e1446d2eb99eee3502f1d6db2eddc122ea0d13c3f817296aad3ac881976c20",
   "ranks_per_host": 1,
   "placement": "one core per rank",
-  "fabric": "Same dual-cable, four-stream busy-poll configuration as transport-20261205.json",
+  "fabric": "Same dual-cable, four-stream busy-poll configuration as host-rdma.json",
   "fixture": "benchmarks/mpi-qualify.c",
   "correctness": "two ranks over each measured transport",
   "observations": [
