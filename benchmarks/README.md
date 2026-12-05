@@ -46,7 +46,26 @@ RCCL 2.30.7 selected `Usb4Rdma` on both ranks and stopped at a TCP bootstrap con
 
 ### Dual-GPU llama.cpp serving
 
-Both runs served Qwen3.8 Flash Next from the same nine-shard mixed IQ4_NL GGUF on two Radeon 8060S GPUs. They used llama.cpp commit `0a06981`, ROCm 10.1, a 1:1 layer-split setting, F16 KV cache, and four 2,048-token slots. The stock build used 10 GbE TCP RPC. The adapted build carried RPC payloads over USB4 RDMA across two 40 Gbit/s cables with two streams per cable. Each cell used one warmup burst and five timed bursts, with 64 generated tokens per request and prompt reuse disabled. [Model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) · [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next.json)
+Both transports served the same nine-shard mixed IQ4_NL Qwen3.8 Flash Next GGUF on two Radeon 8060S GPUs. They used llama.cpp commit `0a06981`, ROCm 10.1, a 1:1 layer-split setting, one 32,768-token slot, Q8_0 K and V, and a 256-token microbatch. Stock llama.cpp used 10 GbE TCP RPC. The adapted build carried RPC payloads over two 40 Gbit/s USB4 cables with two streams per cable. [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next-q8-kv.json)
+
+| Prompt tokens | RPC transport | Prefill (tok/s) | Decode (tok/s) | TTFT p50 (s) |
+| ---: | --- | ---: | ---: | ---: |
+| 512 | Stock llama.cpp RPC over 10 GbE | 443.28 | 18.83 | 1.156 |
+| 512 | USB4 RDMA over two cables | 466.57 | 21.10 | 1.099 |
+| 30,720 | Stock llama.cpp RPC over 10 GbE | 484.20 | 15.86 | 63.455 |
+| 30,720 | USB4 RDMA over two cables | 509.67 | 17.74 | 60.280 |
+
+Each cell used one warmup and three measured requests, with concurrency one, 64 generated tokens per request, and prompt reuse disabled. Prefill and decode are medians of the server's separate evaluation rates. TTFT is the median client time to the first streamed token.
+
+USB4 carried 29.85 GB during model load and 14.61 GB during serving, counting both directions. Each stream's sent bytes matched its peer's received bytes. The server evaluated the requested prompt length and generated 64 tokens in every timed request. All six paired requests streamed identical token IDs.
+
+At 30,720 prompt tokens, both llama.cpp builds had lower prefill and decode rates than their counterparts in the earlier Dubu serving screen. USB4 prefill was 27% below the earlier 699.96 tok/s bonded USB4 sample. The earlier screen used a different serving implementation and one measurement per prompt length. [Dubu 32K serving screen](https://github.com/han-minhee/dubu/blob/22ae205604b2008390710e8f6b4a6b31f6708ab6/benchmarks/hardware/gfx1151-results.md#L1165-L1181)
+
+The SGLang v0.5.23 GGUF loader preflight rejected the Flash Next model type with `Unknown gguf model_type: qwen4_exp`. A fresh peer-to-head TCP check also failed on the benchmark network, where RCCL had stopped during bootstrap. No full-model SGLang serving rates were collected. [SGLang loader](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/model_loader/loader.py#L3039-L3090) · [SGLang Flash Next deployment](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next)
+
+#### Earlier F16 KV serving workload
+
+The earlier runs served Qwen3.8 Flash Next from the same nine-shard mixed IQ4_NL GGUF on two Radeon 8060S GPUs. They used llama.cpp commit `0a06981`, ROCm 10.1, a 1:1 layer-split setting, F16 KV cache, and four 2,048-token slots. The stock build used 10 GbE TCP RPC. The adapted build carried RPC payloads over USB4 RDMA across two 40 Gbit/s cables with two streams per cable. Each cell used one warmup burst and five timed bursts, with 64 generated tokens per request and prompt reuse disabled. [Model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) · [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next.json)
 
 | Prompt tokens | Concurrency | Stock TCP TTFT p50 | USB4 RDMA TTFT p50 | Stock TCP aggregate | USB4 RDMA aggregate |
 | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -1,0 +1,411 @@
+{
+  "llama_cpp_commit": "0a069810e605f3d5486bfea489164dba46647614",
+  "llama_cpp_version": "1.1.1-dev, build 1",
+  "tcp_source": "Unmodified ggml-org/llama.cpp",
+  "usb4_source": "Same upstream revision with the usb4-rdma 9c71d8b transport adapter",
+  "build": "Release, GNU 13.3.0, ROCm 10.1, gfx1151, GGML_RPC=ON, GGML_RPC_RDMA=OFF",
+  "hardware": "AMD Ryzen AI Max+ 395 / Radeon 8060S",
+  "model": {
+    "name": "Qwen3.8 Flash Next",
+    "architecture": "qwen4exp",
+    "gguf_file_type": "IQ4_NL",
+    "quantization": "mixed",
+    "shards": [
+      {
+        "name": "model-00001-of-00009.gguf",
+        "bytes": 2417207424,
+        "sha256": "acd76a27124f8d081174f30174714ea160e96a688d57de81af4e0eef70286019"
+      },
+      {
+        "name": "model-00002-of-00009.gguf",
+        "bytes": 28800138432,
+        "sha256": "ff035076c16bd8de19c98ae69b7117496497b030008d6ccf97ecc9495d18edbb"
+      },
+      {
+        "name": "model-00003-of-00009.gguf",
+        "bytes": 9060699712,
+        "sha256": "3ec526fb01c47a8db721b853b2993c567fbd84683683e20da47f6d8590f2a802"
+      },
+      {
+        "name": "model-00004-of-00009.gguf",
+        "bytes": 9392741728,
+        "sha256": "580ccd51d47e8861b5be34698259521e3c5b40fb14043b3a653eee1ecdd184fc"
+      },
+      {
+        "name": "model-00005-of-00009.gguf",
+        "bytes": 9279678592,
+        "sha256": "5c7fe3da34eae171e31d21f6c94eec4a564f442bfc8a12421ca47dc3d3f3967d"
+      },
+      {
+        "name": "model-00006-of-00009.gguf",
+        "bytes": 8994778720,
+        "sha256": "e757dc03e1958f37ee8ac35b26c3e5dcd0a0be5a37b61f07b0ec82b883ab1a69"
+      },
+      {
+        "name": "model-00007-of-00009.gguf",
+        "bytes": 9271127168,
+        "sha256": "ed497a55b7a8a01ec97c0262e5d4989e7e689694d2d307654ccb4a1ea2cd2ff0"
+      },
+      {
+        "name": "model-00008-of-00009.gguf",
+        "bytes": 9225628000,
+        "sha256": "7cb176f88cfc8ad660362cd2cde6435370bc7fda12a4e5961f43f2c67881519e"
+      },
+      {
+        "name": "model-00009-of-00009.gguf",
+        "bytes": 2479199680,
+        "sha256": "81fa0768501d19f6debca4f047ae94f2723444f8c010594280ea8bba35eef3fe"
+      }
+    ]
+  },
+  "server": {
+    "gpus": 2,
+    "gpu_layers": 999,
+    "total_context": 32768,
+    "slots": 1,
+    "batch": 2048,
+    "microbatch": 256,
+    "threads": 8,
+    "batch_threads": 8,
+    "flash_attention": true,
+    "kv_type": "q8_0",
+    "cache_ram": 0,
+    "context_checkpoints": 0,
+    "rpc_layer_split": [
+      1,
+      1
+    ],
+    "bootstrap_transport": "TCP",
+    "payload_transports": [
+      "10 GbE TCP",
+      "USB4STREAM"
+    ]
+  },
+  "runtime": {
+    "rpc": {
+      "model_buffers_mib": {
+        "ROCm0": 26801.44,
+        "ROCm_Host": 28110.09,
+        "remote ROCm GPU": 28448.5
+      },
+      "head_paging_during_timed_session": {
+        "pswpin": 26,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    },
+    "usb4": {
+      "model_buffers_mib": {
+        "ROCm0": 26801.44,
+        "ROCm_Host": 28110.09,
+        "remote ROCm GPU": 28448.5
+      },
+      "head_paging_during_timed_session": {
+        "pswpin": 138,
+        "pswpout": 6,
+        "oom_kill": 0
+      }
+    }
+  },
+  "usb4_fabric": {
+    "usb4_rdma_commit": "9c71d8bfc41f23312be7ca5f4060fbfba84cabcb",
+    "rpc_plugin_sha256": "937bd638e686e26ee00e14b97f797c06ae86e1cd0b74005c8868b09d6a168842",
+    "config": "two 40 Gbit/s USB4 cables, two streams per cable, USB4 busy polling, queue depth 128",
+    "per_stream_payload_delta_by_node": {
+      "model_load": [
+        [
+          {
+            "submitted_payload_bytes": 7468398535,
+            "received_payload_bytes": 133709
+          },
+          {
+            "submitted_payload_bytes": 7458868245,
+            "received_payload_bytes": 66054
+          },
+          {
+            "submitted_payload_bytes": 7460789900,
+            "received_payload_bytes": 131554
+          },
+          {
+            "submitted_payload_bytes": 7458867153,
+            "received_payload_bytes": 14995
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 133709,
+            "received_payload_bytes": 7468398535
+          },
+          {
+            "submitted_payload_bytes": 66054,
+            "received_payload_bytes": 7458868245
+          },
+          {
+            "submitted_payload_bytes": 131554,
+            "received_payload_bytes": 7460789900
+          },
+          {
+            "submitted_payload_bytes": 14995,
+            "received_payload_bytes": 7458867153
+          }
+        ]
+      ],
+      "serving": [
+        [
+          {
+            "submitted_payload_bytes": 1125681214,
+            "received_payload_bytes": 2591576194
+          },
+          {
+            "submitted_payload_bytes": 1069467462,
+            "received_payload_bytes": 2558525440
+          },
+          {
+            "submitted_payload_bytes": 1080233636,
+            "received_payload_bytes": 2566791040
+          },
+          {
+            "submitted_payload_bytes": 1060462442,
+            "received_payload_bytes": 2558525440
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 2591576194,
+            "received_payload_bytes": 1125681214
+          },
+          {
+            "submitted_payload_bytes": 2558525440,
+            "received_payload_bytes": 1069467462
+          },
+          {
+            "submitted_payload_bytes": 2566791040,
+            "received_payload_bytes": 1080233636
+          },
+          {
+            "submitted_payload_bytes": 2558525440,
+            "received_payload_bytes": 1060462442
+          }
+        ]
+      ]
+    }
+  },
+  "client": {
+    "benchmark": "benchmarks/llama-serving.py",
+    "seed": 20261205,
+    "output_tokens": 64,
+    "warmup_bursts_per_cell": 1,
+    "measured_bursts_per_cell": 3,
+    "temperature": 0
+  },
+  "results": [
+    {
+      "prompt_tokens": 512,
+      "concurrency": 1,
+      "matching_output_token_sequences": 3,
+      "compared_requests": 3,
+      "stock_tcp_rpc": {
+        "summary": {
+          "ttft_s": 1.156356,
+          "prefill_tok_s": 443.284286,
+          "decode_tok_s": 18.825087,
+          "aggregate_tok_s": 14.24206
+        },
+        "bursts": [
+          {
+            "aggregate_tok_s": 14.157604486468015,
+            "requests": [
+              {
+                "ttft_s": 1.1563564929820132,
+                "elapsed_s": 4.520147798990365,
+                "prefill_tok_s": 443.2842863512595,
+                "decode_tok_s": 18.730455661443745,
+                "streamed_tokens": 64,
+                "output_sha256": "1c47108d71c4bf2b443cb100f2cd9772b9b99c83e197c5a15b84262196f67365"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 14.24206049783936,
+            "requests": [
+              {
+                "ttft_s": 1.1605733489850536,
+                "elapsed_s": 4.493420693994267,
+                "prefill_tok_s": 441.78415220154335,
+                "decode_tok_s": 18.904419853361716,
+                "streamed_tokens": 64,
+                "output_sha256": "6f9d51a96588ba137d3e26330d33df304e94338ba8443fed03283871a42a8a25"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 14.244477667500535,
+            "requests": [
+              {
+                "ttft_s": 1.1458478649728931,
+                "elapsed_s": 4.492653275985504,
+                "prefill_tok_s": 447.4812573524142,
+                "decode_tok_s": 18.825087447013356,
+                "streamed_tokens": 64,
+                "output_sha256": "d7afc29dd3c63b495f5f94fd201620bffaf13aa7a6619afad5ca8510e6e73e60"
+              }
+            ]
+          }
+        ]
+      },
+      "usb4_rpc": {
+        "summary": {
+          "ttft_s": 1.099439,
+          "prefill_tok_s": 466.571773,
+          "decode_tok_s": 21.101618,
+          "aggregate_tok_s": 15.680482
+        },
+        "bursts": [
+          {
+            "aggregate_tok_s": 15.68048174017891,
+            "requests": [
+              {
+                "ttft_s": 1.099438931007171,
+                "elapsed_s": 4.081104472017614,
+                "prefill_tok_s": 466.5717727722565,
+                "decode_tok_s": 21.12749740433603,
+                "streamed_tokens": 64,
+                "output_sha256": "1c47108d71c4bf2b443cb100f2cd9772b9b99c83e197c5a15b84262196f67365"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 15.651439626231454,
+            "requests": [
+              {
+                "ttft_s": 1.1013561750005465,
+                "elapsed_s": 4.0886992029845715,
+                "prefill_tok_s": 465.31706541249173,
+                "decode_tok_s": 21.090866483098015,
+                "streamed_tokens": 64,
+                "output_sha256": "6f9d51a96588ba137d3e26330d33df304e94338ba8443fed03283871a42a8a25"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 15.725585494176014,
+            "requests": [
+              {
+                "ttft_s": 1.0841820829955395,
+                "elapsed_s": 4.069471072987653,
+                "prefill_tok_s": 472.99625575424886,
+                "decode_tok_s": 21.101618360149697,
+                "streamed_tokens": 64,
+                "output_sha256": "d7afc29dd3c63b495f5f94fd201620bffaf13aa7a6619afad5ca8510e6e73e60"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "prompt_tokens": 30720,
+      "concurrency": 1,
+      "matching_output_token_sequences": 3,
+      "compared_requests": 3,
+      "stock_tcp_rpc": {
+        "summary": {
+          "ttft_s": 63.455403,
+          "prefill_tok_s": 484.201355,
+          "decode_tok_s": 15.856516,
+          "aggregate_tok_s": 0.949115
+        },
+        "bursts": [
+          {
+            "aggregate_tok_s": 0.9490832398762151,
+            "requests": [
+              {
+                "ttft_s": 63.45540314697428,
+                "elapsed_s": 67.43155306298286,
+                "prefill_tok_s": 484.201354628946,
+                "decode_tok_s": 15.856516147218942,
+                "streamed_tokens": 64,
+                "output_sha256": "633701989b00bbe2e85b3130666f6eb0b9e2cec6cb62e6d7304af03929e0e847"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 0.9491154202306683,
+            "requests": [
+              {
+                "ttft_s": 63.47556598801748,
+                "elapsed_s": 67.42926642802195,
+                "prefill_tok_s": 484.0423053605148,
+                "decode_tok_s": 15.947913607873712,
+                "streamed_tokens": 64,
+                "output_sha256": "81fbbe78193b9efe6935f4220ffcc1700dd02378e27e2255763ecdef227e6965"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 0.9498183103673656,
+            "requests": [
+              {
+                "ttft_s": 63.376392219011905,
+                "elapsed_s": 67.37959518202115,
+                "prefill_tok_s": 484.7997753256041,
+                "decode_tok_s": 15.750240191162916,
+                "streamed_tokens": 64,
+                "output_sha256": "e082eac675421f30b09bea09aa54140352c9aa8cee33bb7112d8df163fcc7ec1"
+              }
+            ]
+          }
+        ]
+      },
+      "usb4_rpc": {
+        "summary": {
+          "ttft_s": 60.280337,
+          "prefill_tok_s": 509.674677,
+          "decode_tok_s": 17.74414,
+          "aggregate_tok_s": 1.002577
+        },
+        "bursts": [
+          {
+            "aggregate_tok_s": 1.0018889799708794,
+            "requests": [
+              {
+                "ttft_s": 60.32618722599,
+                "elapsed_s": 63.87764395499835,
+                "prefill_tok_s": 509.286327222135,
+                "decode_tok_s": 17.752304629547442,
+                "streamed_tokens": 64,
+                "output_sha256": "633701989b00bbe2e85b3130666f6eb0b9e2cec6cb62e6d7304af03929e0e847"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 1.0029162954554711,
+            "requests": [
+              {
+                "ttft_s": 60.2592828090128,
+                "elapsed_s": 63.81272832601098,
+                "prefill_tok_s": 509.8596601327288,
+                "decode_tok_s": 17.744139645815707,
+                "streamed_tokens": 64,
+                "output_sha256": "81fbbe78193b9efe6935f4220ffcc1700dd02378e27e2255763ecdef227e6965"
+              }
+            ]
+          },
+          {
+            "aggregate_tok_s": 1.0025767024569976,
+            "requests": [
+              {
+                "ttft_s": 60.28033743999549,
+                "elapsed_s": 63.83376724898699,
+                "prefill_tok_s": 509.6746772417083,
+                "decode_tok_s": 17.74328508192469,
+                "streamed_tokens": 64,
+                "output_sha256": "e082eac675421f30b09bea09aa54140352c9aa8cee33bb7112d8df163fcc7ec1"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
