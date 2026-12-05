@@ -18,4 +18,6 @@ Tested on two FEVM FAEX1 mini PCs (AMD Ryzen AI Max+ 395 / Radeon 8060S), two 40
 | **ROCm RCCL** | All 4 collectives pass; bonded 16 MiB AllReduce p50 faster than 10 GbE | `10.78 ms` p50 vs. `16.11 ms` 10 GbE (`link-profile-20261125.json`, `rccl-v01.json`) |
 | **TP=2 Inference** | Verified outputs + matching link counters on Qwen Flash Next & Gemma 4 31B | `30/30` Qwen (`13.9 GB` symmetric); `16/18` Gemma (`llm-v01.json`) |
 
+See the [December 5 performance rerun](../benchmarks/README.md#december-5-2026) for current host RDMA, USB4 RPC, Open MPI, and stock llama.cpp measurements.
+
 Before public releases, audit Git history and build clean release bundles ([RELEASE.md](RELEASE.md)). Keep private host identifiers and raw logs outside the repository.

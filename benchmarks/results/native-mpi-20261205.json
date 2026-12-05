@@ -1,0 +1,310 @@
+{
+  "date": "2026-12-05",
+  "usb4_rdma_commit": "9c71d8bfc41f23312be7ca5f4060fbfba84cabcb",
+  "open_mpi": "5.0.11",
+  "libfabric": "2.7.0",
+  "ofi_release_sha256": "c2e1446d2eb99eee3502f1d6db2eddc122ea0d13c3f817296aad3ac881976c20",
+  "ranks_per_host": 1,
+  "placement": "one core per rank",
+  "fabric": "Same dual-cable, four-stream busy-poll configuration as transport-20261205.json",
+  "fixture": "benchmarks/mpi-qualify.c",
+  "correctness": "two ranks over each measured transport",
+  "observations": [
+    "Additional USB4 runs aborted in OFI during transfer or shutdown.",
+    "The Ethernet control failed to establish a TCP connection between ranks."
+  ],
+  "runs": {
+    "usb4": [
+      {
+        "trial": 1,
+        "per_stream_payload_delta_by_node": [
+          [
+            {
+              "submitted_payload_bytes": 516695944,
+              "received_payload_bytes": 942683376
+            },
+            {
+              "submitted_payload_bytes": 510064972,
+              "received_payload_bytes": 929507572
+            },
+            {
+              "submitted_payload_bytes": 516696912,
+              "received_payload_bytes": 942683456
+            },
+            {
+              "submitted_payload_bytes": 510072384,
+              "received_payload_bytes": 929496184
+            }
+          ],
+          [
+            {
+              "submitted_payload_bytes": 942683376,
+              "received_payload_bytes": 516695944
+            },
+            {
+              "submitted_payload_bytes": 929507572,
+              "received_payload_bytes": 510064972
+            },
+            {
+              "submitted_payload_bytes": 942683456,
+              "received_payload_bytes": 516696912
+            },
+            {
+              "submitted_payload_bytes": 929496184,
+              "received_payload_bytes": 510072384
+            }
+          ]
+        ],
+        "results": [
+          {
+            "metric": "half-rtt",
+            "bytes": 8,
+            "iterations": 200,
+            "p50_us": 14.733,
+            "p95_us": 26.82,
+            "p99_us": 29.875
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 4096,
+            "iterations": 200,
+            "p50_us": 21.44,
+            "p95_us": 26.91,
+            "p99_us": 28.674
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 8192,
+            "iterations": 200,
+            "p50_us": 26.725,
+            "p95_us": 31.834,
+            "p99_us": 375.196
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 16384,
+            "iterations": 200,
+            "p50_us": 37.73,
+            "p95_us": 46.146,
+            "p99_us": 250.069
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 65536,
+            "iterations": 200,
+            "p50_us": 63.112,
+            "p95_us": 88.429,
+            "p99_us": 336.689
+          },
+          {
+            "metric": "one-way",
+            "bytes": 65536,
+            "iterations": 200,
+            "gbits_s": 7.382
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 1048576,
+            "iterations": 64,
+            "p50_us": 423.931,
+            "p95_us": 1195.186,
+            "p99_us": 2041.155
+          },
+          {
+            "metric": "one-way",
+            "bytes": 1048576,
+            "iterations": 64,
+            "gbits_s": 16.158
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 4194304,
+            "iterations": 64,
+            "p50_us": 1676.54,
+            "p95_us": 2438.804,
+            "p99_us": 2502.061
+          },
+          {
+            "metric": "one-way",
+            "bytes": 4194304,
+            "iterations": 64,
+            "gbits_s": 20.931
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 16777216,
+            "iterations": 16,
+            "p50_us": 5123.373,
+            "p95_us": 6681.518,
+            "p99_us": 6681.518
+          },
+          {
+            "metric": "one-way",
+            "bytes": 16777216,
+            "iterations": 16,
+            "gbits_s": 30.326
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 67108864,
+            "iterations": 16,
+            "p50_us": 16189.418,
+            "p95_us": 17139.745,
+            "p99_us": 17139.745
+          },
+          {
+            "metric": "one-way",
+            "bytes": 67108864,
+            "iterations": 16,
+            "gbits_s": 34.005
+          }
+        ]
+      },
+      {
+        "trial": 2,
+        "per_stream_payload_delta_by_node": [
+          [
+            {
+              "submitted_payload_bytes": 516706000,
+              "received_payload_bytes": 942683952
+            },
+            {
+              "submitted_payload_bytes": 510064720,
+              "received_payload_bytes": 929507208
+            },
+            {
+              "submitted_payload_bytes": 516694752,
+              "received_payload_bytes": 942683984
+            },
+            {
+              "submitted_payload_bytes": 510064740,
+              "received_payload_bytes": 929495444
+            }
+          ],
+          [
+            {
+              "submitted_payload_bytes": 942683952,
+              "received_payload_bytes": 516706000
+            },
+            {
+              "submitted_payload_bytes": 929507208,
+              "received_payload_bytes": 510064720
+            },
+            {
+              "submitted_payload_bytes": 942683984,
+              "received_payload_bytes": 516694752
+            },
+            {
+              "submitted_payload_bytes": 929495444,
+              "received_payload_bytes": 510064740
+            }
+          ]
+        ],
+        "results": [
+          {
+            "metric": "half-rtt",
+            "bytes": 8,
+            "iterations": 200,
+            "p50_us": 15.344,
+            "p95_us": 24.816,
+            "p99_us": 27.642
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 4096,
+            "iterations": 200,
+            "p50_us": 21.585,
+            "p95_us": 28.708,
+            "p99_us": 83.235
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 8192,
+            "iterations": 200,
+            "p50_us": 27.261,
+            "p95_us": 33.087,
+            "p99_us": 181.482
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 16384,
+            "iterations": 200,
+            "p50_us": 39.133,
+            "p95_us": 46.751,
+            "p99_us": 313.356
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 65536,
+            "iterations": 200,
+            "p50_us": 65.507,
+            "p95_us": 110.29,
+            "p99_us": 479.714
+          },
+          {
+            "metric": "one-way",
+            "bytes": 65536,
+            "iterations": 200,
+            "gbits_s": 7.174
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 1048576,
+            "iterations": 64,
+            "p50_us": 434.271,
+            "p95_us": 1096.349,
+            "p99_us": 1391.235
+          },
+          {
+            "metric": "one-way",
+            "bytes": 1048576,
+            "iterations": 64,
+            "gbits_s": 16.928
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 4194304,
+            "iterations": 64,
+            "p50_us": 1610.878,
+            "p95_us": 2150.143,
+            "p99_us": 2714.525
+          },
+          {
+            "metric": "one-way",
+            "bytes": 4194304,
+            "iterations": 64,
+            "gbits_s": 22.159
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 16777216,
+            "iterations": 16,
+            "p50_us": 4655.295,
+            "p95_us": 5758.861,
+            "p99_us": 5758.861
+          },
+          {
+            "metric": "one-way",
+            "bytes": 16777216,
+            "iterations": 16,
+            "gbits_s": 28.711
+          },
+          {
+            "metric": "half-rtt",
+            "bytes": 67108864,
+            "iterations": 16,
+            "p50_us": 16667.509,
+            "p95_us": 18168.063,
+            "p99_us": 18168.063
+          },
+          {
+            "metric": "one-way",
+            "bytes": 67108864,
+            "iterations": 16,
+            "gbits_s": 32.339
+          }
+        ]
+      }
+    ]
+  }
+}
