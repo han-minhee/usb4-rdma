@@ -98,8 +98,7 @@ pub(crate) struct ContextInner {
     pub next_op_id: u64,
     pub cqs: FastMap<u64, VecDeque<WorkCompletion>>,
     pub qp_send_seq: FastMap<u64, u64>,
-    pub qp_send_active: FastMap<u64, u64>,
-    pub qp_send_queued: FastMap<u64, VecDeque<u64>>,
+    pub qp_ordered_ops: FastMap<u64, VecDeque<(u64, bool)>>,
     pub ops: Vec<PendingOp>,
     finished_ops: Vec<(u64, WorkCompletion)>,
     pub op_timeout: Duration,
@@ -130,22 +129,45 @@ impl ContextInner {
         let id = op.id;
         let qp_id = op.qp_id;
         let ordered_send = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
+        let is_barrier = matches!(
+            op.kind,
+            OpKind::Send { .. } | OpKind::RdmaWrite { imm: Some(_), .. }
+        );
         self.ops.push(op);
         if ordered_send {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.qp_send_active.entry(qp_id) {
-                e.insert(id);
-            } else {
-                self.qp_send_queued.entry(qp_id).or_default().push_back(id);
-            }
+            self.qp_ordered_ops
+                .entry(qp_id)
+                .or_default()
+                .push_back((id, is_barrier));
         }
         self.last_now = Instant::now();
         self.drive_all()
     }
 
+    fn can_step_ordered(&self, qp_id: u64, op_id: u64, is_barrier: bool) -> bool {
+        let Some(q) = self.qp_ordered_ops.get(&qp_id) else {
+            return true;
+        };
+        if is_barrier {
+            return q.front().is_some_and(|&(fid, _)| fid == op_id);
+        }
+        // Plain RDMA writes without immediate fence can pipeline up to 16 ops concurrently
+        // behind no unfinished Send or WithImm barrier.
+        for (idx, &(qid, qbarrier)) in q.iter().take(16).enumerate() {
+            if qid == op_id {
+                return true;
+            }
+            if qbarrier {
+                return false;
+            }
+            let _ = idx;
+        }
+        false
+    }
+
     fn fail_pending(&mut self) {
         self.failed = true;
-        self.qp_send_active.clear();
-        self.qp_send_queued.clear();
+        self.qp_ordered_ops.clear();
         let ops = std::mem::take(&mut self.ops);
         for op in ops {
             self.push_wc(
@@ -188,8 +210,12 @@ impl ContextInner {
         let result = (|| {
             for op in &mut ops {
                 let id = op.id;
-                let ordered = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
-                if ordered && self.qp_send_active.get(&op.qp_id) != Some(&id) {
+                let (ordered, is_barrier) = match op.kind {
+                    OpKind::Send { .. } => (true, true),
+                    OpKind::RdmaWrite { imm, .. } => (true, imm.is_some()),
+                    _ => (false, false),
+                };
+                if ordered && !self.can_step_ordered(op.qp_id, id, is_barrier) {
                     continue;
                 }
                 // The daemon bounds the transfer once a standing receive has matched.
@@ -222,43 +248,46 @@ impl ContextInner {
             if let Some(pos) = ops.iter().position(|o| o.id == id) {
                 let op = ops.remove(pos);
                 self.push_wc(op.cq_id, wc);
-                if self.qp_send_active.get(&op.qp_id) == Some(&id) {
+                if let Some(q) = self.qp_ordered_ops.get_mut(&op.qp_id) {
+                    if let Some(qpos) = q.iter().position(|&(qid, _)| qid == id) {
+                        q.remove(qpos);
+                    }
                     if matches!(op.kind, OpKind::RdmaWrite { .. }) && wc.status != WcStatus::Success
                     {
-                        self.qp_send_active.remove(&op.qp_id);
-                        if let Some(queued) = self.qp_send_queued.remove(&op.qp_id) {
-                            let mut canceled_sends = 0;
-                            for queued_id in queued {
-                                if let Some(qpos) = ops.iter().position(|o| o.id == queued_id) {
-                                    let dependent = ops.remove(qpos);
-                                    canceled_sends +=
-                                        usize::from(matches!(dependent.kind, OpKind::Send { .. }));
-                                    self.push_wc(
-                                        dependent.cq_id,
-                                        WorkCompletion {
-                                            wr_id: dependent.wr_id,
-                                            status: wc.status,
-                                            opcode: op_to_wc_opcode(dependent.kind, false),
-                                            byte_len: 0,
-                                            tag_or_imm: 0,
-                                            has_imm: false,
-                                            qp_id: dependent.qp_id,
-                                        },
-                                    );
+                        let mut canceled_sends = 0usize;
+                        let mut i = 0usize;
+                        while i < q.len() {
+                            let queued_id = q[i].0;
+                            if let Some(opos) = ops.iter().position(|o| {
+                                o.id == queued_id && o.slot.is_none() && o.in_flight.is_empty()
+                            }) {
+                                q.remove(i);
+                                let dependent = ops.remove(opos);
+                                canceled_sends +=
+                                    usize::from(matches!(dependent.kind, OpKind::Send { .. }));
+                                if let Some(cq) = self.cqs.get_mut(&dependent.cq_id) {
+                                    cq.push_back(WorkCompletion {
+                                        wr_id: dependent.wr_id,
+                                        status: wc.status,
+                                        opcode: op_to_wc_opcode(dependent.kind, false),
+                                        byte_len: 0,
+                                        tag_or_imm: 0,
+                                        has_imm: false,
+                                        qp_id: dependent.qp_id,
+                                    });
                                 }
-                            }
-                            if let Some(seq) = self.qp_send_seq.get_mut(&op.qp_id) {
-                                *seq -= canceled_sends as u64;
+                            } else {
+                                i += 1;
                             }
                         }
-                    } else if let Some(next_id) = self
-                        .qp_send_queued
-                        .get_mut(&op.qp_id)
-                        .and_then(VecDeque::pop_front)
-                    {
-                        self.qp_send_active.insert(op.qp_id, next_id);
-                    } else {
-                        self.qp_send_active.remove(&op.qp_id);
+                        if canceled_sends > 0
+                            && let Some(seq) = self.qp_send_seq.get_mut(&op.qp_id)
+                        {
+                            *seq -= canceled_sends as u64;
+                        }
+                    }
+                    if q.is_empty() {
+                        self.qp_ordered_ops.remove(&op.qp_id);
                     }
                 }
             }
@@ -777,8 +806,7 @@ impl Context {
                 next_op_id: 1,
                 cqs: FastMap::with_capacity_and_hasher(8, Default::default()),
                 qp_send_seq: FastMap::with_capacity_and_hasher(8, Default::default()),
-                qp_send_active: FastMap::with_capacity_and_hasher(8, Default::default()),
-                qp_send_queued: FastMap::with_capacity_and_hasher(8, Default::default()),
+                qp_ordered_ops: FastMap::with_capacity_and_hasher(8, Default::default()),
                 ops: Vec::with_capacity(MAX_PENDING_OPS),
                 finished_ops: Vec::with_capacity(MAX_PENDING_OPS),
                 op_timeout: DEFAULT_OP_TIMEOUT,
@@ -1007,25 +1035,73 @@ impl CompletionQueue {
     }
 
     pub fn poll_blocking(&self, timeout: Duration) -> Result<WorkCompletion> {
+        self.poll_blocking_idle(Duration::from_micros(500), Some(timeout))
+    }
+
+    pub fn poll_blocking_idle(
+        &self,
+        spin_budget: Duration,
+        timeout: Option<Duration>,
+    ) -> Result<WorkCompletion> {
+        if let Some(wc) = self.poll_one()? {
+            return Ok(wc);
+        }
         let start = Instant::now();
-        let spin_budget = Duration::from_micros(500);
+        let spin_limit = timeout.map_or(spin_budget, |t| spin_budget.min(t));
         let mut spins: u32 = 0;
-        let mut elapsed = Duration::ZERO;
+        if spin_limit > Duration::ZERO {
+            loop {
+                if let Some(wc) = self.poll_one()? {
+                    return Ok(wc);
+                }
+                spins = spins.wrapping_add(1);
+                if (spins & 31) == 0 && start.elapsed() >= spin_limit {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         loop {
+            if let Some(t) = timeout
+                && start.elapsed() >= t
+            {
+                return Err(Error::Timeout);
+            }
+            let wake_fd = {
+                let mut inner = self.inner.lock().map_err(|_| Error::Disconnected)?;
+                inner.last_now = Instant::now();
+                inner.client.enter_client_wait();
+                let res = (|| {
+                    inner.drive_all()?;
+                    let q = inner.cqs.get_mut(&self.id).ok_or(Error::Stale)?;
+                    Ok(q.pop_front())
+                })();
+                match res {
+                    Ok(Some(wc)) => {
+                        inner.client.leave_client_wait();
+                        return Ok(wc);
+                    }
+                    Ok(None) => inner.client.client_wake_fd(),
+                    Err(e) => {
+                        inner.client.leave_client_wait();
+                        return Err(e);
+                    }
+                }
+            };
+            let wait_dur = match timeout {
+                Some(t) => t
+                    .saturating_sub(start.elapsed())
+                    .min(Duration::from_millis(10)),
+                None => Duration::from_millis(10),
+            };
+            let poll_res = wait_fd_poll(wake_fd, wait_dur);
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.client.leave_client_wait();
+                inner.last_now = Instant::now();
+            }
+            poll_res?;
             if let Some(wc) = self.poll_one()? {
                 return Ok(wc);
-            }
-            spins = spins.wrapping_add(1);
-            if (spins & 31) == 0 {
-                elapsed = start.elapsed();
-                if elapsed >= timeout {
-                    return Err(Error::Timeout);
-                }
-            }
-            if elapsed < spin_budget {
-                std::hint::spin_loop();
-            } else {
-                std::thread::sleep(Duration::from_micros(10));
             }
         }
     }

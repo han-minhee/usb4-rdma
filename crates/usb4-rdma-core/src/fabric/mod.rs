@@ -49,7 +49,7 @@ pub struct LinkFailure {
 
 struct Port {
     peer: NodeId,
-    speed_mbps: u64,
+    cost_scale_fp: u64,
     backend: Box<dyn StreamTransport>,
     ready: bool,
     nonce: u64,
@@ -90,8 +90,12 @@ pub struct Fabric {
     active_probe_interval: Duration,
     last_timers_check: Option<Instant>,
     peer_ports: FastMap<NodeId, Vec<usize>>,
+    peer_ports_flat: Vec<Vec<usize>>,
     tx_routes: FastMap<(NodeId, NodeId), (NodeId, bool)>,
     rx_routes: FastMap<(NodeId, NodeId), (NodeId, bool)>,
+    route_stride: usize,
+    tx_routes_flat: Vec<Option<(NodeId, bool)>>,
+    rx_routes_flat: Vec<Option<(NodeId, bool)>>,
     assignments: FastMap<(u32, u32, u64, u64), usize>,
     pending_events: Vec<Event>,
     pub transmitted: u64,
@@ -149,9 +153,11 @@ impl Fabric {
             let mut hello = FrameHeader::control(Kind::Hello, node, peer, c.epoch);
             hello.request = nonce;
             control.push_back(Packet::new(hello, &routes.digest)?);
+            let speed_mbps = caps.speed_mbps.max(1) as u64;
+            let cost_scale_fp = ((1_000_000u128 << 20) / speed_mbps as u128).max(1) as u64;
             ports.push(Port {
                 peer,
-                speed_mbps: caps.speed_mbps.max(1) as u64,
+                cost_scale_fp,
                 backend,
                 ready: false,
                 nonce,
@@ -227,6 +233,35 @@ impl Fabric {
                 }
             }
         }
+        let max_node = c
+            .nodes
+            .iter()
+            .map(|n| n.id as usize)
+            .max()
+            .unwrap_or(0)
+            .max(node as usize);
+        let flat_len = if max_node < 64 { max_node + 1 } else { 0 };
+        let mut peer_ports_flat = vec![Vec::new(); flat_len];
+        for (peer, ordered) in &peer_ports {
+            if (*peer as usize) < flat_len {
+                peer_ports_flat[*peer as usize] = ordered.clone();
+            }
+        }
+        let route_stride = flat_len;
+        let mut tx_routes_flat = vec![None; route_stride * route_stride];
+        let mut rx_routes_flat = vec![None; route_stride * route_stride];
+        if route_stride > 0 {
+            for (&(src, dst), &val) in &tx_routes {
+                if (src as usize) < route_stride && (dst as usize) < route_stride {
+                    tx_routes_flat[src as usize * route_stride + dst as usize] = Some(val);
+                }
+            }
+            for (&(src, dst), &val) in &rx_routes {
+                if (src as usize) < route_stride && (dst as usize) < route_stride {
+                    rx_routes_flat[src as usize * route_stride + dst as usize] = Some(val);
+                }
+            }
+        }
         let capacity = ports.len() * depth * 2;
         let control_capacity = ports.len() * depth * 4;
         let credit_threshold = (depth / 4).clamp(1, 16);
@@ -246,8 +281,12 @@ impl Fabric {
             active_probe_interval: Duration::from_millis(1),
             last_timers_check: None,
             peer_ports,
+            peer_ports_flat,
             tx_routes,
             rx_routes,
+            route_stride,
+            tx_routes_flat,
+            rx_routes_flat,
             assignments: FastMap::with_capacity_and_hasher(2048, Default::default()),
             pending_events: Vec::with_capacity(64),
             transmitted: 0,
@@ -438,11 +477,18 @@ impl Fabric {
     }
 
     fn select_port(&self, header: &FrameHeader) -> Result<Option<(usize, bool, Option<usize>)>> {
-        let (next, direct) = match self
-            .tx_routes
-            .get(&(header.source, header.destination))
-            .copied()
-        {
+        let flat = self.route_stride > 0
+            && (header.source as usize) < self.route_stride
+            && (header.destination as usize) < self.route_stride;
+        let route_entry = if flat {
+            self.tx_routes_flat
+                [header.source as usize * self.route_stride + header.destination as usize]
+        } else {
+            self.tx_routes
+                .get(&(header.source, header.destination))
+                .copied()
+        };
+        let (next, direct) = match route_entry {
             Some(entry) => entry,
             None => {
                 let _ = self
@@ -464,11 +510,17 @@ impl Fabric {
         } else {
             None
         };
-        let order = self
-            .peer_ports
-            .get(&next)
-            .filter(|o| !o.is_empty())
-            .ok_or(Error::Disconnected)?;
+        let order: &[usize] = if (next as usize) < self.peer_ports_flat.len()
+            && !self.peer_ports_flat[next as usize].is_empty()
+        {
+            &self.peer_ports_flat[next as usize]
+        } else {
+            self.peer_ports
+                .get(&next)
+                .filter(|o| !o.is_empty())
+                .ok_or(Error::Disconnected)?
+                .as_slice()
+        };
         let count = order.len();
         // The configured link ordinal stays fixed even while links are becoming ready.
         // Wait for that link instead of letting a later RTS overtake this one.
@@ -492,7 +544,7 @@ impl Fabric {
             }
             let queued =
                 (p.direct.len() + p.transit.len()) as u64 * CHUNK as u64 + p.inflight_bytes;
-            let cost = queued.saturating_mul(1_000_000) / p.speed_mbps;
+            let cost = ((queued as u128).saturating_mul(p.cost_scale_fp as u128) >> 20) as u64;
             let credit_stalled = data && p.credits[usize::from(!direct)] == 0;
             let candidate = (
                 credit_stalled,
@@ -870,13 +922,17 @@ impl Fabric {
                 progress = true;
             }
             let mut credit_delta = [0usize; 2];
-            self.pending_events.clear();
+            if !self.pending_events.is_empty() {
+                self.pending_events.clear();
+            }
             let polled = if let Some(cb) = on_local.as_deref_mut() {
                 let p = &mut self.ports[i];
                 let node = self.node;
                 let epoch = self.routes.epoch;
                 let routes = &self.routes;
                 let rx_routes = &self.rx_routes;
+                let route_stride = self.route_stride;
+                let rx_routes_flat = &self.rx_routes_flat;
                 let can_deliver_data = self.delivered.is_empty() && p.incoming.is_empty();
                 let can_deliver_control =
                     self.delivered_control.is_empty() && p.incoming_control.is_empty();
@@ -910,14 +966,21 @@ impl Fabric {
                     if peer_nonce.is_none() {
                         return Err(Error::Protocol("traffic before hello"));
                     }
-                    let (expected_prev, direct) =
-                        match rx_routes.get(&(h.source, h.destination)).copied() {
-                            Some(entry) => entry,
-                            None => {
-                                routes.verify_previous(h.source, h.destination, node, peer)?;
-                                unreachable!()
-                            }
-                        };
+                    let route_entry = if route_stride > 0
+                        && (h.source as usize) < route_stride
+                        && (h.destination as usize) < route_stride
+                    {
+                        rx_routes_flat[h.source as usize * route_stride + h.destination as usize]
+                    } else {
+                        rx_routes.get(&(h.source, h.destination)).copied()
+                    };
+                    let (expected_prev, direct) = match route_entry {
+                        Some(entry) => entry,
+                        None => {
+                            routes.verify_previous(h.source, h.destination, node, peer)?;
+                            unreachable!()
+                        }
+                    };
                     if expected_prev != peer {
                         return Err(Error::Protocol("unexpected previous hop"));
                     }
@@ -1145,17 +1208,28 @@ impl Fabric {
                         break;
                     }
                 }
-                let (class, packet) = if p.control_burst < 16 || data_choice.1.is_none() {
+                let first = if p.control_burst < 16 || data_choice.1.is_none() {
                     p.control
                         .front()
                         .map_or(data_choice, |packet| (2, Some(packet)))
                 } else {
                     data_choice
                 };
-                if let Some(packet) = packet
-                    && p.backend.try_submit(packet)?.is_some()
-                {
-                    let header = packet.header;
+                let chosen = if let (class, Some(packet)) = first {
+                    if p.backend.try_submit(packet)?.is_some() {
+                        Some((class, packet.header))
+                    } else if class != 2
+                        && let Some(ctrl) = p.control.front()
+                        && p.backend.try_submit(ctrl)?.is_some()
+                    {
+                        Some((2, ctrl.header))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((class, header)) = chosen {
                     if !matches!(
                         header.kind,
                         Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong
