@@ -107,13 +107,24 @@ private:
         const bool received = allow_idle ? usb4_rpc_recv_after_idle(active, bytes)
                                          : usb4_rpc_recv_exact(active, bytes, size);
         guard.lock();
-        return finish(received);
+        if !received || allow_idle || waiters > 0 {
+            return finish(received);
+        }
+        // Keep the single-threaded transaction open across consecutive decode reads
+        // until an idle wait, flush, error, or waiting peer thread triggers commit.
+        return true;
     }
 
     bool wait(std::unique_lock<std::mutex> &guard) {
-        return ready.wait_for(guard, std::chrono::seconds(30), [&] {
+        if (failed || !transaction || owner == std::this_thread::get_id()) {
+            return !failed;
+        }
+        ++waiters;
+        const bool ok = ready.wait_for(guard, std::chrono::seconds(30), [&] {
             return failed || !transaction || owner == std::this_thread::get_id();
-        }) && !failed;
+        });
+        --waiters;
+        return ok && !failed;
     }
 
     bool acquire(std::unique_lock<std::mutex> &guard) {
@@ -140,5 +151,6 @@ private:
     std::mutex mutex;
     std::condition_variable ready;
     std::thread::id owner;
+    size_t waiters = 0;
     bool failed = false;
 };

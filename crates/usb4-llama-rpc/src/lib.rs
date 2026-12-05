@@ -155,9 +155,9 @@ impl Stream {
                     )?;
                     self.pending_recv = true;
                 }
-                // Arm the reply buffer before waiting for the request send completion.
-                // TX completion polling drives the RX queue as well.
-                self.submit()?;
+                // Arm the reply buffer and flush staged writes without blocking on TX ACK
+                // so request TX completion overlaps with peer RPC compute and reply.
+                self.send_staged()?;
                 let completion = if allow_idle {
                     // The daemon starts its transfer deadline when this receive matches.
                     self.rx.poll_blocking_idle(IDLE_SPIN, None)?
@@ -177,6 +177,7 @@ impl Stream {
                 {
                     return Err(Error::Protocol("unexpected RPC receive completion"));
                 }
+                self.complete_all_sends()?;
                 self.received = completion.byte_len as usize;
                 self.consumed = 0;
             }
@@ -607,5 +608,17 @@ mod tests {
         assert!(!pending_recv);
         assert_eq!(consumed, 17);
         assert_eq!(rx_window, 0);
+    }
+
+    #[test]
+    fn rx_plan_reuses_buffered_tail_before_switching_window() {
+        let (take0, off0, pre0) = plan_rx_copy(64, 128, 0, 1, false);
+        assert_eq!((take0, off0, pre0), (64, WINDOW, None));
+
+        let (take1, off1, pre1) = plan_rx_copy(64, 128, 64, 1, false);
+        assert_eq!((take1, off1, pre1), (64, WINDOW + 64, None));
+
+        let (take2, off2, pre2) = plan_rx_copy(256, 128, 64, 1, false);
+        assert_eq!((take2, off2, pre2), (64, WINDOW + 64, Some(0)));
     }
 }
