@@ -17,6 +17,7 @@ use usb4_proto::{
 };
 
 const RING_CAP: usize = 128;
+const TX_WRITEV_IOVS: usize = 16;
 const RX_SLAB_COUNT: usize = 8;
 const RX_SLAB_BYTES: usize = MAX_FRAME * 16;
 
@@ -256,6 +257,17 @@ impl ThreadedLink {
         spin_us: u64,
         poll_ready: bool,
     ) -> Result<Self> {
+        Self::spawn_stream_pinned(file, caps, spin_us, poll_ready, None)
+    }
+
+    /// Spawn a zero-copy stream worker pinned (best-effort) to `pin_core`.
+    pub fn spawn_stream_pinned(
+        file: std::fs::File,
+        caps: LinkCapabilities,
+        spin_us: u64,
+        poll_ready: bool,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
         let tx_wake_fd = create_eventfd()?;
         let rx_wake_fd = create_eventfd()?;
         let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..RING_CAP)
@@ -294,6 +306,9 @@ impl ThreadedLink {
         let handle = thread::Builder::new()
             .name(format!("u4rd-link-{}", caps.peer))
             .spawn(move || {
+                if let Some(cpu) = pin_core {
+                    crate::affinity::pin_current_thread(cpu);
+                }
                 if let Err(e) = stream_worker_loop(&file, &r, spin_us, poll_ready) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
@@ -584,7 +599,7 @@ fn stream_worker_loop(
         let mut completed_bytes: u64 = 0;
         let mut tx_done_count = 0usize;
         while tx_h != tx_t && tx_done_count < 4 {
-            let count = tx_t.wrapping_sub(tx_h).min(8);
+            let count = tx_t.wrapping_sub(tx_h).min(TX_WRITEV_IOVS);
             let batch_end = tx_h.wrapping_add(count);
             while {
                 let rem = batch_end.wrapping_sub(encoded_t);
@@ -608,10 +623,10 @@ fn stream_worker_loop(
                 // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
                 unsafe { libc::write(fd, slot.frame.as_ptr().add(slot.written).cast(), rem) }
             } else {
-                let mut iovs: [libc::iovec; 8] = [libc::iovec {
+                let mut iovs: [libc::iovec; TX_WRITEV_IOVS] = [libc::iovec {
                     iov_base: std::ptr::null_mut(),
                     iov_len: 0,
-                }; 8];
+                }; TX_WRITEV_IOVS];
                 for (k, iov) in iovs[..count].iter_mut().enumerate() {
                     let idx = tx_h.wrapping_add(k) & (RING_CAP - 1);
                     // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
@@ -667,13 +682,6 @@ fn stream_worker_loop(
             if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_eventfd(rx_wake);
             }
-        }
-
-        if !poll_ready && completed_bytes > 0 && r.tx_tail.val.load(Ordering::Acquire) != tx_h {
-            idle_spins = 0;
-            spinning = true;
-            active = Instant::now();
-            continue;
         }
 
         // 2. Read directly into the active RX slab and publish frame descriptors zero-copy.
@@ -1468,5 +1476,46 @@ mod tests {
                 .iter()
                 .all(|s| s.val.load(Ordering::Acquire) == 0)
         );
+    }
+
+    #[test]
+    fn coalesced_writev_round_trip() {
+        let (mut a, mut b) = spawn_stream_pair(200);
+        let mut data_hdr = FrameHeader::control(Kind::Data, 0, 1, 1);
+        data_hdr.total = 4;
+        data_hdr.length = 4;
+        for _ in 0..16 {
+            assert!(
+                a.try_submit_with(&data_hdr, &mut |out| {
+                    out.copy_from_slice(b"abcd");
+                    Ok(())
+                })
+                .unwrap()
+                .is_some()
+            );
+        }
+        a.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut count = 0usize;
+        while count < 16 {
+            assert!(
+                Instant::now() < deadline,
+                "batched stream delivery timed out"
+            );
+            let _ = b
+                .poll_fast_batch(
+                    16,
+                    &mut |_h, payload| {
+                        assert_eq!(payload, b"abcd");
+                        count += 1;
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(count, 16);
     }
 }
