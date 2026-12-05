@@ -14,6 +14,8 @@ thread_local! {
 type Init = unsafe extern "C" fn(u32) -> i32;
 type HostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
 type Free = unsafe extern "C" fn(*mut c_void) -> i32;
+type HostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
+type HostUnregister = unsafe extern "C" fn(*mut c_void) -> i32;
 type Create = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
 type CopyAsync = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
 type Record = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
@@ -23,7 +25,8 @@ type PointerAttributes = unsafe extern "C" fn(*mut PointerInfo, *const c_void) -
 type EventQuery = unsafe extern "C" fn(*mut c_void) -> i32;
 
 const SMALL_SPIN_BYTES: usize = 64 * 1024;
-const SMALL_SPIN_ITERS: usize = 64;
+const SMALL_SPIN_ITERS: usize = 256;
+const STAGE_EVENTS: usize = 2;
 
 // HIP 10.2 extends the common CUDA attributes with two trailing fields.
 #[repr(C)]
@@ -40,6 +43,8 @@ struct PointerInfo {
 #[derive(Clone, Copy)]
 struct Functions {
     free: Free,
+    host_register: Option<HostRegister>,
+    host_unregister: Option<HostUnregister>,
     set_device: SetDevice,
     pointer_attributes: PointerAttributes,
     stream_destroy: Free,
@@ -75,6 +80,10 @@ pub struct Staging {
     rx_events: [usize; STAGING_SLOTS],
     rx_pending: [Option<RxPending>; STAGING_SLOTS],
     rx_stream: usize,
+    stage_tx_events: [usize; STAGE_EVENTS],
+    stage_tx_pending: [Option<u64>; STAGE_EVENTS],
+    stage_rx_events: [usize; STAGE_EVENTS],
+    stage_rx_pending: [Option<u64>; STAGE_EVENTS],
     f: Functions,
     _library: Library,
 }
@@ -144,6 +153,12 @@ impl Staging {
             let event_create = load!("EventCreateWithFlags", Create);
             let f = Functions {
                 free: load!(host_free, Free),
+                host_register: symbol(format!("{prefix}HostRegister\0").as_bytes())
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, HostRegister>(p)),
+                host_unregister: symbol(format!("{prefix}HostUnregister\0").as_bytes())
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, HostUnregister>(p)),
                 set_device: load!("SetDevice", SetDevice),
                 pointer_attributes: load!("PointerGetAttributes", PointerAttributes),
                 stream_destroy: load!("StreamDestroy", Free),
@@ -157,8 +172,8 @@ impl Staging {
             let mut hosts: [*mut c_void; STAGING_SLOTS * 2] =
                 [std::ptr::null_mut(); STAGING_SLOTS * 2];
             let mut streams: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
-            let mut events: [*mut c_void; STAGING_SLOTS * 2] =
-                [std::ptr::null_mut(); STAGING_SLOTS * 2];
+            let mut events: [*mut c_void; STAGING_SLOTS * 2 + STAGE_EVENTS * 2] =
+                [std::ptr::null_mut(); STAGING_SLOTS * 2 + STAGE_EVENTS * 2];
             let initialize = (|| {
                 for host in &mut hosts {
                     check(alloc(host, slot_size, host_flags))?;
@@ -183,6 +198,7 @@ impl Staging {
                 }
                 return Err(error);
             }
+            let stage_base = STAGING_SLOTS * 2;
             Ok(Self {
                 slot_size,
                 device,
@@ -195,6 +211,12 @@ impl Staging {
                 rx_events: std::array::from_fn(|i| events[STAGING_SLOTS + i] as usize),
                 rx_pending: [None; STAGING_SLOTS],
                 rx_stream: streams[1] as usize,
+                stage_tx_events: std::array::from_fn(|i| events[stage_base + i] as usize),
+                stage_tx_pending: [None; STAGE_EVENTS],
+                stage_rx_events: std::array::from_fn(|i| {
+                    events[stage_base + STAGE_EVENTS + i] as usize
+                }),
+                stage_rx_pending: [None; STAGE_EVENTS],
                 f,
                 _library: lib,
             })
@@ -263,7 +285,143 @@ impl Staging {
         self.tx_pending = [None; STAGING_SLOTS];
         self.active_tx = None;
         self.rx_pending = [None; STAGING_SLOTS];
+        self.stage_tx_pending = [None; STAGE_EVENTS];
+        self.stage_rx_pending = [None; STAGE_EVENTS];
         Ok(())
+    }
+
+    /// Best-effort GPU page-locking of a live shared host buffer (`hipHostRegister`/`cudaHostRegister`).
+    ///
+    /// # Safety
+    /// `[ptr .. ptr + len)` must remain valid and mapped until `unregister_host_buffer(ptr)` is called.
+    pub unsafe fn register_host_buffer(&self, ptr: *mut c_void, len: usize) -> bool {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        let Some(register_fn) = self.f.host_register else {
+            return false;
+        };
+        if self.ensure_device().is_err() {
+            return false;
+        }
+        // SAFETY: caller guarantees `[ptr .. ptr + len)` is a live allocation; `0` selects default flags.
+        unsafe { register_fn(ptr, len, 0) == 0 }
+    }
+
+    /// Unregister a host buffer previously registered with `register_host_buffer`.
+    ///
+    /// # Safety
+    /// `ptr` must have succeeded `register_host_buffer` and have no in-flight GPU DMA transfers.
+    pub unsafe fn unregister_host_buffer(&self, ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        if let Some(unregister_fn) = self.f.host_unregister
+            && self.ensure_device().is_ok()
+        {
+            // SAFETY: `ptr` was previously registered with the live GPU runtime.
+            let _ = unsafe { unregister_fn(ptr) };
+        }
+    }
+
+    /// Launch an asynchronous D2H copy directly from device memory into a host bulk stage slot.
+    ///
+    /// # Safety
+    /// `dev_addr` and `host_dst` must remain live and non-overlapping for `length` bytes until `poll_stage_d2h` returns `Ok(true)`.
+    pub unsafe fn launch_stage_d2h(
+        &mut self,
+        slot: usize,
+        request: u64,
+        dev_addr: usize,
+        host_dst: *mut c_void,
+        length: usize,
+    ) -> Result<()> {
+        if slot >= STAGE_EVENTS || dev_addr == 0 || host_dst.is_null() || length == 0 {
+            return Err(Error::InvalidArg("GPU stage D2H range"));
+        }
+        self.ensure_device()?;
+        // SAFETY: caller guarantees live device/host ranges for `length` bytes on `tx_stream`.
+        unsafe {
+            check((self.f.copy)(
+                host_dst,
+                dev_addr as *const c_void,
+                length,
+                2,
+                self.tx_stream as *mut c_void,
+            ))?;
+            if let Err(error) = check((self.f.record)(
+                self.stage_tx_events[slot] as *mut c_void,
+                self.tx_stream as *mut c_void,
+            )) {
+                (self.f.stream_sync)(self.tx_stream as *mut c_void);
+                return Err(error);
+            }
+        }
+        self.stage_tx_pending[slot] = Some(request);
+        Ok(())
+    }
+
+    /// Poll completion of an asynchronous stage D2H transfer launched for `(slot, request)`.
+    pub fn poll_stage_d2h(&mut self, slot: usize, request: u64) -> Result<bool> {
+        if slot >= STAGE_EVENTS || self.stage_tx_pending[slot] != Some(request) {
+            return Err(Error::Stale);
+        }
+        self.ensure_device()?;
+        if self.poll_event(self.stage_tx_events[slot], self.tx_stream)? {
+            self.stage_tx_pending[slot] = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Launch an asynchronous H2D copy directly from a host bulk stage slot into device memory.
+    ///
+    /// # Safety
+    /// `host_src` and `dev_addr` must remain live and non-overlapping for `length` bytes until `poll_stage_h2d` returns `Ok(true)`.
+    pub unsafe fn launch_stage_h2d(
+        &mut self,
+        slot: usize,
+        request: u64,
+        dev_addr: usize,
+        host_src: *const c_void,
+        length: usize,
+    ) -> Result<()> {
+        if slot >= STAGE_EVENTS || dev_addr == 0 || host_src.is_null() || length == 0 {
+            return Err(Error::InvalidArg("GPU stage H2D range"));
+        }
+        self.ensure_device()?;
+        // SAFETY: caller guarantees live host/device ranges for `length` bytes on `rx_stream`.
+        unsafe {
+            check((self.f.copy)(
+                dev_addr as *mut c_void,
+                host_src,
+                length,
+                1,
+                self.rx_stream as *mut c_void,
+            ))?;
+            if let Err(error) = check((self.f.record)(
+                self.stage_rx_events[slot] as *mut c_void,
+                self.rx_stream as *mut c_void,
+            )) {
+                (self.f.stream_sync)(self.rx_stream as *mut c_void);
+                return Err(error);
+            }
+        }
+        self.stage_rx_pending[slot] = Some(request);
+        Ok(())
+    }
+
+    /// Poll completion of an asynchronous stage H2D transfer launched for `(slot, request)`.
+    pub fn poll_stage_h2d(&mut self, slot: usize, request: u64) -> Result<bool> {
+        if slot >= STAGE_EVENTS || self.stage_rx_pending[slot] != Some(request) {
+            return Err(Error::Stale);
+        }
+        self.ensure_device()?;
+        if self.poll_event(self.stage_rx_events[slot], self.rx_stream)? {
+            self.stage_rx_pending[slot] = None;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn launch_d2h(
@@ -479,7 +637,13 @@ impl Drop for Staging {
                 return;
             }
             CACHED_DEVICE.with(|c| c.set(Some(self.device)));
-            for event in self.tx_events.into_iter().chain(self.rx_events) {
+            for event in self
+                .tx_events
+                .into_iter()
+                .chain(self.rx_events)
+                .chain(self.stage_tx_events)
+                .chain(self.stage_rx_events)
+            {
                 (self.f.event_destroy)(event as *mut c_void);
             }
             (self.f.stream_destroy)(self.tx_stream as *mut c_void);
