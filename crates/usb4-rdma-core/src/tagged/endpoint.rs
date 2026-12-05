@@ -178,6 +178,8 @@ struct Session {
 
 pub struct Endpoint {
     pub address: Address,
+    mine_node_id: u32,
+    last_local_accept: Instant,
     pd: ProtectionDomain,
     sdk_listener: Listener,
     local_listener: UnixListener,
@@ -206,11 +208,17 @@ impl Endpoint {
         let pd = context.alloc_pd();
         let sdk_listener = pd.listen().map_err(sdk)?;
         let address = Address::new(sdk_listener.handle())?;
+        let mine_node_id = address.handle()?.node_id;
         let socket = SocketAddr::from_abstract_name(address.abstract_name())?;
         let local_listener = UnixListener::bind_addr(&socket)?;
         local_listener.set_nonblocking(true)?;
+        let last_local_accept = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
         Ok(Self {
             address,
+            mine_node_id,
+            last_local_accept,
             pd,
             sdk_listener,
             local_listener,
@@ -510,7 +518,7 @@ impl Endpoint {
                     active = true;
                 }
             }
-            if let Some(id) = session.link.take_sent_tag()
+            while let Some(id) = session.link.take_sent_tag()
                 && let Some(send) = self.sends.iter_mut().find(|s| s.id == id && s.notify)
             {
                 // One-sided RDMA_WRITE_WITH_IMM placed the payload directly in
@@ -563,10 +571,17 @@ impl Endpoint {
             if session.link.is_rdma_ready()
                 && let Some(peer) = session.peer
             {
-                if session.link.can_stage() && self.schedule(peer, &mut session.link)? {
+                let mut scheduled = false;
+                for _ in 0..4 {
+                    if !session.link.can_stage() || !self.schedule(peer, &mut session.link)? {
+                        break;
+                    }
+                    scheduled = true;
                     active = true;
                 }
-                session.link.progress()?;
+                if scheduled || !session.link.idle() {
+                    session.link.progress()?;
+                }
             }
             self.sessions[index] = Some(session);
         }
@@ -626,69 +641,76 @@ impl Endpoint {
     }
 
     fn connect(&mut self) -> io::Result<()> {
-        let mine = self.address.handle()?;
-        for index in 0..self.peers.len() {
-            let addr = self.peers[index].address;
-            if addr == self.address || self.peers[index].connected || self.peers[index].removed {
-                continue;
-            }
-            if let Some(started) = self.peers[index].started {
-                if started.elapsed() > CONNECT_TIMEOUT {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                continue;
-            }
-            if self.address < addr {
-                if addr.handle()?.node_id == mine.node_id {
-                    let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(
-                        addr.abstract_name(),
-                    )?)?;
-                    self.session(Transport::Unix(check_local(socket)?), Some(index))?;
-                } else {
-                    let send = self.context.create_cq().map_err(sdk)?;
-                    let recv = self.context.create_cq().map_err(sdk)?;
-                    let request = self
-                        .pd
-                        .begin_connect(&addr.handle()?, &send, &recv)
-                        .map_err(sdk)?;
-                    self.connecting.push(Connection {
-                        peer: Some(index),
-                        send,
-                        recv,
-                        request,
-                    });
-                }
-            }
-            self.peers[index].started = Some(Instant::now());
-        }
-
-        let expected = self
+        let has_pending_peers = self
             .peers
             .iter()
-            .filter(|p| {
-                !p.connected
-                    && !p.removed
-                    && p.address < self.address
-                    && p.address.handle().is_ok_and(|h| h.node_id != mine.node_id)
-            })
-            .count();
-        let accepting = self.connecting.iter().filter(|c| c.peer.is_none()).count();
-        let identifying = self
-            .sessions
-            .iter()
-            .flatten()
-            .filter(|s| s.expected.is_none() && s.peer.is_none() && s.link.usb_node().is_some())
-            .count();
-        for _ in accepting + identifying..expected {
-            let send = self.context.create_cq().map_err(sdk)?;
-            let recv = self.context.create_cq().map_err(sdk)?;
-            let request = self.sdk_listener.begin_accept(&send, &recv).map_err(sdk)?;
-            self.connecting.push(Connection {
-                peer: None,
-                send,
-                recv,
-                request,
-            });
+            .any(|p| !p.connected && !p.removed && p.address != self.address);
+        if has_pending_peers {
+            let mine_node_id = self.mine_node_id;
+            for index in 0..self.peers.len() {
+                let addr = self.peers[index].address;
+                if addr == self.address || self.peers[index].connected || self.peers[index].removed
+                {
+                    continue;
+                }
+                if let Some(started) = self.peers[index].started {
+                    if started.elapsed() > CONNECT_TIMEOUT {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    continue;
+                }
+                if self.address < addr {
+                    if addr.handle()?.node_id == mine_node_id {
+                        let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(
+                            addr.abstract_name(),
+                        )?)?;
+                        self.session(Transport::Unix(check_local(socket)?), Some(index))?;
+                    } else {
+                        let send = self.context.create_cq().map_err(sdk)?;
+                        let recv = self.context.create_cq().map_err(sdk)?;
+                        let request = self
+                            .pd
+                            .begin_connect(&addr.handle()?, &send, &recv)
+                            .map_err(sdk)?;
+                        self.connecting.push(Connection {
+                            peer: Some(index),
+                            send,
+                            recv,
+                            request,
+                        });
+                    }
+                }
+                self.peers[index].started = Some(Instant::now());
+            }
+
+            let expected = self
+                .peers
+                .iter()
+                .filter(|p| {
+                    !p.connected
+                        && !p.removed
+                        && p.address < self.address
+                        && p.address.handle().is_ok_and(|h| h.node_id != mine_node_id)
+                })
+                .count();
+            let accepting = self.connecting.iter().filter(|c| c.peer.is_none()).count();
+            let identifying = self
+                .sessions
+                .iter()
+                .flatten()
+                .filter(|s| s.expected.is_none() && s.peer.is_none() && s.link.usb_node().is_some())
+                .count();
+            for _ in accepting + identifying..expected {
+                let send = self.context.create_cq().map_err(sdk)?;
+                let recv = self.context.create_cq().map_err(sdk)?;
+                let request = self.sdk_listener.begin_accept(&send, &recv).map_err(sdk)?;
+                self.connecting.push(Connection {
+                    peer: None,
+                    send,
+                    recv,
+                    request,
+                });
+            }
         }
         let mut i = 0;
         while i < self.connecting.len() {
@@ -701,10 +723,21 @@ impl Endpoint {
             }
         }
         if self.sessions.len() < PEERS {
-            match self.local_listener.accept() {
-                Ok((socket, _)) => self.session(Transport::Unix(check_local(socket)?), None)?,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
+            let expect_local = self.peers.iter().any(|p| {
+                !p.connected
+                    && !p.removed
+                    && p.address < self.address
+                    && p.address
+                        .handle()
+                        .is_ok_and(|h| h.node_id == self.mine_node_id)
+            });
+            if expect_local || self.last_local_accept.elapsed() >= Duration::from_micros(500) {
+                self.last_local_accept = Instant::now();
+                match self.local_listener.accept() {
+                    Ok((socket, _)) => self.session(Transport::Unix(check_local(socket)?), None)?,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())

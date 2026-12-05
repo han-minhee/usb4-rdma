@@ -103,10 +103,36 @@ pub(crate) enum Command {
         /// Local RDMA memory region size (accepts K/M/G suffixes).
         #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize)]
         mr_bytes: usize,
+        /// Concurrent in-flight RDMA requests during bandwidth tests.
+        #[arg(long, default_value_t = 1)]
+        inflight: usize,
         /// Optional path to write structured JSON results.
         #[arg(short = 'o', long)]
         json: Option<PathBuf>,
     },
+}
+
+#[inline]
+fn sum_f32_le_slice(local: &[f32], recv_bytes: &[u8], out: &mut [f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: only reads aligned f32 elements when prefix and suffix are empty;
+        // fallback below handles any unaligned offsets safely.
+        let (prefix, aligned, suffix) = unsafe { recv_bytes.align_to::<f32>() };
+        if prefix.is_empty() && suffix.is_empty() && aligned.len() == local.len() {
+            for ((dst, &a), &b) in out.iter_mut().zip(local).zip(aligned) {
+                *dst = a + b;
+            }
+            return;
+        }
+    }
+    for ((dst, &a), chunk) in out
+        .iter_mut()
+        .zip(local)
+        .zip(recv_bytes.as_chunks::<4>().0.iter())
+    {
+        *dst = a + f32::from_le_bytes(*chunk);
+    }
 }
 
 fn parse_sizes(s: &str) -> Result<Vec<usize>> {
@@ -444,6 +470,7 @@ fn handle_client(
                 iters,
                 peer_rkey,
                 report_transfer_completion,
+                inflight,
             } => {
                 let r = rdma_state
                     .as_mut()
@@ -459,10 +486,21 @@ fn handle_client(
                     matches!(recv_json(&mut reader)?, ControlReq::RdmaDuplexStart),
                     "expected RDMA duplex start"
                 );
-                for i in 0..iters {
-                    let wr = 10_000 + i as u64;
-                    r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
-                    poll_exact(&r.cq, wr)?;
+                let depth = inflight.max(1);
+                let mut posted = 0usize;
+                let mut completed = 0usize;
+                while completed < iters {
+                    while posted < iters && posted - completed < depth {
+                        let wr = 10_000 + posted as u64;
+                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
+                        posted += 1;
+                    }
+                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                    ensure!(
+                        wc.status == WcStatus::Success,
+                        "RDMA duplex server error: {wc:?}"
+                    );
+                    completed += 1;
                 }
                 ensure!(
                     matches!(recv_json(&mut reader)?, ControlReq::RdmaDuplexFinish),
@@ -570,13 +608,7 @@ fn handle_client(
                     // has been written to the shared MR before this read; range checked above.
                     let recv_slice =
                         unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
-                    for ((out, &local), chunk) in out_vals
-                        .iter_mut()
-                        .zip(&local_vals)
-                        .zip(recv_slice.as_chunks::<4>().0.iter())
-                    {
-                        *out = local + f32::from_le_bytes(*chunk);
-                    }
+                    sum_f32_le_slice(&local_vals, recv_slice, &mut out_vals);
                 }
                 ensure!(
                     out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
@@ -618,6 +650,7 @@ struct ClientOpts<'a> {
     warmup: usize,
     bw_total_bytes: u64,
     mr_bytes: usize,
+    inflight: usize,
     json_out: Option<&'a PathBuf>,
 }
 
@@ -634,6 +667,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
         warmup,
         bw_total_bytes,
         mr_bytes,
+        inflight,
         json_out,
     } = opts;
     let want_rdma = !matches!(only, TransportSelect::Tcp) && rdma_socket.is_some();
@@ -986,11 +1020,19 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
                 let expected_crc = crc32fast::hash(&pat);
 
                 let (tx0, rx0) = rdma_stats(Some(r))?;
+                let depth = inflight.max(1);
                 let t0 = Instant::now();
-                for i in 0..iters {
-                    let wr = 4000 + i as u64;
-                    r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
-                    poll_exact(&r.cq, wr)?;
+                let mut posted = 0usize;
+                let mut completed = 0usize;
+                while completed < iters {
+                    while posted < iters && posted - completed < depth {
+                        let wr = 4000 + posted as u64;
+                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
+                        posted += 1;
+                    }
+                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                    ensure!(wc.status == WcStatus::Success, "RDMA_WRITE error: {wc:?}");
+                    completed += 1;
                 }
                 let elapsed = t0.elapsed().as_secs_f64();
                 let (tx1, rx1) = rdma_stats(Some(r))?;
@@ -1025,10 +1067,17 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
                 // Unidirectional one-sided RDMA_READ
                 let (tx0, rx0) = rdma_stats(Some(r))?;
                 let t0 = Instant::now();
-                for i in 0..iters {
-                    let wr = 5000 + i as u64;
-                    r.qp.post_rdma_read(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
-                    poll_exact(&r.cq, wr)?;
+                let mut posted = 0usize;
+                let mut completed = 0usize;
+                while completed < iters {
+                    while posted < iters && posted - completed < depth {
+                        let wr = 5000 + posted as u64;
+                        r.qp.post_rdma_read(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
+                        posted += 1;
+                    }
+                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                    ensure!(wc.status == WcStatus::Success, "RDMA_READ error: {wc:?}");
+                    completed += 1;
                 }
                 let elapsed = t0.elapsed().as_secs_f64();
                 let (tx1, rx1) = rdma_stats(Some(r))?;
@@ -1065,16 +1114,24 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
                             iters,
                             peer_rkey: r.mr.rkey(),
                             report_transfer_completion: true,
+                            inflight: depth,
                         },
                     )?;
                     ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
                     let (tx0, rx0) = rdma_stats(Some(r))?;
                     let t0 = Instant::now();
                     send_json(&mut writer, &ControlReq::RdmaDuplexStart)?;
-                    for i in 0..iters {
-                        let wr = 6000 + i as u64;
-                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
-                        poll_exact(&r.cq, wr)?;
+                    let mut posted = 0usize;
+                    let mut completed = 0usize;
+                    while completed < iters {
+                        while posted < iters && posted - completed < depth {
+                            let wr = 6000 + posted as u64;
+                            r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
+                            posted += 1;
+                        }
+                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                        ensure!(wc.status == WcStatus::Success, "RDMA duplex error: {wc:?}");
+                        completed += 1;
                     }
                     send_json(&mut writer, &ControlReq::RdmaDuplexFinish)?;
                     let completion: ControlResp = recv_json(&mut reader)?;
@@ -1246,13 +1303,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
                     // has been written to the shared MR before this read; range checked above.
                     let recv_slice =
                         unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
-                    for ((out, &local), chunk) in out_vals
-                        .iter_mut()
-                        .zip(&local_vals)
-                        .zip(recv_slice.as_chunks::<4>().0.iter())
-                    {
-                        *out = local + f32::from_le_bytes(*chunk);
-                    }
+                    sum_f32_le_slice(&local_vals, recv_slice, &mut out_vals);
                     let us = t0.elapsed().as_secs_f64() * 1e6;
                     if i >= ar_warmup {
                         samples.push(us);
@@ -1333,9 +1384,14 @@ pub(crate) fn run(command: Command) -> Result<()> {
             warmup,
             bw_total_bytes,
             mr_bytes,
+            inflight,
             json,
         } => {
             ensure!(lat_iters > 0, "latency iteration count must be positive");
+            ensure!(
+                (1..=32).contains(&inflight),
+                "--inflight must be between 1 and 32"
+            );
             ensure!(
                 warmup.checked_add(lat_iters).is_some(),
                 "iteration count overflow"
@@ -1357,6 +1413,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
                 warmup,
                 bw_total_bytes,
                 mr_bytes,
+                inflight,
                 json_out: json.as_ref(),
             })
         }

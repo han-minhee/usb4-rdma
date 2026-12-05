@@ -1,13 +1,13 @@
 //! Synchronous ggml-rpc byte stream over one ordered virtual queue pair.
 
 use std::{
+    collections::VecDeque,
     ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr,
     sync::{Arc, Condvar, Mutex},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use usb4_rdma_core::{
     AccessFlags, CompletionQueue, Context, EndpointHandle, Error, Listener, OwnedMr, QueuePair,
@@ -19,7 +19,6 @@ const _: () = assert!(USB4_RPC_HANDLE_BYTES == EndpointHandle::SIZE);
 const WINDOW: usize = 8 * usb4_rdma_core::ipc::WINDOW;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_SPIN: Duration = Duration::from_micros(200);
-const IDLE_POLL: Duration = Duration::from_micros(200);
 const STREAM_TAG: u64 = 1;
 const SEND_WR: u64 = 1;
 const RECV_WR: u64 = 2;
@@ -59,17 +58,21 @@ struct Stream {
     rx_window: usize,
     pending_recv: bool,
     staged: usize,
-    pending_send: usize,
+    pending_sends: VecDeque<usize>,
     received: usize,
     consumed: usize,
     failed: bool,
 }
 
 impl Stream {
-    fn complete_send(&mut self) -> Result<()> {
-        if self.pending_send == 0 {
+    fn max_inflight(&self) -> usize {
+        if self.pipeline_send { 2 } else { 1 }
+    }
+
+    fn complete_one_send(&mut self) -> Result<()> {
+        let Some(expected_len) = self.pending_sends.pop_front() else {
             return Ok(());
-        }
+        };
         let completion = self.tx.poll_blocking(TIMEOUT)?;
         if completion.status != WcStatus::Success {
             return Err(Error::Disconnected);
@@ -77,47 +80,54 @@ impl Stream {
         if completion.wr_id != SEND_WR
             || completion.opcode != WcOpcode::Send
             || completion.qp_id != self.qp.id()
-            || completion.byte_len != self.pending_send as u64
+            || completion.byte_len != expected_len as u64
         {
             return Err(Error::Protocol("unexpected RPC send completion"));
         }
-        self.pending_send = 0;
+        Ok(())
+    }
+
+    fn complete_all_sends(&mut self) -> Result<()> {
+        while !self.pending_sends.is_empty() {
+            self.complete_one_send()?;
+        }
         Ok(())
     }
 
     fn send_staged(&mut self) -> Result<()> {
-        self.complete_send()?;
-        if self.staged != 0 {
-            let offset = self.tx_window * WINDOW;
-            self.qp.post_send(
-                SEND_WR,
-                &self.tx_mr,
-                offset..offset + self.staged,
-                STREAM_TAG,
-            )?;
-            self.pending_send = self.staged;
-            self.staged = 0;
-            if self.pipeline_send {
-                self.tx_window ^= 1;
-            }
+        if self.staged == 0 {
+            return Ok(());
+        }
+        if self.pending_sends.len() >= self.max_inflight() {
+            self.complete_one_send()?;
+        }
+        let offset = self.tx_window * WINDOW;
+        self.qp.post_send(
+            SEND_WR,
+            &self.tx_mr,
+            offset..offset + self.staged,
+            STREAM_TAG,
+        )?;
+        self.pending_sends.push_back(self.staged);
+        self.staged = 0;
+        if self.pipeline_send {
+            self.tx_window ^= 1;
         }
         Ok(())
     }
 
     fn submit(&mut self) -> Result<()> {
         self.send_staged()?;
-        self.complete_send()
+        self.complete_all_sends()
     }
 
     fn stage(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             if self.staged == WINDOW {
-                if self.pipeline_send {
-                    // The next window can be filled while the daemon reads this one.
-                    self.send_staged()?;
-                } else {
-                    self.submit()?;
-                }
+                self.send_staged()?;
+            }
+            if self.staged == 0 && self.pending_sends.len() >= self.max_inflight() {
+                self.complete_one_send()?;
             }
             let take = data.len().min(WINDOW - self.staged);
             self.tx_mr
@@ -150,31 +160,7 @@ impl Stream {
                 self.submit()?;
                 let completion = if allow_idle {
                     // The daemon starts its transfer deadline when this receive matches.
-                    let start = Instant::now();
-                    let mut spins = 0u32;
-                    let mut elapsed = Duration::ZERO;
-                    loop {
-                        if let Some(completion) = self.rx.poll_one()? {
-                            break completion;
-                        }
-                        if elapsed < IDLE_SPIN {
-                            std::hint::spin_loop();
-                            spins = spins.wrapping_add(1);
-                            if (spins & 31) == 0 {
-                                elapsed = start.elapsed();
-                            }
-                        } else {
-                            let sleep_for = if elapsed < Duration::from_millis(2) {
-                                Duration::from_micros(10)
-                            } else if elapsed < Duration::from_millis(50) {
-                                Duration::from_micros(50)
-                            } else {
-                                IDLE_POLL
-                            };
-                            thread::sleep(sleep_for);
-                            elapsed = start.elapsed();
-                        }
-                    }
+                    self.rx.poll_blocking_idle(IDLE_SPIN, None)?
                 } else {
                     self.rx.poll_blocking(TIMEOUT)?
                 };
@@ -231,7 +217,7 @@ impl Usb4RpcConnection {
         rx: CompletionQueue,
     ) -> Result<Self> {
         let pd = context.alloc_pd();
-        let pipeline_send = matches!(std::env::var("USB4_RPC_PIPELINE_SEND").as_deref(), Ok("1"));
+        let pipeline_send = !matches!(std::env::var("USB4_RPC_PIPELINE_SEND").as_deref(), Ok("0"));
         let tx_windows = if pipeline_send { 2 } else { 1 };
         let tx_mr = pd.alloc_mr(
             tx_windows * WINDOW,
@@ -253,7 +239,7 @@ impl Usb4RpcConnection {
                 rx_window: 0,
                 pending_recv: false,
                 staged: 0,
-                pending_send: 0,
+                pending_sends: VecDeque::with_capacity(2),
                 received: 0,
                 consumed: 0,
                 failed: false,
@@ -306,7 +292,10 @@ impl Usb4RpcTransaction {
 impl Drop for Usb4RpcTransaction {
     fn drop(&mut self) {
         let failed = self.connection.stream.lock().map_or(true, |stream| {
-            stream.failed || !self.committed || stream.staged != 0 || stream.pending_send != 0
+            stream.failed
+                || !self.committed
+                || stream.staged != 0
+                || !stream.pending_sends.is_empty()
         });
         if let Ok(mut state) = self.connection.transaction.lock() {
             state.failed = failed;
