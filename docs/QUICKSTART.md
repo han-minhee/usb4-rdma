@@ -1,23 +1,29 @@
 # Connect two hosts
 
-## 1. Build or unpack tools
+## 1. Install the daemon
 
-Unpack the Linux release tarball and add its `bin` directory to `PATH`, or
-build the daemon from the repository root with Rust 1.100:
+With Rust 1.100 or later, install the CLI and daemon from crates.io.
+
+```sh
+cargo install usb4-rdma-ctl --version 0.1.0 --locked
+```
+
+You can also [unpack the prebuilt x86-64 bundle](RELEASE.md#install-the-linux-bundle)
+or build from the repository root.
 
 ```sh
 cargo build --locked --release -p usb4-rdma-ctl
 export PATH="$PWD/target/release:$PATH"
 ```
 
-For plugin builds, see the [native prerequisites](DEVELOPMENT.md).
+Native plugins have their own [build prerequisites](DEVELOPMENT.md).
 
 ## 2. Check and provision USB4STREAM endpoints
 
 Run `usb4-rdma-ctl doctor` on both hosts after connecting the USB4 cable(s) to record each host's service ID. On host A, create the endpoint and read its hop IDs:
 
 ```sh
-sudo usb4-rdma-ctl init --service "$SERVICE_A" --name u4rd --apply
+sudo "$(command -v usb4-rdma-ctl)" init --service "$SERVICE_A" --name u4rd --apply
 endpoint="/sys/kernel/config/thunderbolt/stream/$SERVICE_A/u4rd"
 cat "$endpoint/in_hopid" "$endpoint/out_hopid" "$endpoint/index"
 ```
@@ -25,7 +31,7 @@ cat "$endpoint/in_hopid" "$endpoint/out_hopid" "$endpoint/index"
 Cross-wire host B's hop IDs (`in_hopid = A's out_hopid`, `out_hopid = A's in_hopid`):
 
 ```sh
-sudo usb4-rdma-ctl init --service "$SERVICE_B" --name u4rd \
+sudo "$(command -v usb4-rdma-ctl)" init --service "$SERVICE_B" --name u4rd \
   --in-hopid="$A_OUT" --out-hopid="$A_IN" --apply
 ```
 
@@ -47,7 +53,10 @@ Use `NODE_ID=0` on host A and `NODE_ID=1` on host B. `serve` reads `$USB4_RDMA_S
 usb4-rdma-ctl monitor --links
 ```
 
-Containers need read access to ConfigFS, rw access to `/dev/tbstream*`, the mounted socket directory under the daemon UID, and `io_uring_*` syscalls permitted if using `--backend uring`.
+Containers need read access to ConfigFS, read/write access to `/dev/tbstream*`,
+and access to the mounted socket directory under the daemon UID. For
+`--backend uring`, allow `io_uring_*` syscalls and set the locked-memory limit
+to at least 8 MiB for the four-link configuration.
 
 ## Troubleshooting
 

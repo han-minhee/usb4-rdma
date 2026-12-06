@@ -1,6 +1,13 @@
 # Development
 
-Prerequisites: Rust 1.100, C11 compiler, Python 3, libfabric 2.7.0 headers, and `cbindgen` 0.29.2. Workspace tests run without USB4 hardware or GPU SDKs:
+Use Linux and the Rust toolchain pinned in `rust-toolchain.toml`. The full
+workspace check needs a C11 compiler, Python 3, `pkg-config`, and libfabric
+2.7.0 or later development headers for the native OFI provider.
+`scripts/test-plugins.sh` uses `cbindgen` 0.29.2 to verify the RPC header. The
+published RPC crate includes the checked-in header for C consumers.
+
+The workspace tests require `io_uring` with registered buffers. They run
+without USB4 hardware or GPU SDKs.
 
 ```sh
 cargo check --locked --workspace
@@ -8,7 +15,10 @@ cargo test --locked --workspace
 sh scripts/check.sh
 ```
 
-For the 4-rank OFI emulation check, run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
+For the four-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source)
+and run `make -C adapters/ofi && sh adapters/ofi/test.sh`.
+See the [llama.cpp adapter guide](../adapters/llama-rpc/README.md) for the
+`ggml-rpc` fixture.
 
 ## Daemon CLI and transport backends
 
