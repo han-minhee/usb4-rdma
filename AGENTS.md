@@ -4,6 +4,7 @@ Use the installed shared rules from agent-rules. Run `agent-workflow start`
 for applicable guidance and `agent-workflow check` for repository checks.
 
 Read `README.md`, `docs/DEVELOPMENT.md`, `docs/PROTOCOL.md`, and `docs/MEMORY.md` before changing code.
+Follow `docs/RELEASE.md` for crates.io publication and Linux bundle verification.
 
 - Target Linux across the workspace, examples, and verification.
 - Keep protocol, memory-ownership, and RPC C header (`include/usb4_rpc.h`) documentation consistent with the implementation.
