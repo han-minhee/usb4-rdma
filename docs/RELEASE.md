@@ -63,7 +63,7 @@ report `usb4-rdma-ctl 0.1.0`.
 
 ## Build Linux release bundle
 
-Includes `usb4-rdma-ctl`, OFI & `ggml-rpc` libraries, RPC C header, and CUDA/ROCm net plugins:
+Includes `usb4-rdma-ctl`, OFI & `ggml-rpc` libraries, RPC C header, CUDA/ROCm net plugins, and `vllm`, `sglang`, and `llama-rpc` adapters:
 
 ```sh
 sh scripts/check.sh

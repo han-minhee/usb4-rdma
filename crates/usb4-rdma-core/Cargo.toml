@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core protocol framing, RDMA verbs state, and reassembly primitives for usb4-rdma"
 
 [dependencies]
