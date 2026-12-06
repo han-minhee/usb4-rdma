@@ -12,6 +12,7 @@ fi
 RUSTDOCFLAGS="${RUSTDOCFLAGS:+$RUSTDOCFLAGS }-D warnings" \
     cargo doc --locked --no-deps -p usb4-rdma
 cargo publish --dry-run --workspace --locked --all-features --registry crates-io
+cargo package --workspace --locked --all-features --registry crates-io --no-verify
 
 python3 - <<'PY'
 import json
