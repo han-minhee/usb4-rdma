@@ -2,9 +2,22 @@
 
 The `usb4` libfabric (`FI_EP_RDM`) provider bridges Open MPI (`mtl/ofi`) host-memory point-to-point messaging, collectives, and manual-progress RMA over `usb4-rdma-ctl`.
 
-## Build and verify
+## Use the release provider
 
-Tested with [Libfabric 2.7.0](https://github.com/ofiwg/libfabric/releases/tag/v2.7.0) (qualification used 2.4.0) and [Open MPI 5.0.11](https://www.open-mpi.org/software/ompi/v5.0/) under the same prefix on all hosts:
+The [Linux bundle](RELEASE.md#install-the-linux-bundle) includes `libusb4-fi.so`.
+Install libfabric 2.7.0 or later and Open MPI with the OFI MTL on each host.
+After extracting the bundle, point libfabric at its `lib` directory.
+
+```sh
+export FI_PROVIDER_PATH="$PWD/usb4-rdma-linux-x86_64/lib" FI_PROVIDER=usb4
+fi_info -p usb4 -t FI_EP_RDM
+```
+
+## Build from source
+
+From a repository checkout, build the reference stack under the same prefix on
+each host. The build pins [libfabric 2.7.0](https://github.com/ofiwg/libfabric/releases/tag/v2.7.0)
+and [Open MPI 5.0.11](https://www.open-mpi.org/software/ompi/v5.0/).
 
 ```sh
 MPI_PREFIX="$HOME/.local/usb4-mpi"
@@ -18,7 +31,11 @@ export FI_PROVIDER_PATH="$PWD/target/release" FI_PROVIDER=usb4
 fi_info -p usb4 -t FI_EP_RDM
 ```
 
-Run the 4-rank correctness suite across two hosts (2 ranks/host):
+## Verify across two hosts
+
+With the [USB4 fabric running](QUICKSTART.md), run the correctness suite with
+two ranks per host. The source checkout and release bundle both include
+`benchmarks/mpi-qualify.c`.
 
 ```sh
 mpicc -O2 -std=c11 -Wall -Wextra -Werror benchmarks/mpi-qualify.c -o /tmp/mpi-qualify

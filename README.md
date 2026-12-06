@@ -2,7 +2,7 @@
 
 `usb4-rdma` turns direct Linux USB4/Thunderbolt cables (`USB4STREAM`) into a userspace RDMA fabric with one daemon per host (`usb4-rdma-ctl`), bonded multi-cable striping, and drop-in adapters for Rust, Open MPI, NCCL/RCCL, and `llama.cpp`.
 
-[Connect two hosts](docs/QUICKSTART.md) · [Benchmarks](benchmarks/README.md) · [Benchmark commands](docs/BENCHMARK.md) · [Release](docs/RELEASE.md)
+[Install and connect two hosts](docs/QUICKSTART.md) · [Rust SDK](crates/README.md) · [Benchmarks](benchmarks/README.md) · [Release](docs/RELEASE.md)
 
 ## What it provides
 
@@ -14,7 +14,7 @@
 | **NCCL / RCCL plugin** | Net v12 shared library (`librccl-net-usb4.so` / `libnccl-net-usb4.so`) plus turnkey vLLM & SGLang launchers for multi-node collectives ([ROCm guide](docs/ROCM.md), [vLLM adapter](adapters/vllm/README.md), [SGLang adapter](adapters/sglang/README.md)). |
 | **ggml-rpc adapter** | Transactional C byte stream (`libusb4_rpc.so`) and tuned launcher for distributed `llama.cpp` ([adapter guide](adapters/llama-rpc/README.md)). |
 
-[Rust crate guide](crates/README.md) · [Roadmap](docs/ROADMAP.md)
+[Roadmap](docs/ROADMAP.md)
 
 ## Host performance
 
