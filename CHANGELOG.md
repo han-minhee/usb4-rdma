@@ -4,8 +4,8 @@
 
 ### Highlights
 
-- The USB4STREAM daemon and Rust SDK support bonded links, tagged send and receive,
-  one-sided reads and writes, and shared `memfd` registration. The Linux daemon
+- The USB4STREAM daemon and `usb4-rdma` Rust SDK support bonded links, tagged
+  send and receive, one-sided reads and writes, and shared `memfd` registration. The Linux daemon
   supports `io_uring` and ConfigFS busy-poll backends. [Wire protocol](docs/PROTOCOL.md)
 - The Open MPI provider exposes `FI_EP_RDM` for host messaging, collectives,
   and manual-progress RMA with libfabric 2.7.0 or later. [MPI guide](docs/MPI.md)

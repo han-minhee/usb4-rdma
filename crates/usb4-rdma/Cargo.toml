@@ -1,0 +1,22 @@
+[package]
+name = "usb4-rdma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+description = "Rust SDK for tagged messaging and one-sided RDMA over USB4"
+documentation = "https://docs.rs/usb4-rdma"
+keywords = ["usb4", "thunderbolt", "rdma"]
+include = ["/src/", "/LICENSE"]
+
+[dependencies]
+usb4-rdma-core.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true
