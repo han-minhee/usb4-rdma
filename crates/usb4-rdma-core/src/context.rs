@@ -782,13 +782,18 @@ fn op_to_wc_opcode(kind: OpKind, recv_imm: bool) -> WcOpcode {
     }
 }
 
-/// Connection to a local `usb4-rdma-daemon`.
+/// Connection to a local daemon started with `usb4-rdma-ctl serve`.
 #[derive(Clone)]
 pub struct Context {
     pub(crate) inner: Arc<Mutex<ContextInner>>,
 }
 
 impl Context {
+    /// Connect to a daemon at the given Unix socket path.
+    ///
+    /// # Errors
+    /// Returns an error if the socket cannot be opened or the daemon rejects
+    /// the IPC handshake.
     pub fn open(socket: impl AsRef<Path>) -> Result<Self> {
         let client = Client::connect(socket.as_ref())?;
         let now = Instant::now();
@@ -814,6 +819,11 @@ impl Context {
         })
     }
 
+    /// Connect to the daemon at the path in `USB4_RDMA_SOCKET`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] if the variable is missing or contains
+    /// invalid Unicode, or propagates an error from [`Self::open`].
     pub fn open_default() -> Result<Self> {
         let path = std::env::var("USB4_RDMA_SOCKET")
             .map_err(|_| Error::Config("USB4_RDMA_SOCKET is not set".into()))?;
@@ -893,7 +903,7 @@ pub struct ProtectionDomain {
 }
 
 impl ProtectionDomain {
-    /// Allocate a shared-memory MR mapped into both the caller and `usb4-rdma-daemon`.
+    /// Allocate a shared-memory region mapped into both the caller and the daemon.
     /// Supports `LOCAL_READ`, `LOCAL_WRITE`, `REMOTE_READ`, and `REMOTE_WRITE`.
     pub fn alloc_mr(&self, len: usize, access: AccessFlags) -> Result<OwnedMr> {
         OwnedMr::allocate(self.inner.clone(), len, access)

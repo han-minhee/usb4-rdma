@@ -7,6 +7,7 @@ Read `README.md`, `docs/DEVELOPMENT.md`, `docs/PROTOCOL.md`, and `docs/MEMORY.md
 Follow `docs/RELEASE.md` for crates.io publication and Linux bundle verification.
 
 - Target Linux across the workspace, examples, and verification.
+- Expose the Rust client API through `crates/usb4-rdma` using explicit re-exports. Implementation crates keep their own interfaces. Keep the facade doctest, `crates/README.md`, and `llms.txt` current.
 - Keep protocol, memory-ownership, and RPC C header (`include/usb4_rpc.h`) documentation consistent with the implementation.
 - Keep steady-state data paths bounded with zero per-packet heap allocation.
 - Document every `unsafe` block's lifetime and synchronization invariants (`unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are denied workspace-wide).

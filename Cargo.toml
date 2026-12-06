@@ -5,6 +5,7 @@ members = [
     "crates/usb4-nccl-net",
     "crates/usb4-ofi-provider",
     "crates/usb4-proto",
+    "crates/usb4-rdma",
     "crates/usb4-rdma-core",
     "crates/usb4-rdma-ctl",
     "crates/usb4-sim",

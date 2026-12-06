@@ -953,6 +953,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb4-rdma"
+version = "0.1.0"
+dependencies = [
+ "usb4-rdma-core",
+]
+
+[[package]]
 name = "usb4-rdma-core"
 version = "0.1.0"
 dependencies = [
