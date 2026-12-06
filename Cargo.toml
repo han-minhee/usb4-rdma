@@ -19,6 +19,8 @@ rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/han-minhee/usb4-rdma"
 readme = "crates/README.md"
+keywords = ["usb4", "thunderbolt", "rdma", "nccl", "ofi"]
+categories = ["network-programming", "hardware-support"]
 
 [workspace.dependencies]
 usb4-gpu-staging = { path = "crates/usb4-gpu-staging", version = "0.1.0" }
