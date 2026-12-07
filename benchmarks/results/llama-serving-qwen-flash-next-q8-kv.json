@@ -2,9 +2,10 @@
   "llama_cpp_commit": "0a069810e605f3d5486bfea489164dba46647614",
   "llama_cpp_version": "1.1.1-dev, build 1",
   "tcp_source": "Unmodified ggml-org/llama.cpp",
-  "usb4_source": "Same upstream revision with the usb4-rdma d4d7249 transport adapter",
+  "usb4_source": "Same upstream revision with usb4-rdma Wave 7 RDMA_WRITE_WITH_IMM + BorrowedMr adapter and usb4_socket.hpp thread-handoff fix",
   "build": "Release, GNU 13.3.0, ROCm 10.1, gfx1151, GGML_RPC=ON, GGML_RPC_RDMA=OFF",
   "hardware": "AMD Ryzen AI Max+ 395 / Radeon 8060S",
+  "host_power_profile": "EPP=power, boost=0",
   "model": {
     "name": "Qwen3.8 Flash Next",
     "architecture": "qwen4exp",
@@ -58,145 +59,1922 @@
       }
     ]
   },
-  "server": {
-    "gpus": 2,
-    "gpu_layers": 999,
-    "total_context": 32768,
-    "slots": 1,
-    "batch": 2048,
-    "microbatch": 256,
-    "threads": 8,
-    "batch_threads": 8,
-    "flash_attention": true,
-    "kv_type": "q8_0",
-    "cache_ram": 0,
-    "context_checkpoints": 0,
-    "rpc_layer_split": [
-      1,
-      1
-    ],
-    "bootstrap_transport": "TCP",
-    "payload_transports": [
-      "10 GbE TCP",
-      "USB4STREAM"
-    ]
-  },
-  "runtime": {
-    "rpc": {
-      "model_buffers_mib": {
-        "ROCm0": 26801.44,
-        "ROCm_Host": 28110.09,
-        "remote ROCm GPU": 28448.5
-      },
-      "head_paging_during_timed_session": {
-        "pswpin": 26,
-        "pswpout": 0,
-        "oom_kill": 0
-      }
-    },
-    "usb4": {
-      "model_buffers_mib": {
-        "ROCm0": 26801.44,
-        "ROCm_Host": 28110.09,
-        "remote ROCm GPU": 28448.5
-      },
-      "head_paging_during_timed_session": {
-        "pswpin": 138,
-        "pswpout": 6,
-        "oom_kill": 0
-      }
-    }
-  },
   "usb4_fabric": {
-    "usb4_rdma_commit": "d4d724910b6b588fa7345aeb561357908cdf50e9",
-    "rpc_plugin_sha256": "937bd638e686e26ee00e14b97f797c06ae86e1cd0b74005c8868b09d6a168842",
-    "config": "two 40 Gbit/s USB4 cables, two streams per cable, USB4 busy polling, queue depth 128",
-    "per_stream_payload_delta_by_node": {
+    "config": "two 40 Gbit/s USB4 Gen3x2 cables, two streams per cable, usb4-busy-poll, queue_depth=128, pin_cores=true",
+    "suite1_per_stream_payload_delta_by_node": {
       "model_load": [
         [
           {
-            "submitted_payload_bytes": 7468398535,
-            "received_payload_bytes": 133709
+            "submitted_payload_bytes": 7467701918,
+            "received_payload_bytes": 131256
           },
           {
-            "submitted_payload_bytes": 7458868245,
-            "received_payload_bytes": 66054
+            "submitted_payload_bytes": 7459217940,
+            "received_payload_bytes": 74989
           },
           {
-            "submitted_payload_bytes": 7460789900,
-            "received_payload_bytes": 131554
+            "submitted_payload_bytes": 7460774102,
+            "received_payload_bytes": 131268
           },
           {
-            "submitted_payload_bytes": 7458867153,
-            "received_payload_bytes": 14995
+            "submitted_payload_bytes": 7459230513,
+            "received_payload_bytes": 9439
           }
         ],
         [
           {
-            "submitted_payload_bytes": 133709,
-            "received_payload_bytes": 7468398535
+            "submitted_payload_bytes": 131256,
+            "received_payload_bytes": 7467701918
           },
           {
-            "submitted_payload_bytes": 66054,
-            "received_payload_bytes": 7458868245
+            "submitted_payload_bytes": 74989,
+            "received_payload_bytes": 7459217940
           },
           {
-            "submitted_payload_bytes": 131554,
-            "received_payload_bytes": 7460789900
+            "submitted_payload_bytes": 131268,
+            "received_payload_bytes": 7460774102
           },
           {
-            "submitted_payload_bytes": 14995,
-            "received_payload_bytes": 7458867153
+            "submitted_payload_bytes": 9439,
+            "received_payload_bytes": 7459230513
           }
         ]
       ],
       "serving": [
         [
           {
-            "submitted_payload_bytes": 1125681214,
-            "received_payload_bytes": 2591576194
+            "submitted_payload_bytes": 996802281,
+            "received_payload_bytes": 2591555608
           },
           {
-            "submitted_payload_bytes": 1069467462,
-            "received_payload_bytes": 2558525440
+            "submitted_payload_bytes": 994498943,
+            "received_payload_bytes": 2558525554
           },
           {
-            "submitted_payload_bytes": 1080233636,
-            "received_payload_bytes": 2566791040
+            "submitted_payload_bytes": 991516648,
+            "received_payload_bytes": 2566791083
           },
           {
-            "submitted_payload_bytes": 1060462442,
-            "received_payload_bytes": 2558525440
+            "submitted_payload_bytes": 994471296,
+            "received_payload_bytes": 2558535755
           }
         ],
         [
           {
-            "submitted_payload_bytes": 2591576194,
-            "received_payload_bytes": 1125681214
+            "submitted_payload_bytes": 2591555608,
+            "received_payload_bytes": 996802281
           },
           {
-            "submitted_payload_bytes": 2558525440,
-            "received_payload_bytes": 1069467462
+            "submitted_payload_bytes": 2558525554,
+            "received_payload_bytes": 994498943
           },
           {
-            "submitted_payload_bytes": 2566791040,
-            "received_payload_bytes": 1080233636
+            "submitted_payload_bytes": 2566791083,
+            "received_payload_bytes": 991516648
           },
           {
-            "submitted_payload_bytes": 2558525440,
-            "received_payload_bytes": 1060462442
+            "submitted_payload_bytes": 2558535755,
+            "received_payload_bytes": 994471296
+          }
+        ]
+      ]
+    },
+    "suite2_per_stream_payload_delta_by_node": {
+      "model_load": [
+        [
+          {
+            "submitted_payload_bytes": 7467635544,
+            "received_payload_bytes": 138595
+          },
+          {
+            "submitted_payload_bytes": 7459263742,
+            "received_payload_bytes": 67808
+          },
+          {
+            "submitted_payload_bytes": 7460818705,
+            "received_payload_bytes": 138473
+          },
+          {
+            "submitted_payload_bytes": 7459268659,
+            "received_payload_bytes": 2265
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 138595,
+            "received_payload_bytes": 7467635544
+          },
+          {
+            "submitted_payload_bytes": 67808,
+            "received_payload_bytes": 7459263742
+          },
+          {
+            "submitted_payload_bytes": 138473,
+            "received_payload_bytes": 7460818705
+          },
+          {
+            "submitted_payload_bytes": 2265,
+            "received_payload_bytes": 7459268659
+          }
+        ]
+      ],
+      "serving": [
+        [
+          {
+            "submitted_payload_bytes": 465936589,
+            "received_payload_bytes": 1325842559
+          },
+          {
+            "submitted_payload_bytes": 395816958,
+            "received_payload_bytes": 1241899379
+          },
+          {
+            "submitted_payload_bytes": 415551643,
+            "received_payload_bytes": 1279308016
+          },
+          {
+            "submitted_payload_bytes": 391229954,
+            "received_payload_bytes": 1240884011
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 1325842559,
+            "received_payload_bytes": 465936589
+          },
+          {
+            "submitted_payload_bytes": 1241899379,
+            "received_payload_bytes": 395816958
+          },
+          {
+            "submitted_payload_bytes": 1279308016,
+            "received_payload_bytes": 415551643
+          },
+          {
+            "submitted_payload_bytes": 1240884011,
+            "received_payload_bytes": 391229954
           }
         ]
       ]
     }
   },
-  "client": {
-    "benchmark": "benchmarks/llama-serving.py",
-    "seed": 20261205,
-    "output_tokens": 64,
-    "warmup_bursts_per_cell": 1,
-    "measured_bursts_per_cell": 3,
-    "temperature": 0
+  "cold_model_load": {
+    "suite1_cold": {
+      "stock_tcp_health_s": 119.527,
+      "usb4_health_s": 53.472,
+      "stock_tcp_rpc_tensor_transfer_s": 109.512,
+      "usb4_rpc_tensor_transfer_s": 43.355,
+      "rpc_model_transfer_bytes": 29846924473
+    },
+    "suite2_warm_host_cache": {
+      "stock_tcp_health_s": 62.672,
+      "usb4_health_s": 63.437,
+      "stock_tcp_rpc_tensor_transfer_s": 52.504,
+      "usb4_rpc_tensor_transfer_s": 52.181,
+      "rpc_model_transfer_bytes": 29846986650
+    }
+  },
+  "suite1_32k_single_slot": {
+    "server": {
+      "gpus": 2,
+      "gpu_layers": 999,
+      "total_context": 32768,
+      "slots": 1,
+      "batch": 2048,
+      "microbatch": 512,
+      "threads": 8,
+      "batch_threads": 8,
+      "flash_attention": true,
+      "kv_type": "q8_0",
+      "cache_ram": 0,
+      "context_checkpoints": 0,
+      "rpc_layer_split": [
+        1,
+        1
+      ],
+      "bootstrap_transport": "TCP",
+      "payload_transports": [
+        "10 GbE TCP",
+        "USB4STREAM"
+      ]
+    },
+    "results": [
+      {
+        "prompt_tokens": 512,
+        "concurrency": 1,
+        "matching_output_token_sequences": 3,
+        "compared_requests": 3,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 1.274748,
+            "prefill_tok_s": 402.010682,
+            "decode_tok_s": 20.684717,
+            "aggregate_tok_s": 14.817283
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 14.817282708704983,
+              "requests": [
+                {
+                  "ttft_s": 1.282720748000429,
+                  "elapsed_s": 4.318907621998733,
+                  "prefill_tok_s": 399.55892440610484,
+                  "decode_tok_s": 20.75051653964386,
+                  "streamed_tokens": 64,
+                  "output_sha256": "ac8ad3123d8aa97e60df311218ad33537eba19b87c5f5ab41b566400b0955ebf"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 14.801211514681865,
+              "requests": [
+                {
+                  "ttft_s": 1.2747479579993524,
+                  "elapsed_s": 4.323670613999639,
+                  "prefill_tok_s": 402.0106815494371,
+                  "decode_tok_s": 20.66453198771149,
+                  "streamed_tokens": 64,
+                  "output_sha256": "1c2750e9138b77170291216811b85d69fae49c656d4c52f58835119483ad5456"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 14.854399199471837,
+              "requests": [
+                {
+                  "ttft_s": 1.2622844689994963,
+                  "elapsed_s": 4.308155759999863,
+                  "prefill_tok_s": 406.02470882397955,
+                  "decode_tok_s": 20.68471665385637,
+                  "streamed_tokens": 64,
+                  "output_sha256": "97f9074ab3211903ffb6d9133009d79c255a7dd7c2ea51a63ed013265943b7eb"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 1.230075,
+            "prefill_tok_s": 416.697186,
+            "decode_tok_s": 21.113011,
+            "aggregate_tok_s": 15.185006
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 15.146088907392464,
+              "requests": [
+                {
+                  "ttft_s": 1.241418645999147,
+                  "elapsed_s": 4.225139971000317,
+                  "prefill_tok_s": 412.9578428114686,
+                  "decode_tok_s": 21.116797004230396,
+                  "streamed_tokens": 64,
+                  "output_sha256": "ac8ad3123d8aa97e60df311218ad33537eba19b87c5f5ab41b566400b0955ebf"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 15.185005685147303,
+              "requests": [
+                {
+                  "ttft_s": 1.230074589000651,
+                  "elapsed_s": 4.2143123090008885,
+                  "prefill_tok_s": 416.6971864801296,
+                  "decode_tok_s": 21.11301090972948,
+                  "streamed_tokens": 64,
+                  "output_sha256": "1c2750e9138b77170291216811b85d69fae49c656d4c52f58835119483ad5456"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 15.217921234852819,
+              "requests": [
+                {
+                  "ttft_s": 1.2177587740006857,
+                  "elapsed_s": 4.205203077000988,
+                  "prefill_tok_s": 420.9508556319442,
+                  "decode_tok_s": 21.090118074532477,
+                  "streamed_tokens": 64,
+                  "output_sha256": "97f9074ab3211903ffb6d9133009d79c255a7dd7c2ea51a63ed013265943b7eb"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "prompt_tokens": 30720,
+        "concurrency": 1,
+        "matching_output_token_sequences": 3,
+        "compared_requests": 3,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 55.613884,
+            "prefill_tok_s": 552.47504,
+            "decode_tok_s": 17.483352,
+            "aggregate_tok_s": 1.080671
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 1.0806180827795149,
+              "requests": [
+                {
+                  "ttft_s": 55.614299201000904,
+                  "elapsed_s": 59.22362585200062,
+                  "prefill_tok_s": 552.4683230813173,
+                  "decode_tok_s": 17.471022368177668,
+                  "streamed_tokens": 64,
+                  "output_sha256": "0599d49fe96372333097f4af79051651d77343ebbd296948664c894ff5bb5143"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 1.0806707409083998,
+              "requests": [
+                {
+                  "ttft_s": 55.61388436299967,
+                  "elapsed_s": 59.22075425899857,
+                  "prefill_tok_s": 552.4750396201216,
+                  "decode_tok_s": 17.483351963741192,
+                  "streamed_tokens": 64,
+                  "output_sha256": "0bc0633515c69171ef09b837eddd31ef423642f647f3facf5d4bbd751fc54394"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 1.0814511224721204,
+              "requests": [
+                {
+                  "ttft_s": 55.5726399690011,
+                  "elapsed_s": 59.17807098200137,
+                  "prefill_tok_s": 552.8897841031985,
+                  "decode_tok_s": 17.49117667310046,
+                  "streamed_tokens": 64,
+                  "output_sha256": "efffcb081e75f1f7cf9b8d513fe62d9c2d2e577b02b0ca9594df2370568d83f1"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 52.97578,
+            "prefill_tok_s": 579.998875,
+            "decode_tok_s": 17.745099,
+            "aggregate_tok_s": 1.132112
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 1.1339553867922132,
+              "requests": [
+                {
+                  "ttft_s": 52.88494560599975,
+                  "elapsed_s": 56.43768806099979,
+                  "prefill_tok_s": 580.956484714008,
+                  "decode_tok_s": 17.746188935504716,
+                  "streamed_tokens": 64,
+                  "output_sha256": "0599d49fe96372333097f4af79051651d77343ebbd296948664c894ff5bb5143"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 1.1321120538298286,
+              "requests": [
+                {
+                  "ttft_s": 52.97578006600088,
+                  "elapsed_s": 56.53024664199984,
+                  "prefill_tok_s": 579.9988747417664,
+                  "decode_tok_s": 17.744649424876194,
+                  "streamed_tokens": 64,
+                  "output_sha256": "0bc0633515c69171ef09b837eddd31ef423642f647f3facf5d4bbd751fc54394"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 1.1311503715515392,
+              "requests": [
+                {
+                  "ttft_s": 53.02381803000026,
+                  "elapsed_s": 56.57757817899983,
+                  "prefill_tok_s": 579.472011586724,
+                  "decode_tok_s": 17.745099254255162,
+                  "streamed_tokens": 64,
+                  "output_sha256": "efffcb081e75f1f7cf9b8d513fe62d9c2d2e577b02b0ca9594df2370568d83f1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "suite2_batched_high_concurrency": {
+    "server": {
+      "gpus": 2,
+      "gpu_layers": 999,
+      "total_context": 16384,
+      "slots": 8,
+      "batch": 4096,
+      "microbatch": 1024,
+      "threads": 8,
+      "batch_threads": 8,
+      "flash_attention": true,
+      "kv_type": "q8_0",
+      "cache_ram": 0,
+      "context_checkpoints": 0,
+      "rpc_layer_split": [
+        1,
+        1
+      ],
+      "bootstrap_transport": "TCP",
+      "payload_transports": [
+        "10 GbE TCP",
+        "USB4STREAM"
+      ]
+    },
+    "results": [
+      {
+        "prompt_tokens": 128,
+        "concurrency": 1,
+        "matching_output_token_sequences": 3,
+        "compared_requests": 3,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 0.493423,
+            "prefill_tok_s": 259.865236,
+            "decode_tok_s": 20.602111,
+            "aggregate_tok_s": 18.005941
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 18.00594132874363,
+              "requests": [
+                {
+                  "ttft_s": 0.4889099130014074,
+                  "elapsed_s": 3.554037599998992,
+                  "prefill_tok_s": 262.408003444105,
+                  "decode_tok_s": 20.55495775793046,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6e94d1ea8e8db83f5502a8cf00eff368ab49a3c0afbc0636193334cae04742d7"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 18.01841086706506,
+              "requests": [
+                {
+                  "ttft_s": 0.49342251000052784,
+                  "elapsed_s": 3.551642598999024,
+                  "prefill_tok_s": 259.86523551302065,
+                  "decode_tok_s": 20.602111422104887,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e6eb10bccb9e57729097a120fa15fcaee384a0236a2fea096298f324d40ead7d"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 17.957710656526785,
+              "requests": [
+                {
+                  "ttft_s": 0.5056333899992751,
+                  "elapsed_s": 3.5636228020011913,
+                  "prefill_tok_s": 253.57681990895006,
+                  "decode_tok_s": 20.603573509952835,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3cc80ee15671b96d99807e3c3d81f1c17fd3d286e29b9c109782d67f4bd2f95b"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 0.483779,
+            "prefill_tok_s": 265.476447,
+            "decode_tok_s": 21.104814,
+            "aggregate_tok_s": 18.421556
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 18.49771614537207,
+              "requests": [
+                {
+                  "ttft_s": 0.47614665500077535,
+                  "elapsed_s": 3.4594966670010763,
+                  "prefill_tok_s": 269.7695788433208,
+                  "decode_tok_s": 21.119062233183275,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6e94d1ea8e8db83f5502a8cf00eff368ab49a3c0afbc0636193334cae04742d7"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 18.372478683750657,
+              "requests": [
+                {
+                  "ttft_s": 0.48377932499897724,
+                  "elapsed_s": 3.483128024998223,
+                  "prefill_tok_s": 265.47644726144455,
+                  "decode_tok_s": 21.00539838738556,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e6eb10bccb9e57729097a120fa15fcaee384a0236a2fea096298f324d40ead7d"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 18.421555944539264,
+              "requests": [
+                {
+                  "ttft_s": 0.48864205199970456,
+                  "elapsed_s": 3.4738507920010306,
+                  "prefill_tok_s": 262.48333845996103,
+                  "decode_tok_s": 21.10481353897238,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3cc80ee15671b96d99807e3c3d81f1c17fd3d286e29b9c109782d67f4bd2f95b"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "prompt_tokens": 128,
+        "concurrency": 4,
+        "matching_output_token_sequences": 6,
+        "compared_requests": 12,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 1.069503,
+            "prefill_tok_s": 140.881769,
+            "decode_tok_s": 12.126851,
+            "aggregate_tok_s": 40.679436
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 40.70378822060119,
+              "requests": [
+                {
+                  "ttft_s": 0.7458030089983367,
+                  "elapsed_s": 6.206608255997708,
+                  "prefill_tok_s": 172.0101808525792,
+                  "decode_tok_s": 11.537333161921527,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b51ac6de7633932d92754ed3cbb54e0c936cb774ea38923f90480f77a0959a89"
+                },
+                {
+                  "ttft_s": 1.562247171998024,
+                  "elapsed_s": 6.288496457997098,
+                  "prefill_tok_s": 156.7737913414325,
+                  "decode_tok_s": 13.330210255502045,
+                  "streamed_tokens": 64,
+                  "output_sha256": "41993636cfac1155bdad49ec50c07c95888c1110ea0a2f07bcef72d1226c5f16"
+                },
+                {
+                  "ttft_s": 1.5613766019996547,
+                  "elapsed_s": 6.287919559999864,
+                  "prefill_tok_s": 156.88370137677705,
+                  "decode_tok_s": 13.329637708910333,
+                  "streamed_tokens": 64,
+                  "output_sha256": "79f728ab97b92a52c340ec6101a57e3b912954698d073e9174ab6a5b21eff236"
+                },
+                {
+                  "ttft_s": 0.7446479219979665,
+                  "elapsed_s": 6.205994631000067,
+                  "prefill_tok_s": 172.21846989271327,
+                  "decode_tok_s": 11.536207118499004,
+                  "streamed_tokens": 64,
+                  "output_sha256": "4da3b96f314391fab9cf729b04686ced5b28edb335a9571c3e2049654be988a5"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 40.319846861982214,
+              "requests": [
+                {
+                  "ttft_s": 1.069705010002508,
+                  "elapsed_s": 6.277220577001572,
+                  "prefill_tok_s": 119.78760160889722,
+                  "decode_tok_s": 12.09846073012482,
+                  "streamed_tokens": 64,
+                  "output_sha256": "96de0e8b0e08577cc52d9ccea8a27409c31eda5a2b5d712e19f21ccc5b7c201c"
+                },
+                {
+                  "ttft_s": 1.0693002520019945,
+                  "elapsed_s": 6.276903711001069,
+                  "prefill_tok_s": 119.84199581863786,
+                  "decode_tok_s": 12.098212133892257,
+                  "streamed_tokens": 64,
+                  "output_sha256": "9e62b9b0a83adb47d2dea166a8bd58c180bb1d135637f1df7b75a02444ec0bec"
+                },
+                {
+                  "ttft_s": 1.0701708720007446,
+                  "elapsed_s": 6.27744182600145,
+                  "prefill_tok_s": 119.73068079987577,
+                  "decode_tok_s": 12.098809246716613,
+                  "streamed_tokens": 64,
+                  "output_sha256": "39b60b46743afd72b3524676b26b6c9bedee5c68cff3f2010078fc367eeaaf2a"
+                },
+                {
+                  "ttft_s": 1.6633482370016281,
+                  "elapsed_s": 6.348730068002624,
+                  "prefill_tok_s": 215.98636586065504,
+                  "decode_tok_s": 13.44715747368466,
+                  "streamed_tokens": 64,
+                  "output_sha256": "31ba6d08184daabc33a84da8829db2f4ba9ce71c585aac91337b3c620408a245"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 40.67943552780141,
+              "requests": [
+                {
+                  "ttft_s": 1.0252262860012706,
+                  "elapsed_s": 6.220519902999513,
+                  "prefill_tok_s": 124.98974693482174,
+                  "decode_tok_s": 12.126898172360951,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3c70472e63fe961cbdf7391ef86a0fd887e3525fbec2f5083143897d91ebb1b3"
+                },
+                {
+                  "ttft_s": 1.0261495340018882,
+                  "elapsed_s": 6.221542264000163,
+                  "prefill_tok_s": 124.92728841416519,
+                  "decode_tok_s": 12.126804800597792,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e511092dc5cb4deddf64a174a0dff26b90f8a974a297457f33f08adc61d3b02d"
+                },
+                {
+                  "ttft_s": 1.0263376710026932,
+                  "elapsed_s": 6.2216611730000295,
+                  "prefill_tok_s": 124.87500304870612,
+                  "decode_tok_s": 12.126989211214422,
+                  "streamed_tokens": 64,
+                  "output_sha256": "d10cdb74b8a5f26de5b740524ca1e5632eec2d4733872a3d86df01d16977d365"
+                },
+                {
+                  "ttft_s": 1.579099378999672,
+                  "elapsed_s": 6.292346490001364,
+                  "prefill_tok_s": 231.6972730317045,
+                  "decode_tok_s": 13.367664891737828,
+                  "streamed_tokens": 64,
+                  "output_sha256": "52b963290f13fe521d763fa2849a96f2a763e31b549793bbdec9079800353fc5"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 1.274702,
+            "prefill_tok_s": 122.669169,
+            "decode_tok_s": 13.619594,
+            "aggregate_tok_s": 41.952743
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 43.60492595147401,
+              "requests": [
+                {
+                  "ttft_s": 1.2745588539983146,
+                  "elapsed_s": 5.8696562009990885,
+                  "prefill_tok_s": 100.54593299556184,
+                  "decode_tok_s": 13.710913016226757,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b51ac6de7633932d92754ed3cbb54e0c936cb774ea38923f90480f77a0959a89"
+                },
+                {
+                  "ttft_s": 1.2748445029992581,
+                  "elapsed_s": 5.869964842999252,
+                  "prefill_tok_s": 100.51900790880413,
+                  "decode_tok_s": 13.710871240990544,
+                  "streamed_tokens": 64,
+                  "output_sha256": "7d87fd0b626753f87b6913a12d4a94ee1b708d4badeae9718f412e6748d30ebb"
+                },
+                {
+                  "ttft_s": 1.2752315289999387,
+                  "elapsed_s": 5.870193725999343,
+                  "prefill_tok_s": 100.49580547780653,
+                  "decode_tok_s": 13.711148752688091,
+                  "streamed_tokens": 64,
+                  "output_sha256": "906b8b7f7bb34851a914b589530253bb0a95bb3f6b7d2a65c9a3fabc816a21d7"
+                },
+                {
+                  "ttft_s": 1.2744797779996588,
+                  "elapsed_s": 5.869509119000213,
+                  "prefill_tok_s": 100.57453201413071,
+                  "decode_tok_s": 13.710602691978906,
+                  "streamed_tokens": 64,
+                  "output_sha256": "4da3b96f314391fab9cf729b04686ced5b28edb335a9571c3e2049654be988a5"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 41.95274346910354,
+              "requests": [
+                {
+                  "ttft_s": 0.9961216629999399,
+                  "elapsed_s": 6.03566556000078,
+                  "prefill_tok_s": 128.6344249840212,
+                  "decode_tok_s": 12.501582541599511,
+                  "streamed_tokens": 64,
+                  "output_sha256": "96de0e8b0e08577cc52d9ccea8a27409c31eda5a2b5d712e19f21ccc5b7c201c"
+                },
+                {
+                  "ttft_s": 0.9956501409997145,
+                  "elapsed_s": 6.035177067000404,
+                  "prefill_tok_s": 128.68848338611573,
+                  "decode_tok_s": 12.501545329908836,
+                  "streamed_tokens": 64,
+                  "output_sha256": "9e62b9b0a83adb47d2dea166a8bd58c180bb1d135637f1df7b75a02444ec0bec"
+                },
+                {
+                  "ttft_s": 1.5341313460012316,
+                  "elapsed_s": 6.101653257999715,
+                  "prefill_tok_s": 238.17631373774927,
+                  "decode_tok_s": 13.793967175612968,
+                  "streamed_tokens": 64,
+                  "output_sha256": "1cbff50fcc909e3583b1d392a0df8ce87cea1a001722cfb924fea74e81c2199a"
+                },
+                {
+                  "ttft_s": 0.9963641020003706,
+                  "elapsed_s": 6.036308810000264,
+                  "prefill_tok_s": 128.59539668665923,
+                  "decode_tok_s": 12.501451061283898,
+                  "streamed_tokens": 64,
+                  "output_sha256": "803f958f7a6962b4ce4ed2f904ce460cfcc34e8d3a72cf29007efdffd963dd97"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 41.715927942715076,
+              "requests": [
+                {
+                  "ttft_s": 1.5091585859991028,
+                  "elapsed_s": 6.135289384999851,
+                  "prefill_tok_s": 122.68774339858469,
+                  "decode_tok_s": 13.619230526445952,
+                  "streamed_tokens": 64,
+                  "output_sha256": "28b147a1f3df7917de6bfd4b9b0718fed71f107542642bd61d0a7e715ce5b541"
+                },
+                {
+                  "ttft_s": 0.4658019880007487,
+                  "elapsed_s": 6.050673735000601,
+                  "prefill_tok_s": 275.54080264174746,
+                  "decode_tok_s": 11.280748096239464,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e511092dc5cb4deddf64a174a0dff26b90f8a974a297457f33f08adc61d3b02d"
+                },
+                {
+                  "ttft_s": 1.5104189779995068,
+                  "elapsed_s": 6.136122616999273,
+                  "prefill_tok_s": 122.65059432836821,
+                  "decode_tok_s": 13.619454287923046,
+                  "streamed_tokens": 63,
+                  "output_sha256": "29e8cf1f0aef32af09a97947d48661c9afe6240dd6bfcca7c24237927cfe143e"
+                },
+                {
+                  "ttft_s": 1.5101959650000936,
+                  "elapsed_s": 6.135958271999698,
+                  "prefill_tok_s": 122.59937493474936,
+                  "decode_tok_s": 13.619734000109391,
+                  "streamed_tokens": 64,
+                  "output_sha256": "52b963290f13fe521d763fa2849a96f2a763e31b549793bbdec9079800353fc5"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "prompt_tokens": 128,
+        "concurrency": 8,
+        "matching_output_token_sequences": 15,
+        "compared_requests": 24,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 1.722204,
+            "prefill_tok_s": 81.020306,
+            "decode_tok_s": 6.399122,
+            "aggregate_tok_s": 43.663739
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 43.663739496086045,
+              "requests": [
+                {
+                  "ttft_s": 1.7193968049978139,
+                  "elapsed_s": 11.6389581609983,
+                  "prefill_tok_s": 74.52810029619097,
+                  "decode_tok_s": 6.3513327414832155,
+                  "streamed_tokens": 64,
+                  "output_sha256": "7039b4b4f8b74f7f6090c1e591cd2d5f5f670d03891b6bbcdd171ba1ea6e883b"
+                },
+                {
+                  "ttft_s": 2.588189873000374,
+                  "elapsed_s": 11.724172005000582,
+                  "prefill_tok_s": 147.87857782398981,
+                  "decode_tok_s": 6.8960051770390605,
+                  "streamed_tokens": 64,
+                  "output_sha256": "348a12f2e70833f7a62d03e636a7ea19d16d6f1d702b8633678038cc14bfa1e7"
+                },
+                {
+                  "ttft_s": 1.7222265999989759,
+                  "elapsed_s": 11.641862864002178,
+                  "prefill_tok_s": 74.41886425185204,
+                  "decode_tok_s": 6.351250783068896,
+                  "streamed_tokens": 64,
+                  "output_sha256": "d405310d8b60a10fe34b3e51c1136f3f53ed37a6dae22acb5a3f9d94ada273e9"
+                },
+                {
+                  "ttft_s": 1.7200124940027308,
+                  "elapsed_s": 11.639098511001066,
+                  "prefill_tok_s": 74.49270757131076,
+                  "decode_tok_s": 6.351514594268272,
+                  "streamed_tokens": 64,
+                  "output_sha256": "70787a3ebb890c79ec75b5223878114c83831a84e94ffe0e5ac5561a90d3c68d"
+                },
+                {
+                  "ttft_s": 2.5876280129996303,
+                  "elapsed_s": 11.723807730999397,
+                  "prefill_tok_s": 147.97431258417484,
+                  "decode_tok_s": 6.895857986481711,
+                  "streamed_tokens": 64,
+                  "output_sha256": "09ddd8ab89cfafaf4a2360409c4c680b36fb1fc5e669d154a74fc5d3962c0726"
+                },
+                {
+                  "ttft_s": 1.7221813459982513,
+                  "elapsed_s": 11.641672171997925,
+                  "prefill_tok_s": 74.39896678434879,
+                  "decode_tok_s": 6.351276394846151,
+                  "streamed_tokens": 64,
+                  "output_sha256": "acfa2d573e512d2491131765c181ae5ff296b53ae3552ee95a67943d748ef04a"
+                },
+                {
+                  "ttft_s": 1.7208939960000862,
+                  "elapsed_s": 11.640652065001632,
+                  "prefill_tok_s": 74.46761473248674,
+                  "decode_tok_s": 6.35105870132342,
+                  "streamed_tokens": 63,
+                  "output_sha256": "1ea613deafa9a0ac011fb69021d4c01edfa66cb6da8b58f93363caf284d26f32"
+                },
+                {
+                  "ttft_s": 1.7219800550010405,
+                  "elapsed_s": 11.641689874999429,
+                  "prefill_tok_s": 74.44149974032712,
+                  "decode_tok_s": 6.351202761543286,
+                  "streamed_tokens": 64,
+                  "output_sha256": "92f6aa9da5a68102c2e60c026f37a980afe8f9d2b18cf1d9aada62c1ebe77907"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 44.74620724173377,
+              "requests": [
+                {
+                  "ttft_s": 2.5369433979976748,
+                  "elapsed_s": 11.440839316001075,
+                  "prefill_tok_s": 119.43150603129106,
+                  "decode_tok_s": 7.075835661807402,
+                  "streamed_tokens": 64,
+                  "output_sha256": "51e8847fe4b1cb59460ccbab332da21a22d91e3eefdfa7192fae018f678b683b"
+                },
+                {
+                  "ttft_s": 2.5383007489981537,
+                  "elapsed_s": 11.440692022999428,
+                  "prefill_tok_s": 119.2383649439207,
+                  "decode_tok_s": 7.0769563965126565,
+                  "streamed_tokens": 64,
+                  "output_sha256": "58320399ae52ac987a1e1c93f79e708b2a902cce232a90188b116b354cad3c6f"
+                },
+                {
+                  "ttft_s": 1.4635388440001407,
+                  "elapsed_s": 11.309449627999129,
+                  "prefill_tok_s": 87.57298318735556,
+                  "decode_tok_s": 6.39880393150639,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2eefb26e7ba3c419769da4da7e3e4cc07fa3a23de1f07a89520b47ed8985995e"
+                },
+                {
+                  "ttft_s": 1.4623320509999758,
+                  "elapsed_s": 11.308015154001623,
+                  "prefill_tok_s": 87.65658342030511,
+                  "decode_tok_s": 6.398954715511614,
+                  "streamed_tokens": 64,
+                  "output_sha256": "63ba5ce51f3265ca3c935a1571b7bf5ad08d212ad26aac111ad094db0dd910b9"
+                },
+                {
+                  "ttft_s": 1.4627868220013625,
+                  "elapsed_s": 11.307954932999564,
+                  "prefill_tok_s": 87.60816699759283,
+                  "decode_tok_s": 6.3992641049430565,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6f08b52a62127c9ac7c9d0422f44a2895040c5c15b3af4b6e51db220f76fb147"
+                },
+                {
+                  "ttft_s": 1.463965091999853,
+                  "elapsed_s": 11.309676967997802,
+                  "prefill_tok_s": 87.5434554085783,
+                  "decode_tok_s": 6.398875423036764,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e6eb10bccb9e57729097a120fa15fcaee384a0236a2fea096298f324d40ead7d"
+                },
+                {
+                  "ttft_s": 1.4641582100011874,
+                  "elapsed_s": 11.309759490999568,
+                  "prefill_tok_s": 87.5125115543863,
+                  "decode_tok_s": 6.39898071347213,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6f8346c5a5e55687b0d5fa5b07806163fa3f87a0a22430aaf750733ad6af0985"
+                },
+                {
+                  "ttft_s": 2.535701691002032,
+                  "elapsed_s": 11.439646099002857,
+                  "prefill_tok_s": 119.48602340245785,
+                  "decode_tok_s": 7.075723607859803,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2b052a3769244283e111986b3fd391327b93433fa94e67e6286c422ab963a876"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 42.86365600642003,
+              "requests": [
+                {
+                  "ttft_s": 2.736076298999251,
+                  "elapsed_s": 11.942079798998748,
+                  "prefill_tok_s": 64.47885219583235,
+                  "decode_tok_s": 6.843536974543998,
+                  "streamed_tokens": 64,
+                  "output_sha256": "679722f32b523a00a30a1a4ef5586b5b7402195ab1472b9822ad4016b15d7107"
+                },
+                {
+                  "ttft_s": 2.7364092149982753,
+                  "elapsed_s": 11.94233578299827,
+                  "prefill_tok_s": 64.4618368299683,
+                  "decode_tok_s": 6.843555559514438,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cda05e6d4a3a16857df377ac4527c21963f6e1f0e803f486396ccda89224ed4a"
+                },
+                {
+                  "ttft_s": 0.7493624639973859,
+                  "elapsed_s": 11.757004043996858,
+                  "prefill_tok_s": 171.15457129791326,
+                  "decode_tok_s": 5.723466101999796,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2c18540543df8583fef61355defa623890cbbf9109fded2002dae9846116c6aa"
+                },
+                {
+                  "ttft_s": 2.7366445410007145,
+                  "elapsed_s": 11.942599420999613,
+                  "prefill_tok_s": 64.44570650619686,
+                  "decode_tok_s": 6.84363138723993,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cff48105859a502e28e0cd84775d20e3177cd40f82f65b6c2812fe172f51d2a2"
+                },
+                {
+                  "ttft_s": 2.734961015998124,
+                  "elapsed_s": 11.940987107998808,
+                  "prefill_tok_s": 64.49360178123267,
+                  "decode_tok_s": 6.8436239530749,
+                  "streamed_tokens": 64,
+                  "output_sha256": "044e10a04b4f30dce94ab489a57c89c22d7879450072535fbad72fc8f380cfa7"
+                },
+                {
+                  "ttft_s": 2.73697079500198,
+                  "elapsed_s": 11.942868999998609,
+                  "prefill_tok_s": 64.43062206255509,
+                  "decode_tok_s": 6.843670045158446,
+                  "streamed_tokens": 64,
+                  "output_sha256": "dac2b58deb0348badc24f717bcc5a40f9a19b6b4b3f2f1691ebd1f7fdd31a791"
+                },
+                {
+                  "ttft_s": 0.7501830020009947,
+                  "elapsed_s": 11.757375851000688,
+                  "prefill_tok_s": 170.9721368845671,
+                  "decode_tok_s": 5.723678257327126,
+                  "streamed_tokens": 64,
+                  "output_sha256": "fecf32457cf163631c1d1f432e7315decf89b9f7ccf64a339404dd7581198e32"
+                },
+                {
+                  "ttft_s": 2.7350311459995282,
+                  "elapsed_s": 11.94120258700059,
+                  "prefill_tok_s": 64.50904084127852,
+                  "decode_tok_s": 6.84353920473512,
+                  "streamed_tokens": 64,
+                  "output_sha256": "bd3946252648ac278d58ae54eca5dc4d7a8c480122fc171fda80301ea6b23c4d"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 2.242108,
+            "prefill_tok_s": 76.519374,
+            "decode_tok_s": 6.564713,
+            "aggregate_tok_s": 44.82524
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 44.82524033192283,
+              "requests": [
+                {
+                  "ttft_s": 1.673887274999288,
+                  "elapsed_s": 11.338449241999115,
+                  "prefill_tok_s": 76.53035295440047,
+                  "decode_tok_s": 6.518720679337611,
+                  "streamed_tokens": 64,
+                  "output_sha256": "7039b4b4f8b74f7f6090c1e591cd2d5f5f670d03891b6bbcdd171ba1ea6e883b"
+                },
+                {
+                  "ttft_s": 1.6765976389997377,
+                  "elapsed_s": 11.341307279999455,
+                  "prefill_tok_s": 76.41485385360706,
+                  "decode_tok_s": 6.518692350314527,
+                  "streamed_tokens": 64,
+                  "output_sha256": "d3710e58925cf528b20f3f612990a06a6e6e0f6f72f521cd8be0a3ef6be43fc9"
+                },
+                {
+                  "ttft_s": 1.6758111039998767,
+                  "elapsed_s": 11.34086896900044,
+                  "prefill_tok_s": 76.46118519615878,
+                  "decode_tok_s": 6.518462354741757,
+                  "streamed_tokens": 64,
+                  "output_sha256": "d405310d8b60a10fe34b3e51c1136f3f53ed37a6dae22acb5a3f9d94ada273e9"
+                },
+                {
+                  "ttft_s": 1.6744078179999633,
+                  "elapsed_s": 11.339074679999612,
+                  "prefill_tok_s": 76.50839589986724,
+                  "decode_tok_s": 6.518807016926652,
+                  "streamed_tokens": 64,
+                  "output_sha256": "70787a3ebb890c79ec75b5223878114c83831a84e94ffe0e5ac5561a90d3c68d"
+                },
+                {
+                  "ttft_s": 2.5175441069986846,
+                  "elapsed_s": 11.420894045999376,
+                  "prefill_tok_s": 152.3294505191102,
+                  "decode_tok_s": 7.0761940993302215,
+                  "streamed_tokens": 64,
+                  "output_sha256": "09ddd8ab89cfafaf4a2360409c4c680b36fb1fc5e669d154a74fc5d3962c0726"
+                },
+                {
+                  "ttft_s": 1.6747826620012347,
+                  "elapsed_s": 11.339895519000493,
+                  "prefill_tok_s": 76.48535454845856,
+                  "decode_tok_s": 6.51833690945161,
+                  "streamed_tokens": 64,
+                  "output_sha256": "acfa2d573e512d2491131765c181ae5ff296b53ae3552ee95a67943d748ef04a"
+                },
+                {
+                  "ttft_s": 1.676136136000423,
+                  "elapsed_s": 11.340996466000433,
+                  "prefill_tok_s": 76.4379440342872,
+                  "decode_tok_s": 6.518578362210291,
+                  "streamed_tokens": 63,
+                  "output_sha256": "1ea613deafa9a0ac011fb69021d4c01edfa66cb6da8b58f93363caf284d26f32"
+                },
+                {
+                  "ttft_s": 2.517505836000055,
+                  "elapsed_s": 11.420638374000191,
+                  "prefill_tok_s": 152.25389288224946,
+                  "decode_tok_s": 7.0762354292730825,
+                  "streamed_tokens": 64,
+                  "output_sha256": "9406d8473284a1224171852640c2aa1b2fd361bf2e3a147d71c51e94d94e748c"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 46.8276951747951,
+              "requests": [
+                {
+                  "ttft_s": 1.1228162990009878,
+                  "elapsed_s": 10.806432968000081,
+                  "prefill_tok_s": 114.17235744510806,
+                  "decode_tok_s": 6.505928243122614,
+                  "streamed_tokens": 64,
+                  "output_sha256": "f8ca979ca1e735e1ea73f8ae252fa5c2c332f2a165a23959dc54be281c75d131"
+                },
+                {
+                  "ttft_s": 2.37122706899936,
+                  "elapsed_s": 10.931464518000212,
+                  "prefill_tok_s": 102.53304688163361,
+                  "decode_tok_s": 7.3598319995682235,
+                  "streamed_tokens": 64,
+                  "output_sha256": "58320399ae52ac987a1e1c93f79e708b2a902cce232a90188b116b354cad3c6f"
+                },
+                {
+                  "ttft_s": 2.373349165000036,
+                  "elapsed_s": 10.932563451000533,
+                  "prefill_tok_s": 102.39238200677869,
+                  "decode_tok_s": 7.360722855698754,
+                  "streamed_tokens": 64,
+                  "output_sha256": "74555a9eae9d826df0de4d7be942999fcf5b72bddb9a7a63165fc77db612b540"
+                },
+                {
+                  "ttft_s": 1.121697739999945,
+                  "elapsed_s": 10.805432015999031,
+                  "prefill_tok_s": 114.21922238125661,
+                  "decode_tok_s": 6.5058812133489115,
+                  "streamed_tokens": 64,
+                  "output_sha256": "63ba5ce51f3265ca3c935a1571b7bf5ad08d212ad26aac111ad094db0dd910b9"
+                },
+                {
+                  "ttft_s": 1.1212916690001293,
+                  "elapsed_s": 10.80415911199998,
+                  "prefill_tok_s": 114.26765591509199,
+                  "decode_tok_s": 6.506439567827825,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6f08b52a62127c9ac7c9d0422f44a2895040c5c15b3af4b6e51db220f76fb147"
+                },
+                {
+                  "ttft_s": 2.3731099630003882,
+                  "elapsed_s": 10.932410678000451,
+                  "prefill_tok_s": 102.42835216788006,
+                  "decode_tok_s": 7.360635136354013,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b6ca476752c033c6acf9af1616b4253d6ec18d2d3c0c7cee968bd2ecbe66134d"
+                },
+                {
+                  "ttft_s": 1.1210249150008167,
+                  "elapsed_s": 10.804018311000618,
+                  "prefill_tok_s": 114.3162326371058,
+                  "decode_tok_s": 6.506377075740838,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6f8346c5a5e55687b0d5fa5b07806163fa3f87a0a22430aaf750733ad6af0985"
+                },
+                {
+                  "ttft_s": 2.370410097999411,
+                  "elapsed_s": 10.93073749299947,
+                  "prefill_tok_s": 102.56467784675075,
+                  "decode_tok_s": 7.359814803695048,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2b052a3769244283e111986b3fd391327b93433fa94e67e6286c422ab963a876"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 42.99545566786747,
+              "requests": [
+                {
+                  "ttft_s": 2.2440592180009844,
+                  "elapsed_s": 11.840569710000636,
+                  "prefill_tok_s": 57.08416748316352,
+                  "decode_tok_s": 6.564998802669266,
+                  "streamed_tokens": 64,
+                  "output_sha256": "679722f32b523a00a30a1a4ef5586b5b7402195ab1472b9822ad4016b15d7107"
+                },
+                {
+                  "ttft_s": 2.2433485929996095,
+                  "elapsed_s": 11.840079513000092,
+                  "prefill_tok_s": 57.10706325142634,
+                  "decode_tok_s": 6.564838039714352,
+                  "streamed_tokens": 60,
+                  "output_sha256": "828947df9a655f5cf560071e20f0b9706a5cbf839aabe333282646c168483200"
+                },
+                {
+                  "ttft_s": 2.242662262999147,
+                  "elapsed_s": 11.839708806999624,
+                  "prefill_tok_s": 57.1181739319794,
+                  "decode_tok_s": 6.564763475740072,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2c18540543df8583fef61355defa623890cbbf9109fded2002dae9846116c6aa"
+                },
+                {
+                  "ttft_s": 2.8125441889987997,
+                  "elapsed_s": 11.906866528999672,
+                  "prefill_tok_s": 225.4334751098548,
+                  "decode_tok_s": 6.927616415020084,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cff48105859a502e28e0cd84775d20e3177cd40f82f65b6c2812fe172f51d2a2"
+                },
+                {
+                  "ttft_s": 2.2415545839994593,
+                  "elapsed_s": 11.838540976999866,
+                  "prefill_tok_s": 57.13064036752856,
+                  "decode_tok_s": 6.564662235623858,
+                  "streamed_tokens": 64,
+                  "output_sha256": "ed9eee5c0a4def83e01ba1bf4f86868e7e4a2c3d5830ddeed29dca3130446db8"
+                },
+                {
+                  "ttft_s": 2.2411107830012043,
+                  "elapsed_s": 11.838276747001146,
+                  "prefill_tok_s": 57.14293367357189,
+                  "decode_tok_s": 6.56457604717492,
+                  "streamed_tokens": 64,
+                  "output_sha256": "626ec94ff3e7d9105255548ab530490da163447ff8e252656e666eade0adf602"
+                },
+                {
+                  "ttft_s": 2.2447483020005166,
+                  "elapsed_s": 11.840964619999795,
+                  "prefill_tok_s": 57.07131417401757,
+                  "decode_tok_s": 6.56511578832191,
+                  "streamed_tokens": 64,
+                  "output_sha256": "fecf32457cf163631c1d1f432e7315decf89b9f7ccf64a339404dd7581198e32"
+                },
+                {
+                  "ttft_s": 2.243710202001239,
+                  "elapsed_s": 11.84023791600157,
+                  "prefill_tok_s": 57.095931424217866,
+                  "decode_tok_s": 6.564922182747009,
+                  "streamed_tokens": 64,
+                  "output_sha256": "bacc1c87b741e6dc442da3c4f028201d8134c6644e5ebcfe7c5bda1179d8f7a4"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "prompt_tokens": 1024,
+        "concurrency": 4,
+        "matching_output_token_sequences": 6,
+        "compared_requests": 12,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 6.883315,
+            "prefill_tok_s": 148.826772,
+            "decode_tok_s": 13.038934,
+            "aggregate_tok_s": 21.840357
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 19.70031348296678,
+              "requests": [
+                {
+                  "ttft_s": 5.501925769000081,
+                  "elapsed_s": 12.9135134499993,
+                  "prefill_tok_s": 186.1747435415636,
+                  "decode_tok_s": 8.500655697402562,
+                  "streamed_tokens": 64,
+                  "output_sha256": "fa2a5ebda30330af329c64d4946a5c9b8216e71db46dd34ef1c53e39348f708f"
+                },
+                {
+                  "ttft_s": 8.168426645999716,
+                  "elapsed_s": 12.993428301000677,
+                  "prefill_tok_s": 384.0879561419565,
+                  "decode_tok_s": 13.058101712663312,
+                  "streamed_tokens": 64,
+                  "output_sha256": "7faf3ce01eca12164b4cd3cc66fe0494bdd2c2205f1bd16ca3e88d4e7a780038"
+                },
+                {
+                  "ttft_s": 5.502403452999715,
+                  "elapsed_s": 12.91403977400114,
+                  "prefill_tok_s": 186.16804174672893,
+                  "decode_tok_s": 8.500664873431171,
+                  "streamed_tokens": 64,
+                  "output_sha256": "82e6ff949078ce4f96cee9e554064a9d8b004f5cdbaeb637e87212c0f74bb6a3"
+                },
+                {
+                  "ttft_s": 5.501744363999023,
+                  "elapsed_s": 12.913185063000128,
+                  "prefill_tok_s": 186.18059954516661,
+                  "decode_tok_s": 8.500802516237545,
+                  "streamed_tokens": 64,
+                  "output_sha256": "d30455f8bb1f0a6c54f70024c2888cd6ace59bb1daafd6c1de71e8589377ca65"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 21.849049525955106,
+              "requests": [
+                {
+                  "ttft_s": 6.88234518399986,
+                  "elapsed_s": 11.714518967000913,
+                  "prefill_tok_s": 148.82719375135076,
+                  "decode_tok_s": 13.038829634651995,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b7669f052d4d488396529022ee6cf90615ace4cec3e50f7fa5fef059be331b04"
+                },
+                {
+                  "ttft_s": 6.883247513000242,
+                  "elapsed_s": 11.715414995000174,
+                  "prefill_tok_s": 148.82635017038,
+                  "decode_tok_s": 13.038665022829045,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b9d0bb328df3dccac22e5bbd952451d882edb3369577b04b728504b8b099f5cd"
+                },
+                {
+                  "ttft_s": 6.882113745999959,
+                  "elapsed_s": 11.714062193001155,
+                  "prefill_tok_s": 148.82728027301667,
+                  "decode_tok_s": 13.039037429281331,
+                  "streamed_tokens": 64,
+                  "output_sha256": "aecf606769d0eea1d986865770fb9724a89e3b935ea818f5c3e8f6b89dccdc53"
+                },
+                {
+                  "ttft_s": 6.883382342999539,
+                  "elapsed_s": 11.715506784999889,
+                  "prefill_tok_s": 148.82583104838207,
+                  "decode_tok_s": 13.038635339172158,
+                  "streamed_tokens": 64,
+                  "output_sha256": "adf9ef3ac6f97b97c9cb32325916e30bd6ffb2247b9f0bc9c4f968c9713925f8"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 21.840357349317035,
+              "requests": [
+                {
+                  "ttft_s": 6.8886922459969355,
+                  "elapsed_s": 11.719363468997472,
+                  "prefill_tok_s": 148.69180255122606,
+                  "decode_tok_s": 13.042781565705187,
+                  "streamed_tokens": 64,
+                  "output_sha256": "bdd9d129022d037b15e61434c0f35c83580e184ababfd3d3b99d9b23bab4c230"
+                },
+                {
+                  "ttft_s": 6.890211767000437,
+                  "elapsed_s": 11.720526159999281,
+                  "prefill_tok_s": 148.692536651113,
+                  "decode_tok_s": 13.04340804790699,
+                  "streamed_tokens": 64,
+                  "output_sha256": "c0a21111b5b8b7e9ba58af400109d4e095014f4de31a3430644c2a7bd3fdd997"
+                },
+                {
+                  "ttft_s": 6.8882857839998906,
+                  "elapsed_s": 11.718907304999448,
+                  "prefill_tok_s": 148.6937673642447,
+                  "decode_tok_s": 13.04235494417044,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cd6c10a7e3b05f2d05d4cef4edb3e6749e11af20417d67dc5b7870737e4df86c"
+                },
+                {
+                  "ttft_s": 6.889707723999891,
+                  "elapsed_s": 11.720110431000649,
+                  "prefill_tok_s": 148.69324916675876,
+                  "decode_tok_s": 13.043005688199703,
+                  "streamed_tokens": 56,
+                  "output_sha256": "97370f8524e01bea459a1f665b7698606036aea2ce9e489029ca066b43e1722c"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 6.624302,
+            "prefill_tok_s": 156.31224,
+            "decode_tok_s": 13.405309,
+            "aggregate_tok_s": 22.623868
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 22.62386822259754,
+              "requests": [
+                {
+                  "ttft_s": 6.62443862499822,
+                  "elapsed_s": 11.313361640999574,
+                  "prefill_tok_s": 154.61712556798014,
+                  "decode_tok_s": 13.437348363256316,
+                  "streamed_tokens": 64,
+                  "output_sha256": "a1bab057c745401a54c0ce9c22f8c028dcf6b283d062903cf00c14c6e3d23504"
+                },
+                {
+                  "ttft_s": 6.624166301000514,
+                  "elapsed_s": 11.313095257999521,
+                  "prefill_tok_s": 154.61894658896864,
+                  "decode_tok_s": 13.437291042125908,
+                  "streamed_tokens": 64,
+                  "output_sha256": "7bb2b37294e0de420ac364b254eda6ce63d8b5608f1a860d05e029529f2dd15e"
+                },
+                {
+                  "ttft_s": 6.624733619999461,
+                  "elapsed_s": 11.313836948998869,
+                  "prefill_tok_s": 154.61504778873305,
+                  "decode_tok_s": 13.436583166477986,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e6cf9f42284925a97642231057061db645bb5c43b1301e72df219a814450e70b"
+                },
+                {
+                  "ttft_s": 6.625551633998839,
+                  "elapsed_s": 11.314842468998904,
+                  "prefill_tok_s": 154.61381048604753,
+                  "decode_tok_s": 13.435316627761116,
+                  "streamed_tokens": 64,
+                  "output_sha256": "00e138c613d1492eddc87ff690cb3bdd5ac49287da746a896f9a5cd6180ce99e"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 20.538059816812556,
+              "requests": [
+                {
+                  "ttft_s": 7.763505467999494,
+                  "elapsed_s": 12.463614226999198,
+                  "prefill_tok_s": 194.6963497476553,
+                  "decode_tok_s": 13.405319188097266,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b7669f052d4d488396529022ee6cf90615ace4cec3e50f7fa5fef059be331b04"
+                },
+                {
+                  "ttft_s": 2.503405120000025,
+                  "elapsed_s": 12.37670283099942,
+                  "prefill_tok_s": 409.2316914776701,
+                  "decode_tok_s": 6.381056001970632,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b9d0bb328df3dccac22e5bbd952451d882edb3369577b04b728504b8b099f5cd"
+                },
+                {
+                  "ttft_s": 7.7639791639994655,
+                  "elapsed_s": 12.46403457499946,
+                  "prefill_tok_s": 194.69683098584855,
+                  "decode_tok_s": 13.405299221173394,
+                  "streamed_tokens": 64,
+                  "output_sha256": "da91d8efe5d31dfa7d74ae2674650a5e13aacc9702414e46f89763b2e5247815"
+                },
+                {
+                  "ttft_s": 7.763020620999669,
+                  "elapsed_s": 12.463046786999257,
+                  "prefill_tok_s": 194.6944248186718,
+                  "decode_tok_s": 13.405493188094391,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b613a3dffa3da76f1bddf9c108de58f77e36196e4a622e1e7c59bc21e5a0d449"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 22.713766420825902,
+              "requests": [
+                {
+                  "ttft_s": 6.553475171998798,
+                  "elapsed_s": 11.270011701999465,
+                  "prefill_tok_s": 156.31306331472842,
+                  "decode_tok_s": 13.358084662692459,
+                  "streamed_tokens": 64,
+                  "output_sha256": "bdd9d129022d037b15e61434c0f35c83580e184ababfd3d3b99d9b23bab4c230"
+                },
+                {
+                  "ttft_s": 6.552155942001264,
+                  "elapsed_s": 11.268332557001486,
+                  "prefill_tok_s": 156.31669028717695,
+                  "decode_tok_s": 13.35867098611165,
+                  "streamed_tokens": 64,
+                  "output_sha256": "c0a21111b5b8b7e9ba58af400109d4e095014f4de31a3430644c2a7bd3fdd997"
+                },
+                {
+                  "ttft_s": 6.552561902999514,
+                  "elapsed_s": 11.268972199999553,
+                  "prefill_tok_s": 156.31139305507259,
+                  "decode_tok_s": 13.3590052418192,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cd6c10a7e3b05f2d05d4cef4edb3e6749e11af20417d67dc5b7870737e4df86c"
+                },
+                {
+                  "ttft_s": 6.553248782998708,
+                  "elapsed_s": 11.269678687000123,
+                  "prefill_tok_s": 156.3114169156735,
+                  "decode_tok_s": 13.358563348003722,
+                  "streamed_tokens": 56,
+                  "output_sha256": "97370f8524e01bea459a1f665b7698606036aea2ce9e489029ca066b43e1722c"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "prompt_tokens": 1024,
+        "concurrency": 8,
+        "matching_output_token_sequences": 6,
+        "compared_requests": 24,
+        "stock_tcp_rpc": {
+          "summary": {
+            "ttft_s": 12.537177,
+            "prefill_tok_s": 147.264068,
+            "decode_tok_s": 5.306686,
+            "aggregate_tok_s": 21.92355
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 22.156932126823968,
+              "requests": [
+                {
+                  "ttft_s": 6.876600096002221,
+                  "elapsed_s": 22.933664784999564,
+                  "prefill_tok_s": 148.983160829068,
+                  "decode_tok_s": 3.923575720215919,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3bf0794e063be967cd4665e1400dbf419de783f812a0472f8983106bf1de66ad"
+                },
+                {
+                  "ttft_s": 6.874746225999843,
+                  "elapsed_s": 22.932321280000906,
+                  "prefill_tok_s": 148.9926337401676,
+                  "decode_tok_s": 3.923465029938218,
+                  "streamed_tokens": 64,
+                  "output_sha256": "37940b6300993715dd9806790e6e09e6a52744e10f0d3ba7bf506bcecb5659b2"
+                },
+                {
+                  "ttft_s": 14.077772433000064,
+                  "elapsed_s": 23.1063410329989,
+                  "prefill_tok_s": 142.25177898074378,
+                  "decode_tok_s": 6.978141359864744,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e5e3a23f8b8a1db4f3247edcc54820ab56de5c8007ca66a9c23edd8d2699a947"
+                },
+                {
+                  "ttft_s": 6.87682037400009,
+                  "elapsed_s": 22.933698117001768,
+                  "prefill_tok_s": 148.9815568398102,
+                  "decode_tok_s": 3.923612129641376,
+                  "streamed_tokens": 64,
+                  "output_sha256": "715570d22e4fe07ea2a27174728a510e05aee098e36a9536b4ad3f432bf61ef7"
+                },
+                {
+                  "ttft_s": 13.891322665000189,
+                  "elapsed_s": 23.03623591900032,
+                  "prefill_tok_s": 146.03026562819753,
+                  "decode_tok_s": 6.889323025593836,
+                  "streamed_tokens": 64,
+                  "output_sha256": "400bcb72e22c860a1827ec58e22266ec61e7aa781c6c92dac398acf2ca502f2c"
+                },
+                {
+                  "ttft_s": 13.889639430999523,
+                  "elapsed_s": 23.03471027699925,
+                  "prefill_tok_s": 146.03122358621027,
+                  "decode_tok_s": 6.8892446752426455,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cac9370e4228f34dab8a3f415b124bce87f2483b4f398e9dc5ed816564167077"
+                },
+                {
+                  "ttft_s": 6.8756480750016635,
+                  "elapsed_s": 22.932858484000462,
+                  "prefill_tok_s": 148.98522005509835,
+                  "decode_tok_s": 3.923545420269633,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b7aeea57175c8cb38da8175387908f36614354dba5869ac835ab3fb322a806a6"
+                },
+                {
+                  "ttft_s": 13.889250601998356,
+                  "elapsed_s": 23.034339069999987,
+                  "prefill_tok_s": 146.02989077848335,
+                  "decode_tok_s": 6.889230361428708,
+                  "streamed_tokens": 64,
+                  "output_sha256": "5f4d3485e3fcb320f20cafd7d84cd4617bc3c93efcdba142b58eeb9e146c317d"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 21.923549892722807,
+              "requests": [
+                {
+                  "ttft_s": 13.91121895300239,
+                  "elapsed_s": 23.279982946001837,
+                  "prefill_tok_s": 146.44592612889932,
+                  "decode_tok_s": 6.724818197742319,
+                  "streamed_tokens": 64,
+                  "output_sha256": "f6252ed490d75e6634fdd7d8d6d2889615ec7b11e86d2ec2f02d2acaedacf54b"
+                },
+                {
+                  "ttft_s": 13.912823862003279,
+                  "elapsed_s": 23.281396231002873,
+                  "prefill_tok_s": 146.44854414558358,
+                  "decode_tok_s": 6.724880649380094,
+                  "streamed_tokens": 64,
+                  "output_sha256": "5d55b999050be24bc2d8104aba3acc598a53f70b8dd54582918889ca30a220be"
+                },
+                {
+                  "ttft_s": 14.095195846002753,
+                  "elapsed_s": 23.35216349899929,
+                  "prefill_tok_s": 142.735694057191,
+                  "decode_tok_s": 6.805934818373907,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cbe99f2df4062e168f8256002bdd01d34df7830c378a13277a63b5ba294119c8"
+                },
+                {
+                  "ttft_s": 6.917336177000834,
+                  "elapsed_s": 23.175912157999846,
+                  "prefill_tok_s": 148.08122023553014,
+                  "decode_tok_s": 3.8749665169063867,
+                  "streamed_tokens": 64,
+                  "output_sha256": "1514abae726efb09518571dbdeb1e48eb90725675a1d3afa0038f41598831f75"
+                },
+                {
+                  "ttft_s": 13.911815135001234,
+                  "elapsed_s": 23.280488169999444,
+                  "prefill_tok_s": 146.44812525662388,
+                  "decode_tok_s": 6.724807430335797,
+                  "streamed_tokens": 64,
+                  "output_sha256": "47a606a999573c3b744a01e40b3daf6a1bd581990effd799a671bdbfefa8428c"
+                },
+                {
+                  "ttft_s": 6.917971602000762,
+                  "elapsed_s": 23.17662989499877,
+                  "prefill_tok_s": 148.08211963357772,
+                  "decode_tok_s": 3.874933149714808,
+                  "streamed_tokens": 64,
+                  "output_sha256": "34a5a098867fb8482d0f16f7b7fcc3201eb04e94e3d4b92f2af42efbf24447e7"
+                },
+                {
+                  "ttft_s": 6.917844838000747,
+                  "elapsed_s": 23.176439311999275,
+                  "prefill_tok_s": 148.0810703369177,
+                  "decode_tok_s": 3.8749581750546187,
+                  "streamed_tokens": 64,
+                  "output_sha256": "5fafb6d00b5685e0a6dce9335d0fef1cbff538d8224f26484d7b14d433fad37d"
+                },
+                {
+                  "ttft_s": 6.918347979000828,
+                  "elapsed_s": 23.17712771600054,
+                  "prefill_tok_s": 148.07959278111986,
+                  "decode_tok_s": 3.8749183729992738,
+                  "streamed_tokens": 64,
+                  "output_sha256": "804ffcf68d64e7db10ba7f6ac186012d031b5a6334749f8ce21bbe9a17220085"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 20.897640241331448,
+              "requests": [
+                {
+                  "ttft_s": 5.435196471000381,
+                  "elapsed_s": 24.229713155000354,
+                  "prefill_tok_s": 188.4811858411608,
+                  "decode_tok_s": 3.352085324299091,
+                  "streamed_tokens": 64,
+                  "output_sha256": "4a017317bd8454c959133d5500d3d07207eeedeefd549a525bf7520ca09f42d2"
+                },
+                {
+                  "ttft_s": 12.537118848998944,
+                  "elapsed_s": 24.409268659997906,
+                  "prefill_tok_s": 144.20388401332366,
+                  "decode_tok_s": 5.306688702059754,
+                  "streamed_tokens": 64,
+                  "output_sha256": "6f8346c5a5e55687b0d5fa5b07806163fa3f87a0a22430aaf750733ad6af0985"
+                },
+                {
+                  "ttft_s": 15.392597219997697,
+                  "elapsed_s": 24.497385032998864,
+                  "prefill_tok_s": 102.86121942176526,
+                  "decode_tok_s": 6.919702237524161,
+                  "streamed_tokens": 64,
+                  "output_sha256": "69a9d1f951362e1ebf6a4cb3d61014e322274e548c6aacd22ce383eaa72cd201"
+                },
+                {
+                  "ttft_s": 12.537235415002215,
+                  "elapsed_s": 24.409414680001646,
+                  "prefill_tok_s": 144.20333571606815,
+                  "decode_tok_s": 5.306682444079359,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3d743874d41590416eed315fcb0832813e74b85f6dfc9c772f152eb2369cb792"
+                },
+                {
+                  "ttft_s": 5.43544594299965,
+                  "elapsed_s": 24.230136879999918,
+                  "prefill_tok_s": 188.48378781732092,
+                  "decode_tok_s": 3.35206302985209,
+                  "streamed_tokens": 64,
+                  "output_sha256": "e0f5d6002b51939a8bbd01f60f310131658bb0cb8b5704886c55bfc1881c8801"
+                },
+                {
+                  "ttft_s": 15.393352285998844,
+                  "elapsed_s": 24.498179752001306,
+                  "prefill_tok_s": 358.67013241022477,
+                  "decode_tok_s": 6.919725038684558,
+                  "streamed_tokens": 64,
+                  "output_sha256": "371e4cb315c7d19816f330f435f2b921e12535d399a6ea1102618d3a2eefcc04"
+                },
+                {
+                  "ttft_s": 5.435678081998049,
+                  "elapsed_s": 24.23044858600042,
+                  "prefill_tok_s": 188.48493270959054,
+                  "decode_tok_s": 3.352061959726093,
+                  "streamed_tokens": 64,
+                  "output_sha256": "2fbdda1e40e3f40d10ad84a8fc5efd0baff51cbd333df7a4d9d31bce35c5b7e4"
+                },
+                {
+                  "ttft_s": 12.538778728998295,
+                  "elapsed_s": 24.41119965100006,
+                  "prefill_tok_s": 144.20491969729358,
+                  "decode_tok_s": 5.306691831055486,
+                  "streamed_tokens": 64,
+                  "output_sha256": "a67d0c720dd419e334af0be35bb7f17093249dd9a5323205e282785ef117c472"
+                }
+              ]
+            }
+          ]
+        },
+        "usb4_rpc": {
+          "summary": {
+            "ttft_s": 9.889163,
+            "prefill_tok_s": 155.075455,
+            "decode_tok_s": 5.473581,
+            "aggregate_tok_s": 22.965097
+          },
+          "bursts": [
+            {
+              "aggregate_tok_s": 23.014800404593643,
+              "requests": [
+                {
+                  "ttft_s": 13.201111585000035,
+                  "elapsed_s": 22.176709278999624,
+                  "prefill_tok_s": 154.38306176588895,
+                  "decode_tok_s": 7.019403972380986,
+                  "streamed_tokens": 64,
+                  "output_sha256": "5a960c74412903c5fc8e5f37cedc36c89d083f1ca4278dd95696ce877b824f87"
+                },
+                {
+                  "ttft_s": 13.20132399799877,
+                  "elapsed_s": 22.176630883999678,
+                  "prefill_tok_s": 154.37312375975742,
+                  "decode_tok_s": 7.019635480357556,
+                  "streamed_tokens": 64,
+                  "output_sha256": "743f42d29445891b3ccfa94280af27f5effec53df2c48cf0de6a00fa8ec4de54"
+                },
+                {
+                  "ttft_s": 6.567389574000117,
+                  "elapsed_s": 22.079768040001,
+                  "prefill_tok_s": 155.98402077755904,
+                  "decode_tok_s": 4.061402212651926,
+                  "streamed_tokens": 64,
+                  "output_sha256": "cb8d8c98cac91c987e88528367424038b875c29fe7a04110e34d4fb0ff27d75a"
+                },
+                {
+                  "ttft_s": 13.370035160000043,
+                  "elapsed_s": 22.244578787000137,
+                  "prefill_tok_s": 150.57470571394248,
+                  "decode_tok_s": 7.099391480730223,
+                  "streamed_tokens": 64,
+                  "output_sha256": "715570d22e4fe07ea2a27174728a510e05aee098e36a9536b4ad3f432bf61ef7"
+                },
+                {
+                  "ttft_s": 6.566371580000123,
+                  "elapsed_s": 22.078202984999734,
+                  "prefill_tok_s": 155.98715726049383,
+                  "decode_tok_s": 4.061468455509289,
+                  "streamed_tokens": 64,
+                  "output_sha256": "c5eeb6854d4676173ca4971fabb63b3561940c2e38cf43f004e461ed47d3775e"
+                },
+                {
+                  "ttft_s": 6.567259041999932,
+                  "elapsed_s": 22.079516665000483,
+                  "prefill_tok_s": 155.98380693104298,
+                  "decode_tok_s": 4.061366081095037,
+                  "streamed_tokens": 64,
+                  "output_sha256": "bea81c97266031a0ea34fb11fce0188a31d63fdfd485da3fd6372b57a78b895e"
+                },
+                {
+                  "ttft_s": 6.566744771000231,
+                  "elapsed_s": 22.07870898100009,
+                  "prefill_tok_s": 155.98373564900126,
+                  "decode_tok_s": 4.0614592913488465,
+                  "streamed_tokens": 64,
+                  "output_sha256": "b7aeea57175c8cb38da8175387908f36614354dba5869ac835ab3fb322a806a6"
+                },
+                {
+                  "ttft_s": 13.20234199100014,
+                  "elapsed_s": 22.177818932001173,
+                  "prefill_tok_s": 154.3889739736978,
+                  "decode_tok_s": 7.019297608970975,
+                  "streamed_tokens": 64,
+                  "output_sha256": "67168778e39c8c64715199c194e8c77e296e1722e733b864a0bc0759911ac45b"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 22.78991090361384,
+              "requests": [
+                {
+                  "ttft_s": 13.421846885001287,
+                  "elapsed_s": 22.464725047000684,
+                  "prefill_tok_s": 149.65824137535924,
+                  "decode_tok_s": 6.967095183569688,
+                  "streamed_tokens": 64,
+                  "output_sha256": "4ad078bf1d439407d27fbef8c0836b0582bcb78831499dc771c415c2a8f2efd7"
+                },
+                {
+                  "ttft_s": 13.250218115999814,
+                  "elapsed_s": 22.399899521000407,
+                  "prefill_tok_s": 153.46762649876348,
+                  "decode_tok_s": 6.885743330747719,
+                  "streamed_tokens": 64,
+                  "output_sha256": "5d55b999050be24bc2d8104aba3acc598a53f70b8dd54582918889ca30a220be"
+                },
+                {
+                  "ttft_s": 6.5772144090005895,
+                  "elapsed_s": 22.306299112000488,
+                  "prefill_tok_s": 155.7670309343588,
+                  "decode_tok_s": 4.0053679559882545,
+                  "streamed_tokens": 64,
+                  "output_sha256": "077ebbf6751e57ff7aaf33b9c7a84ab79f7f5eec972ad88550c09a82083563ce"
+                },
+                {
+                  "ttft_s": 13.251318041000559,
+                  "elapsed_s": 22.400935056999515,
+                  "prefill_tok_s": 153.4712836344158,
+                  "decode_tok_s": 6.885692907277258,
+                  "streamed_tokens": 64,
+                  "output_sha256": "aef0e6ab7d35727efa072b3d7e68570847f0289ec643f3074c4a935f568d8ddf"
+                },
+                {
+                  "ttft_s": 6.576902622000489,
+                  "elapsed_s": 22.30593994800074,
+                  "prefill_tok_s": 155.76193674148766,
+                  "decode_tok_s": 4.005418632050355,
+                  "streamed_tokens": 64,
+                  "output_sha256": "3e01fdbff986d97a45a795b673e9ef40349bc11abbb892a60d250217bb71fdb5"
+                },
+                {
+                  "ttft_s": 6.576302040999508,
+                  "elapsed_s": 22.305483202999312,
+                  "prefill_tok_s": 155.76615423556922,
+                  "decode_tok_s": 4.005379160635286,
+                  "streamed_tokens": 64,
+                  "output_sha256": "34a5a098867fb8482d0f16f7b7fcc3201eb04e94e3d4b92f2af42efbf24447e7"
+                },
+                {
+                  "ttft_s": 13.249880471999859,
+                  "elapsed_s": 22.399546768998334,
+                  "prefill_tok_s": 153.47006456983195,
+                  "decode_tok_s": 6.885707206395358,
+                  "streamed_tokens": 64,
+                  "output_sha256": "be4519fd5116d6d4894c88249be8d8d3cdaa76e235e263182ecd624ea307afa5"
+                },
+                {
+                  "ttft_s": 6.575946783999825,
+                  "elapsed_s": 22.30546144299842,
+                  "prefill_tok_s": 155.77044304521482,
+                  "decode_tok_s": 4.005282904575216,
+                  "streamed_tokens": 64,
+                  "output_sha256": "804ffcf68d64e7db10ba7f6ac186012d031b5a6334749f8ce21bbe9a17220085"
+                }
+              ]
+            },
+            {
+              "aggregate_tok_s": 22.965097383767734,
+              "requests": [
+                {
+                  "ttft_s": 13.262133279000409,
+                  "elapsed_s": 22.22660481999992,
+                  "prefill_tok_s": 152.86981731758257,
+                  "decode_tok_s": 7.028120290183278,
+                  "streamed_tokens": 64,
+                  "output_sha256": "010abe9129d3baa217009b8f56da35ab04f764f0bcdda6a910d97e0483f32139"
+                },
+                {
+                  "ttft_s": 6.563111358998867,
+                  "elapsed_s": 22.130719935001252,
+                  "prefill_tok_s": 156.0869965508432,
+                  "decode_tok_s": 4.046940397432673,
+                  "streamed_tokens": 64,
+                  "output_sha256": "63ba5ce51f3265ca3c935a1571b7bf5ad08d212ad26aac111ad094db0dd910b9"
+                },
+                {
+                  "ttft_s": 13.262398971000948,
+                  "elapsed_s": 22.226601794998714,
+                  "prefill_tok_s": 152.86596058715458,
+                  "decode_tok_s": 7.028308464649282,
+                  "streamed_tokens": 64,
+                  "output_sha256": "806250dc23f0c51bf52dcfabc14a46f07b81b3ac65e27814454ce35fafb5a30c"
+                },
+                {
+                  "ttft_s": 13.436495844998717,
+                  "elapsed_s": 22.293465651000588,
+                  "prefill_tok_s": 149.02847695516192,
+                  "decode_tok_s": 7.113396230058073,
+                  "streamed_tokens": 64,
+                  "output_sha256": "a78c236e97dafed5cbd468041c4f06afcaf22dc4d7b4f0e132201918c782f381"
+                },
+                {
+                  "ttft_s": 13.263064460999885,
+                  "elapsed_s": 22.22766201599734,
+                  "prefill_tok_s": 152.87180281090042,
+                  "decode_tok_s": 7.027982301978791,
+                  "streamed_tokens": 64,
+                  "output_sha256": "dcfb47a812b1d12d47e6111c60c91110db97aa6043101600cf9f9caa7d166de4"
+                },
+                {
+                  "ttft_s": 6.563301279998996,
+                  "elapsed_s": 22.13109795499986,
+                  "prefill_tok_s": 156.0875437719622,
+                  "decode_tok_s": 4.046907642244629,
+                  "streamed_tokens": 64,
+                  "output_sha256": "371e4cb315c7d19816f330f435f2b921e12535d399a6ea1102618d3a2eefcc04"
+                },
+                {
+                  "ttft_s": 6.562191847999202,
+                  "elapsed_s": 22.129521417999058,
+                  "prefill_tok_s": 156.08618762230435,
+                  "decode_tok_s": 4.0470199479540385,
+                  "streamed_tokens": 64,
+                  "output_sha256": "1a8db65c6c2135bdf1e5abda549b28b2223e58f0c0dee83ae7e7c555b0f6ba80"
+                },
+                {
+                  "ttft_s": 6.562444073999359,
+                  "elapsed_s": 22.13006395100092,
+                  "prefill_tok_s": 156.0863303737902,
+                  "decode_tok_s": 4.0469786124888865,
+                  "streamed_tokens": 64,
+                  "output_sha256": "f08d4d7183d8f774185dbfc9e5d7fc54ad31b5f4b409ba165e4466edb0f57ea2"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
   },
   "results": [
     {
@@ -206,48 +1984,48 @@
       "compared_requests": 3,
       "stock_tcp_rpc": {
         "summary": {
-          "ttft_s": 1.156356,
-          "prefill_tok_s": 443.284286,
-          "decode_tok_s": 18.825087,
-          "aggregate_tok_s": 14.24206
+          "ttft_s": 1.274748,
+          "prefill_tok_s": 402.010682,
+          "decode_tok_s": 20.684717,
+          "aggregate_tok_s": 14.817283
         },
         "bursts": [
           {
-            "aggregate_tok_s": 14.157604486468015,
+            "aggregate_tok_s": 14.817282708704983,
             "requests": [
               {
-                "ttft_s": 1.1563564929820132,
-                "elapsed_s": 4.520147798990365,
-                "prefill_tok_s": 443.2842863512595,
-                "decode_tok_s": 18.730455661443745,
+                "ttft_s": 1.282720748000429,
+                "elapsed_s": 4.318907621998733,
+                "prefill_tok_s": 399.55892440610484,
+                "decode_tok_s": 20.75051653964386,
                 "streamed_tokens": 64,
-                "output_sha256": "1c47108d71c4bf2b443cb100f2cd9772b9b99c83e197c5a15b84262196f67365"
+                "output_sha256": "ac8ad3123d8aa97e60df311218ad33537eba19b87c5f5ab41b566400b0955ebf"
               }
             ]
           },
           {
-            "aggregate_tok_s": 14.24206049783936,
+            "aggregate_tok_s": 14.801211514681865,
             "requests": [
               {
-                "ttft_s": 1.1605733489850536,
-                "elapsed_s": 4.493420693994267,
-                "prefill_tok_s": 441.78415220154335,
-                "decode_tok_s": 18.904419853361716,
+                "ttft_s": 1.2747479579993524,
+                "elapsed_s": 4.323670613999639,
+                "prefill_tok_s": 402.0106815494371,
+                "decode_tok_s": 20.66453198771149,
                 "streamed_tokens": 64,
-                "output_sha256": "6f9d51a96588ba137d3e26330d33df304e94338ba8443fed03283871a42a8a25"
+                "output_sha256": "1c2750e9138b77170291216811b85d69fae49c656d4c52f58835119483ad5456"
               }
             ]
           },
           {
-            "aggregate_tok_s": 14.244477667500535,
+            "aggregate_tok_s": 14.854399199471837,
             "requests": [
               {
-                "ttft_s": 1.1458478649728931,
-                "elapsed_s": 4.492653275985504,
-                "prefill_tok_s": 447.4812573524142,
-                "decode_tok_s": 18.825087447013356,
+                "ttft_s": 1.2622844689994963,
+                "elapsed_s": 4.308155759999863,
+                "prefill_tok_s": 406.02470882397955,
+                "decode_tok_s": 20.68471665385637,
                 "streamed_tokens": 64,
-                "output_sha256": "d7afc29dd3c63b495f5f94fd201620bffaf13aa7a6619afad5ca8510e6e73e60"
+                "output_sha256": "97f9074ab3211903ffb6d9133009d79c255a7dd7c2ea51a63ed013265943b7eb"
               }
             ]
           }
@@ -255,48 +2033,48 @@
       },
       "usb4_rpc": {
         "summary": {
-          "ttft_s": 1.099439,
-          "prefill_tok_s": 466.571773,
-          "decode_tok_s": 21.101618,
-          "aggregate_tok_s": 15.680482
+          "ttft_s": 1.230075,
+          "prefill_tok_s": 416.697186,
+          "decode_tok_s": 21.113011,
+          "aggregate_tok_s": 15.185006
         },
         "bursts": [
           {
-            "aggregate_tok_s": 15.68048174017891,
+            "aggregate_tok_s": 15.146088907392464,
             "requests": [
               {
-                "ttft_s": 1.099438931007171,
-                "elapsed_s": 4.081104472017614,
-                "prefill_tok_s": 466.5717727722565,
-                "decode_tok_s": 21.12749740433603,
+                "ttft_s": 1.241418645999147,
+                "elapsed_s": 4.225139971000317,
+                "prefill_tok_s": 412.9578428114686,
+                "decode_tok_s": 21.116797004230396,
                 "streamed_tokens": 64,
-                "output_sha256": "1c47108d71c4bf2b443cb100f2cd9772b9b99c83e197c5a15b84262196f67365"
+                "output_sha256": "ac8ad3123d8aa97e60df311218ad33537eba19b87c5f5ab41b566400b0955ebf"
               }
             ]
           },
           {
-            "aggregate_tok_s": 15.651439626231454,
+            "aggregate_tok_s": 15.185005685147303,
             "requests": [
               {
-                "ttft_s": 1.1013561750005465,
-                "elapsed_s": 4.0886992029845715,
-                "prefill_tok_s": 465.31706541249173,
-                "decode_tok_s": 21.090866483098015,
+                "ttft_s": 1.230074589000651,
+                "elapsed_s": 4.2143123090008885,
+                "prefill_tok_s": 416.6971864801296,
+                "decode_tok_s": 21.11301090972948,
                 "streamed_tokens": 64,
-                "output_sha256": "6f9d51a96588ba137d3e26330d33df304e94338ba8443fed03283871a42a8a25"
+                "output_sha256": "1c2750e9138b77170291216811b85d69fae49c656d4c52f58835119483ad5456"
               }
             ]
           },
           {
-            "aggregate_tok_s": 15.725585494176014,
+            "aggregate_tok_s": 15.217921234852819,
             "requests": [
               {
-                "ttft_s": 1.0841820829955395,
-                "elapsed_s": 4.069471072987653,
-                "prefill_tok_s": 472.99625575424886,
-                "decode_tok_s": 21.101618360149697,
+                "ttft_s": 1.2177587740006857,
+                "elapsed_s": 4.205203077000988,
+                "prefill_tok_s": 420.9508556319442,
+                "decode_tok_s": 21.090118074532477,
                 "streamed_tokens": 64,
-                "output_sha256": "d7afc29dd3c63b495f5f94fd201620bffaf13aa7a6619afad5ca8510e6e73e60"
+                "output_sha256": "97f9074ab3211903ffb6d9133009d79c255a7dd7c2ea51a63ed013265943b7eb"
               }
             ]
           }
@@ -310,48 +2088,48 @@
       "compared_requests": 3,
       "stock_tcp_rpc": {
         "summary": {
-          "ttft_s": 63.455403,
-          "prefill_tok_s": 484.201355,
-          "decode_tok_s": 15.856516,
-          "aggregate_tok_s": 0.949115
+          "ttft_s": 55.613884,
+          "prefill_tok_s": 552.47504,
+          "decode_tok_s": 17.483352,
+          "aggregate_tok_s": 1.080671
         },
         "bursts": [
           {
-            "aggregate_tok_s": 0.9490832398762151,
+            "aggregate_tok_s": 1.0806180827795149,
             "requests": [
               {
-                "ttft_s": 63.45540314697428,
-                "elapsed_s": 67.43155306298286,
-                "prefill_tok_s": 484.201354628946,
-                "decode_tok_s": 15.856516147218942,
+                "ttft_s": 55.614299201000904,
+                "elapsed_s": 59.22362585200062,
+                "prefill_tok_s": 552.4683230813173,
+                "decode_tok_s": 17.471022368177668,
                 "streamed_tokens": 64,
-                "output_sha256": "633701989b00bbe2e85b3130666f6eb0b9e2cec6cb62e6d7304af03929e0e847"
+                "output_sha256": "0599d49fe96372333097f4af79051651d77343ebbd296948664c894ff5bb5143"
               }
             ]
           },
           {
-            "aggregate_tok_s": 0.9491154202306683,
+            "aggregate_tok_s": 1.0806707409083998,
             "requests": [
               {
-                "ttft_s": 63.47556598801748,
-                "elapsed_s": 67.42926642802195,
-                "prefill_tok_s": 484.0423053605148,
-                "decode_tok_s": 15.947913607873712,
+                "ttft_s": 55.61388436299967,
+                "elapsed_s": 59.22075425899857,
+                "prefill_tok_s": 552.4750396201216,
+                "decode_tok_s": 17.483351963741192,
                 "streamed_tokens": 64,
-                "output_sha256": "81fbbe78193b9efe6935f4220ffcc1700dd02378e27e2255763ecdef227e6965"
+                "output_sha256": "0bc0633515c69171ef09b837eddd31ef423642f647f3facf5d4bbd751fc54394"
               }
             ]
           },
           {
-            "aggregate_tok_s": 0.9498183103673656,
+            "aggregate_tok_s": 1.0814511224721204,
             "requests": [
               {
-                "ttft_s": 63.376392219011905,
-                "elapsed_s": 67.37959518202115,
-                "prefill_tok_s": 484.7997753256041,
-                "decode_tok_s": 15.750240191162916,
+                "ttft_s": 55.5726399690011,
+                "elapsed_s": 59.17807098200137,
+                "prefill_tok_s": 552.8897841031985,
+                "decode_tok_s": 17.49117667310046,
                 "streamed_tokens": 64,
-                "output_sha256": "e082eac675421f30b09bea09aa54140352c9aa8cee33bb7112d8df163fcc7ec1"
+                "output_sha256": "efffcb081e75f1f7cf9b8d513fe62d9c2d2e577b02b0ca9594df2370568d83f1"
               }
             ]
           }
@@ -359,48 +2137,48 @@
       },
       "usb4_rpc": {
         "summary": {
-          "ttft_s": 60.280337,
-          "prefill_tok_s": 509.674677,
-          "decode_tok_s": 17.74414,
-          "aggregate_tok_s": 1.002577
+          "ttft_s": 52.97578,
+          "prefill_tok_s": 579.998875,
+          "decode_tok_s": 17.745099,
+          "aggregate_tok_s": 1.132112
         },
         "bursts": [
           {
-            "aggregate_tok_s": 1.0018889799708794,
+            "aggregate_tok_s": 1.1339553867922132,
             "requests": [
               {
-                "ttft_s": 60.32618722599,
-                "elapsed_s": 63.87764395499835,
-                "prefill_tok_s": 509.286327222135,
-                "decode_tok_s": 17.752304629547442,
+                "ttft_s": 52.88494560599975,
+                "elapsed_s": 56.43768806099979,
+                "prefill_tok_s": 580.956484714008,
+                "decode_tok_s": 17.746188935504716,
                 "streamed_tokens": 64,
-                "output_sha256": "633701989b00bbe2e85b3130666f6eb0b9e2cec6cb62e6d7304af03929e0e847"
+                "output_sha256": "0599d49fe96372333097f4af79051651d77343ebbd296948664c894ff5bb5143"
               }
             ]
           },
           {
-            "aggregate_tok_s": 1.0029162954554711,
+            "aggregate_tok_s": 1.1321120538298286,
             "requests": [
               {
-                "ttft_s": 60.2592828090128,
-                "elapsed_s": 63.81272832601098,
-                "prefill_tok_s": 509.8596601327288,
-                "decode_tok_s": 17.744139645815707,
+                "ttft_s": 52.97578006600088,
+                "elapsed_s": 56.53024664199984,
+                "prefill_tok_s": 579.9988747417664,
+                "decode_tok_s": 17.744649424876194,
                 "streamed_tokens": 64,
-                "output_sha256": "81fbbe78193b9efe6935f4220ffcc1700dd02378e27e2255763ecdef227e6965"
+                "output_sha256": "0bc0633515c69171ef09b837eddd31ef423642f647f3facf5d4bbd751fc54394"
               }
             ]
           },
           {
-            "aggregate_tok_s": 1.0025767024569976,
+            "aggregate_tok_s": 1.1311503715515392,
             "requests": [
               {
-                "ttft_s": 60.28033743999549,
-                "elapsed_s": 63.83376724898699,
-                "prefill_tok_s": 509.6746772417083,
-                "decode_tok_s": 17.74328508192469,
+                "ttft_s": 53.02381803000026,
+                "elapsed_s": 56.57757817899983,
+                "prefill_tok_s": 579.472011586724,
+                "decode_tok_s": 17.745099254255162,
                 "streamed_tokens": 64,
-                "output_sha256": "e082eac675421f30b09bea09aa54140352c9aa8cee33bb7112d8df163fcc7ec1"
+                "output_sha256": "efffcb081e75f1f7cf9b8d513fe62d9c2d2e577b02b0ca9594df2370568d83f1"
               }
             ]
           }

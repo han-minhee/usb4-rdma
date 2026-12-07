@@ -21,13 +21,17 @@ The USB4 duplex result ranged from 72.90 to 76.63 Gbit/s. All three trials compl
 
 ### USB4 GGML RPC byte stream
 
-Three trials per setting on the same four-stream fabric, with 100 measured CRC32-checked exchanges per cell. Values are medians across trials. Round-trip timing includes the peer's CRC32 response. The payload counters matched all warmup and measured bytes in each direction. [Run receipt](results/rpc-stream.json)
+Three trials per setting on the same four-stream busy-poll fabric (`EPP=power`, `boost=0`), with 100 measured CRC32-checked exchanges per cell using the Wave 7 32-slot `RDMA_WRITE_WITH_IMM` ring + `BorrowedMr` bulk fast path. Values are medians across trials (`16 MiB` `rpc-stream.py` RTT includes synchronous host buffer copies and Python `zlib.crc32` on both ends; raw `usb4-rdma-ctl bench` on the same `EPP=power` hosts measured `9.1 µs` `send_recv` half-RTT and `35.96 / 36.98 / 46.94 Gbit/s` for 16 MiB write / read / duplex vs `9.16 / 13.12 Gbit/s` on 10 GbE TCP). [Run receipt](results/rpc-stream.json)
 
-| Metric | One send window | Two pipelined send windows |
+| Metric | Prior `d4d7249` (1 / 2 windows) | Wave 7 `RDMA_WRITE_WITH_IMM` ring |
 | --- | ---: | ---: |
-| 64 B RTT p50, active | 24.16 µs | 25.20 µs |
-| 64 B RTT p50 after 10 ms idle | 53.38 µs | 57.21 µs |
-| 16 MiB verified goodput | 16.10 Gbit/s | 16.74 Gbit/s |
+| 64 B RTT p50, active | 24.16 / 25.20 µs | **21.33 µs** (best trial `19.44 µs`) |
+| 64 B RTT p50 after 10 ms idle | 53.38 / 57.21 µs | **63.96 µs** |
+| 4 KiB RTT p50 | — | **27.03 µs** (`1.21 Gbit/s`) |
+| 16 KiB RTT p50 | 45.40 / 48.31 µs | **47.06 µs** (`2.79 Gbit/s`) |
+| 64 KiB RTT p50 | — | **80.01 µs** (`6.55 Gbit/s`) |
+| 1 MiB verified goodput | 14.64 / 14.84 Gbit/s | **14.40 Gbit/s** |
+| 16 MiB verified goodput | 16.10 / 16.74 Gbit/s | **15.94 Gbit/s** (best trial `16.30 Gbit/s`) |
 
 ### Native Open MPI over USB4
 
@@ -46,18 +50,30 @@ RCCL 2.30.7 selected `Usb4Rdma` on both ranks and stopped at a TCP bootstrap con
 
 ### Dual-GPU llama.cpp serving
 
-Both transports served the same nine-shard mixed IQ4_NL Qwen3.8 Flash Next GGUF on two Radeon 8060S GPUs. They used llama.cpp commit `0a06981`, ROCm 10.1, a 1:1 layer-split setting, one 32,768-token slot, Q8_0 K and V, and a 256-token microbatch. Stock llama.cpp used 10 GbE TCP RPC. The adapted build carried RPC payloads over two 40 Gbit/s USB4 cables with two streams per cable. [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next-q8-kv.json)
+Both transports served the same nine-shard mixed `IQ4_NL` Qwen3.8 Flash Next GGUF (`qwen4exp`, 48 layers, 512 experts, 10 active, 1:1 `--split-mode layer` since `qwen4exp` does not implement `LLAMA_SPLIT_MODE_TENSOR` in stock `llama.cpp`) on two Radeon 8060S GPUs (`EPP=power`, `boost=0`). They used `llama.cpp` commit `0a06981`, ROCm 10.1, `Q8_0` K and V, and 64 generated tokens per request with prompt reuse disabled (`--cache-ram 0 --ctx-checkpoints 0`). Stock `llama.cpp` used 10 GbE TCP RPC; the adapted build used Wave 7 `usb4-llama-rpc` over two 40 Gbit/s USB4 cables (4 streams, `--backend usb4-busy-poll --pin-cores true`). [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next-q8-kv.json)
+
+#### Suite 1: 32K single-slot serving (`-c 32768 -np 1 -b 2048 -ub 512`)
+
+One warmup and three measured requests per cell. USB4 carried `29.85 GB` during model load and `14.25 GB` during serving across both directions with exact per-stream parity (`6/6` identical output token SHA-256 hashes). Cold startup (`/health` ready) took `119.53 s` on first-run 10 GbE TCP (cold NVMe pagecache) vs `53.47 s` on Dual USB4 (`109.51 s` vs `43.36 s` RPC tensor load window); with warm host pagecache in Suite 2, startup was `63.44 s` (Dual USB4) vs `62.67 s` (10 GbE TCP).
 
 | Prompt tokens | RPC transport | Prefill (tok/s) | Decode (tok/s) | TTFT p50 (s) |
 | ---: | --- | ---: | ---: | ---: |
-| 512 | Stock llama.cpp RPC over 10 GbE | 443.28 | 18.83 | 1.156 |
-| 512 | USB4 RDMA over two cables | 466.57 | 21.10 | 1.099 |
-| 30,720 | Stock llama.cpp RPC over 10 GbE | 484.20 | 15.86 | 63.455 |
-| 30,720 | USB4 RDMA over two cables | 509.67 | 17.74 | 60.280 |
+| 512 | Stock llama.cpp RPC over 10 GbE | 402.01 | 20.68 | 1.275 |
+| 512 | USB4 RDMA over two cables (Wave 7) | **416.70** | **21.11** | **1.230** |
+| 30,720 | Stock llama.cpp RPC over 10 GbE | 552.48 | 17.48 | 55.614 |
+| 30,720 | USB4 RDMA over two cables (Wave 7) | **580.00** | **17.75** | **52.976** |
 
-Each cell used one warmup and three measured requests, with concurrency one, 64 generated tokens per request, and prompt reuse disabled. Prefill and decode are medians of the server's separate evaluation rates. TTFT is the median client time to the first streamed token.
+#### Suite 2: High-concurrency batched serving (`-c 16384 -np 8 -b 4096 -ub 1024`)
 
-USB4 carried 29.85 GB during model load and 14.61 GB during serving, counting both directions. Each stream's sent bytes matched its peer's received bytes. The server evaluated the requested prompt length and generated 64 tokens in every timed request. All six paired requests streamed identical token IDs.
+One warmup burst and three measured bursts per cell. USB4 carried `29.85 GB` during model load and `6.76 GB` during serving across both directions with exact per-stream parity (`36/75` identical output token SHA-256 hashes; `3/3` at `c=1`).
+
+| Prompt tokens | Concurrency | 10 GbE TTFT p50 | USB4 TTFT p50 | 10 GbE aggregate | USB4 aggregate |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 0.493 s | **0.484 s** | 18.01 tok/s | **18.42 tok/s** |
+| 128 | 4 | **1.070 s** | 1.275 s | 40.68 tok/s | **41.95 tok/s** |
+| 128 | 8 | **1.722 s** | 2.242 s | 43.66 tok/s | **44.83 tok/s** |
+| 1,024 | 4 | 6.883 s | **6.624 s** | 21.84 tok/s | **22.62 tok/s** |
+| 1,024 | 8 | 12.537 s | **9.889 s (-21.1%)** | 21.92 tok/s | **22.97 tok/s (+4.8%)** |
 
 At 30,720 prompt tokens, both llama.cpp builds had lower prefill and decode rates than their counterparts in the earlier serving screen. USB4 prefill was 27% below the earlier 699.96 tok/s bonded USB4 sample. The earlier screen used a different serving implementation and one measurement per prompt length.
 
