@@ -4,9 +4,7 @@ Version `0.1.0` uses wire protocol and daemon IPC v2 ([crate list](../crates/REA
 
 ## Install the Linux bundle
 
-Download the x86-64 tarball and its `.sha256` file from the same [GitHub release](https://github.com/han-minhee/usb4-rdma/releases).
-The prebuilt bundle requires glibc 2.34 or later. Physical USB4 operation needs
-the kernel support listed in the [two-host setup guide](QUICKSTART.md).
+Download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [GitHub release](https://github.com/han-minhee/usb4-rdma/releases) (requires glibc 2.34+; physical USB4 requires the kernel config in [QUICKSTART.md](QUICKSTART.md)):
 
 ```sh
 sha256sum -c usb4-rdma-linux-x86_64.tar.gz.sha256
@@ -16,41 +14,28 @@ export PATH="$PWD/usb4-rdma-linux-x86_64/bin:$PATH"
 usb4-rdma-ctl --version
 ```
 
-The bundle also contains the [Open MPI provider](MPI.md#use-the-release-provider),
-NCCL and RCCL plugins, the `ggml-rpc` library and RPC C header, and launchers
-for vLLM, SGLang, and llama.cpp. The OFI provider needs libfabric 2.7.0 or later
-at runtime. The GPU plugins need the matching CUDA or ROCm runtime when used
-with GPU buffers.
+The bundle also ships the [Open MPI provider](MPI.md#use-the-release-provider) (requires libfabric 2.7.0+), NCCL/RCCL plugins (require CUDA/ROCm for GPU buffers), `libusb4_rpc.so`, `include/usb4_rpc.h`, and launchers for vLLM, SGLang, and `llama.cpp`.
 
 ## Verify and publish crates
 
-Run the preflight from the root of a clean Linux checkout with working
-symlinks, Rust `1.100.0`, and the [development prerequisites](DEVELOPMENT.md).
-The workspace tests require Linux to permit `io_uring` with registered buffers.
-The release check builds the public SDK docs and dry-runs publication for
-all ten packages. It verifies each archive's source revision, README, and
-license, plus the RPC C header and the CLI lockfile.
+From a clean Linux checkout with Rust `1.100.0`, [development prerequisites](DEVELOPMENT.md), and `io_uring` registered-buffer support:
 
 ```sh
 sh scripts/check.sh
 sh scripts/check-release.sh
 ```
 
-After preflight passes, push an annotated `v0.1.0` tag for the verified
-revision. Update the GitHub release draft with the bundle and checksum, then
-publish all ten packages from the same revision. Enter a crates.io token with
-permission to create new crates when `cargo login` prompts for it.
+`check-release.sh` builds `usb4-rdma` docs (`-D warnings`), dry-runs `cargo publish` for all ten crates, and verifies each `.crate` archive's git revision, README, license, `include/usb4_rpc.h`, and `Cargo.lock`.
+
+Tag `v0.1.0`, upload the bundle, and publish all ten crates:
 
 ```sh
 cargo login --registry crates-io && cargo publish --workspace --locked --all-features --registry crates-io
 ```
 
-If publishing is interrupted, check which `0.1.0` versions reached the crates.io
-index. If any crates still need publishing, retry with an `--exclude <crate>`
-for each already indexed `0.1.0` crate.
+If interrupted, re-run with `--exclude <crate>` for any crates already indexed on crates.io.
 
-Once all ten packages are indexed, install the CLI and compile a fresh SDK
-consumer from crates.io.
+Verify both published crates in a temporary directory:
 
 ```sh
 (
@@ -79,15 +64,9 @@ RS
 )
 ```
 
-Download the draft assets into a clean directory and follow the bundle install
-steps. Compare `SOURCE_REVISION` inside the extracted directory with the
-commit that `v0.1.0` points to. Publish the draft after both install paths pass.
-
 ## Build Linux release bundle
 
-Use the same clean x86-64 Linux checkout and development prerequisites as the
-crate preflight, plus the [reference MPI stack](MPI.md#build-from-source).
-Build into a new directory outside the checkout.
+With the same prerequisites plus the [reference MPI stack](MPI.md#build-from-source):
 
 ```sh
 sh scripts/check.sh

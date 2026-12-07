@@ -377,3 +377,40 @@ fn multihop_chain_one_sided_rdma_across_intermediate_node() {
         "expected Node 1 to forward multi-hop RDMA traffic"
     );
 }
+
+#[test]
+fn zero_config_two_node_emulated_rdma() {
+    let cluster = TestCluster::spawn_zero_config();
+    let ctx0 = Context::open(cluster.socket(0)).unwrap();
+    let ctx1 = Context::open(cluster.socket(1)).unwrap();
+    let pd0 = ctx0.alloc_pd();
+    let pd1 = ctx1.alloc_pd();
+    let cq0 = ctx0.create_cq().unwrap();
+    let cq1 = ctx1.create_cq().unwrap();
+
+    let listener1 = pd1.listen().unwrap();
+    let handle1 = listener1.handle();
+    let t = std::thread::spawn(move || {
+        listener1
+            .accept(&cq1, &cq1, Duration::from_secs(5))
+            .unwrap()
+    });
+    let qp0 = pd0.connect(&handle1, &cq0, &cq0).unwrap();
+    let _qp1 = t.join().unwrap();
+
+    let all = AccessFlags::LOCAL_READ
+        | AccessFlags::LOCAL_WRITE
+        | AccessFlags::REMOTE_READ
+        | AccessFlags::REMOTE_WRITE;
+    let mr0 = pd0.alloc_mr(4096, all).unwrap();
+    let mr1 = pd1.alloc_mr(4096, all).unwrap();
+    let payload = b"zero-config usb4-rdma";
+    mr0.write_bytes(0, payload).unwrap();
+    qp0.post_rdma_write(1, &mr0, 0..payload.len(), mr1.rkey(), 0)
+        .unwrap();
+    let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+    assert_eq!(wc.status, WcStatus::Success);
+    let mut got = vec![0u8; payload.len()];
+    mr1.read_bytes(0, &mut got).unwrap();
+    assert_eq!(&got, payload);
+}

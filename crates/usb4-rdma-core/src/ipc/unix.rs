@@ -786,7 +786,9 @@ impl Server {
     }
 
     pub fn bind(path: &Path, welcome: Welcome) -> Result<Self> {
-        if let Some(p) = path.parent() {
+        if let Some(p) = path.parent()
+            && !p.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(p)?;
         }
         use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};

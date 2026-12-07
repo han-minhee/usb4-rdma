@@ -13,8 +13,9 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     os::fd::OwnedFd,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -819,15 +820,15 @@ impl Context {
         })
     }
 
-    /// Connect to the daemon at the path in `USB4_RDMA_SOCKET`.
+    /// Connect to the daemon at [`default_socket_path`].
+    ///
+    /// Uses `USB4_RDMA_SOCKET` when set and non-empty, otherwise
+    /// `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`.
     ///
     /// # Errors
-    /// Returns [`Error::Config`] if the variable is missing or contains
-    /// invalid Unicode, or propagates an error from [`Self::open`].
+    /// Propagates any error from [`Self::open`].
     pub fn open_default() -> Result<Self> {
-        let path = std::env::var("USB4_RDMA_SOCKET")
-            .map_err(|_| Error::Config("USB4_RDMA_SOCKET is not set".into()))?;
-        Self::open(path)
+        Self::open(default_socket_path())
     }
 
     pub fn query_device(&self) -> Result<DeviceAttr> {
@@ -1122,5 +1123,66 @@ impl Drop for CompletionQueue {
         if let Ok(mut inner) = self.inner.lock() {
             inner.cqs.remove(&self.id);
         }
+    }
+}
+
+fn resolve_default_socket(
+    env_socket: Option<OsString>,
+    xdg_runtime_dir: Option<OsString>,
+    uid: u32,
+) -> PathBuf {
+    if let Some(socket) = env_socket.filter(|v| !v.is_empty()) {
+        return PathBuf::from(socket);
+    }
+    if let Some(runtime_dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime_dir).join("usb4-rdma/node.sock");
+    }
+    PathBuf::from(format!("/tmp/usb4-rdma-{uid}/node.sock"))
+}
+
+/// Resolve the default daemon Unix socket path.
+///
+/// Checks `USB4_RDMA_SOCKET`, then `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`,
+/// and finally `/tmp/usb4-rdma-<uid>/node.sock`.
+pub fn default_socket_path() -> PathBuf {
+    // SAFETY: `geteuid` takes no pointers and always succeeds returning the caller's EUID.
+    let uid = unsafe { libc::geteuid() };
+    resolve_default_socket(
+        std::env::var_os("USB4_RDMA_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        uid,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_socket_prefers_env_then_xdg_then_uid_tmp() {
+        assert_eq!(
+            resolve_default_socket(
+                Some(OsString::from("/custom/node.sock")),
+                Some(OsString::from("/run/user/1000")),
+                1000,
+            ),
+            PathBuf::from("/custom/node.sock")
+        );
+        assert_eq!(
+            resolve_default_socket(
+                Some(OsString::new()),
+                Some(OsString::from("/run/user/1000")),
+                1000,
+            ),
+            PathBuf::from("/run/user/1000/usb4-rdma/node.sock")
+        );
+        assert_eq!(
+            resolve_default_socket(None, Some(OsString::new()), 1000),
+            PathBuf::from("/tmp/usb4-rdma-1000/node.sock")
+        );
+        assert_eq!(
+            resolve_default_socket(None, None, 0),
+            PathBuf::from("/tmp/usb4-rdma-0/node.sock")
+        );
     }
 }

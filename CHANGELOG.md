@@ -4,18 +4,10 @@
 
 ### Highlights
 
-- The USB4STREAM daemon and `usb4-rdma` Rust SDK support bonded links, tagged
-  send and receive, one-sided reads and writes, and shared `memfd` registration. The Linux daemon
-  supports `io_uring` and ConfigFS busy-poll backends. [Wire protocol](docs/PROTOCOL.md)
-- The Open MPI provider exposes `FI_EP_RDM` for host messaging, collectives,
-  and manual-progress RMA with libfabric 2.7.0 or later. [MPI guide](docs/MPI.md)
-- The NCCL and RCCL Net v12 plugins use pinned host staging for GPU buffers.
-  The release includes launchers for [vLLM](adapters/vllm/README.md) and
-  [SGLang](adapters/sglang/README.md).
-- The [llama.cpp adapter](adapters/llama-rpc/README.md) includes the `ggml-rpc`
-  shared library and [C header](include/usb4_rpc.h), with pipelined sends and
-  double-buffered receives.
-- `usb4-sim` provides in-memory and Unix-socket transports for software testing.
+- **Daemon & Rust SDK**: `usb4-rdma-ctl` and `usb4-rdma` support multi-link bonding, tagged `SEND`/`RECV`, one-sided `RDMA_WRITE`/`RDMA_READ`, and shared `memfd` registration over `io_uring` and ConfigFS busy-poll backends, with zero-config two-host defaults (`init --apply`, `serve`, `Context::open_default()`). [Wire protocol](docs/PROTOCOL.md)
+- **Open MPI provider**: `FI_EP_RDM` provider for host messaging, collectives, and manual-progress RMA with libfabric 2.7.0+. [MPI guide](docs/MPI.md)
+- **NCCL / RCCL plugin**: Net v12 plugin with pinned host staging for GPU buffers and launchers for [vLLM](adapters/vllm/README.md) and [SGLang](adapters/sglang/README.md).
+- **llama.cpp adapter**: `libusb4_rpc.so` (`include/usb4_rpc.h`) with pipelined sends and double-buffered receives. [Adapter guide](adapters/llama-rpc/README.md)
+- **Software emulation**: `usb4-sim` and `--emulated-dir` provide in-memory and Unix-socket transports for hardware-free testing.
 
-[Installation and runtime requirements](docs/RELEASE.md#install-the-linux-bundle) ·
-[Crate list](crates/README.md) · [Two-host setup](docs/QUICKSTART.md)
+[Quickstart](docs/QUICKSTART.md) · [Crate list](crates/README.md) · [Release](docs/RELEASE.md)
