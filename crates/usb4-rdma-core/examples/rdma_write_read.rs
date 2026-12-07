@@ -1,5 +1,5 @@
 //! Self-contained example demonstrating one-sided RDMA_WRITE, RDMA_READ, and SEND/RECV
-//! across two emulated `usb4-rdma-ctl` nodes.
+//! across two emulated `usb4-rdmad` nodes.
 
 mod support;
 

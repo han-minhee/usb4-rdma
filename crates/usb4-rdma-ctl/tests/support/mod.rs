@@ -51,7 +51,7 @@ impl TestCluster {
         let emu_dir = dir.join("emu");
         fs::create_dir_all(&emu_dir).unwrap();
 
-        let bin = env!("CARGO_BIN_EXE_usb4-rdma-ctl");
+        let bin = env!("CARGO_BIN_EXE_usb4-rdmad");
         let mut cluster = Self {
             dir,
             children: Vec::new(),
@@ -61,7 +61,6 @@ impl TestCluster {
         for &node in node_ids {
             let sock = cluster.dir.join(format!("n{node}.sock"));
             let mut command = Command::new(bin);
-            command.arg("serve");
             if let Some(cfg) = cfg {
                 command.args([
                     "--config",
@@ -108,7 +107,7 @@ impl TestCluster {
             } else {
                 cluster
                     .children
-                    .push(command.spawn().expect("spawn usb4-rdma-ctl"));
+                    .push(command.spawn().expect("spawn usb4-rdmad"));
             }
             cluster.sockets.push(sock);
         }

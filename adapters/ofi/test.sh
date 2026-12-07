@@ -3,8 +3,10 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 target=${CARGO_TARGET_DIR:-"$repo/target"}
-daemon="$target/release/usb4-rdma-ctl"
+daemon="$target/release/usb4-rdmad"
+ctl="$target/release/usb4-rdma-ctl"
 test -x "$daemon"
+test -x "$ctl"
 test -f "$target/release/libusb4-fi.so"
 work=$(mktemp -d /tmp/u4rd-ofi.XXXXXX)
 pids=
@@ -42,13 +44,13 @@ controller_a = "test"
 controller_b = "test"
 CONFIG
 for node in 0 1; do
-    "$daemon" serve --config "$work/cluster.toml" --node "$node" \
+    "$daemon" --config "$work/cluster.toml" --node "$node" \
         --socket "$work/$node.sock" --backend emulated --emulated-dir "$work/links" >"$work/node-$node.log" 2>&1 &
     pids="$pids $!"
 done
 for node in 0 1; do
     attempts=0
-    until "$daemon" monitor --socket "$work/$node.sock" 2>/dev/null | grep -q '"fabric_ready":true'; do
+    until "$ctl" monitor --socket "$work/$node.sock" 2>/dev/null | grep -q '"fabric_ready":true'; do
         attempts=$((attempts + 1))
         if [ "$attempts" -ge 100 ]; then cat "$work"/node-*.log >&2; exit 1; fi
         sleep .1
@@ -72,5 +74,5 @@ timeout 120 mpirun --oversubscribe -np 4 --mca mpi_add_procs_cutoff 9 --mca pml 
     --mca mtl_ofi_disable_hmem 1 --mca mtl_ofi_av table \
     -x FI_PROVIDER -x FI_PROVIDER_PATH "$work/rank" "$@"
 for node in 0 1; do
-    "$daemon" monitor --socket "$work/$node.sock" --links
+    "$ctl" monitor --socket "$work/$node.sock" --links
 done

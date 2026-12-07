@@ -2,7 +2,7 @@
 
 ## 1. Host RDMA vs. 10 GbE TCP
 
-With the fabric running (`usb4-rdma-ctl serve` / `serve -n 1`), run the built-in benchmark pair directly:
+With the fabric running (`usb4-rdmad` / `usb4-rdmad -n 1`), run the built-in benchmark pair directly:
 
 ```sh
 # Node 1 (peer)
@@ -105,5 +105,5 @@ python3 benchmarks/gemma-inference.py --url http://127.0.0.1:30000 \
 
 ## Operational hygiene
 
-- Stop `usb4-rdma-ctl` with `SIGTERM`/`SIGINT` (never `SIGKILL`) so the kernel USB4 driver deactivates hops cleanly.
+- Stop `usb4-rdmad` with `SIGTERM`/`SIGINT` (never `SIGKILL`) so the kernel USB4 driver deactivates hops cleanly.
 - Run client containers under the daemon's UID (`--user $(id -u):$(id -g)`) to satisfy `SO_PEERCRED` checks.

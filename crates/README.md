@@ -7,7 +7,7 @@ cargo add usb4-rdma
 cargo install usb4-rdma-ctl --version 0.1.0 --locked
 ```
 
-Provision the link (`sudo usb4-rdma-ctl init --apply`), start the daemon (`usb4-rdma-ctl serve` on node 0, `usb4-rdma-ctl serve -n 1` on node 1), and connect from Rust with `usb4_rdma::Context::open_default()`. No config file or `USB4_RDMA_SOCKET` override is required for two-host setups (`open_default()` checks `USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, then `/tmp/usb4-rdma-<uid>/node.sock`).
+Provision the link (`sudo usb4-rdma-ctl init --apply`), start the daemon (`usb4-rdmad` on node 0, `usb4-rdmad -n 1` on node 1), and connect from Rust with `usb4_rdma::Context::open_default()`. No config file or `USB4_RDMA_SOCKET` override is required for two-host setups (`open_default()` checks `USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, then `/tmp/usb4-rdma-<uid>/node.sock`).
 
 See the [quickstart](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md), [SDK API docs](https://docs.rs/usb4-rdma), and [emulation examples](https://github.com/han-minhee/usb4-rdma/tree/main/crates/usb4-rdma-core/examples).
 
@@ -15,7 +15,7 @@ See the [quickstart](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUIC
 | --- | --- |
 | `usb4-rdma` | Public Rust SDK |
 | `usb4-rdma-core` | Daemon IPC client, fabric runtime, and low-level interfaces |
-| `usb4-rdma-ctl` | Daemon, endpoint management, and benchmarks |
+| `usb4-rdma-ctl` | Daemon (`usb4-rdmad`), endpoint management (`usb4-rdma-ctl`), and benchmarks |
 | `usb4-proto` | Portable wire codec and stream framing |
 | `usb4-stream-hal` | USB4STREAM, bonded links, and optional Linux `uring` |
 | `usb4-sim` | In-memory and Unix-socket transports for tests |

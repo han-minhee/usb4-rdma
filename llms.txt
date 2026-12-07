@@ -1,10 +1,10 @@
 # usb4-rdma
 
 > A userspace RDMA fabric over USB4STREAM. The public Rust SDK is
-> `usb4-rdma` and the daemon ships in `usb4-rdma-ctl`.
+> `usb4-rdma`, and the `usb4-rdmad` daemon + `usb4-rdma-ctl` CLI ship in `usb4-rdma-ctl`.
 
 Add the SDK with `cargo add usb4-rdma`. Provision endpoints with
-`sudo usb4-rdma-ctl init --apply`, start the daemon with `usb4-rdma-ctl serve`
+`sudo usb4-rdma-ctl init --apply`, start the daemon with `usb4-rdmad`
 (`-n 1` on the peer), and connect with `usb4_rdma::Context::open_default()`
 (resolves `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or
 `/tmp/usb4-rdma-<uid>/node.sock`).
@@ -13,7 +13,8 @@ Add the SDK with `cargo add usb4-rdma`. Provision endpoints with
 - [Architecture](docs/ARCHITECTURE.md): Crate ownership and data flow.
 - [Rust SDK](crates/usb4-rdma/src/lib.rs): Public facade and example.
 - [Crate guide](crates/README.md): Installation and crate roles.
-- [Daemon](crates/usb4-rdma-ctl/src/main.rs): CLI and Linux backends.
+- [Daemon](crates/usb4-rdma-ctl/src/bin/usb4-rdmad.rs): `usb4-rdmad` daemon and Linux backends.
+- [Control CLI](crates/usb4-rdma-ctl/src/main.rs): `usb4-rdma-ctl` provisioning, monitoring, and benchmarks.
 - [Framework launchers](adapters/launch_common.py): Shared preflight and process handling.
 - [Wire protocol](docs/PROTOCOL.md): Frames and ordering.
 - [Memory ownership](docs/MEMORY.md): Registration and completion contracts.

@@ -502,11 +502,12 @@ def run_client(args) -> dict:
 
 def run_self_test(args) -> None:
     profile = os.environ.get("U4RD_PROFILE", "debug")
+    daemon = REPO_ROOT / "target" / profile / "usb4-rdmad"
     ctl = REPO_ROOT / "target" / profile / "usb4-rdma-ctl"
     lib = Path(args.library)
-    if not ctl.exists() or not lib.exists():
+    if not daemon.exists() or not ctl.exists() or not lib.exists():
         raise FileNotFoundError(
-            f"need built {ctl} and {lib}; run `cargo build -p usb4-rdma-ctl -p usb4-nccl-net`"
+            f"need built {daemon}, {ctl}, and {lib}; run `cargo build -p usb4-rdma-ctl -p usb4-nccl-net`"
         )
     tmp = Path(tempfile.mkdtemp(prefix="u4rd-net-v12-selftest-"))
     daemons = []
@@ -528,8 +529,7 @@ def run_self_test(args) -> None:
             sock = tmp / f"n{node}.sock"
             proc = subprocess.Popen(
                 [
-                    str(ctl),
-                    "serve",
+                    str(daemon),
                     "--config",
                     str(cfg),
                     "--node",

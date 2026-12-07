@@ -8,7 +8,16 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "USB4 RDMA link management, daemon, and benchmarks"
+description = "USB4 RDMA daemon (usb4-rdmad) and control CLI (usb4-rdma-ctl)"
+default-run = "usb4-rdma-ctl"
+
+[[bin]]
+name = "usb4-rdma-ctl"
+path = "src/main.rs"
+
+[[bin]]
+name = "usb4-rdmad"
+path = "src/bin/usb4-rdmad.rs"
 
 [features]
 default = ["uring"]
@@ -23,7 +32,6 @@ clap.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 sha2.workspace = true
-
 crc32fast.workspace = true
 serde.workspace = true
 

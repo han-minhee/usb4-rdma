@@ -133,6 +133,6 @@ Measured on healthy single 40 Gbit/s Gen3x2 hardware (`2` stream pairs, payload 
    - `benchmarks/mpi-qualify.c` (`--correctness`, `--bench`) and `adapters/ofi/rma-test.c` for Libfabric / Open MPI.
    - Standalone host net v12 (`libusb4_net.so`) and `ggml-rpc` (`libusb4_rpc.so`) latency & bandwidth harnesses.
 2. **CPU & Syscall Profiling**:
-   - `perf record -F 999 -g` and `perf stat` on `usb4-rdma-ctl serve` during steady-state 64 B latency and 16 MiB duplex transfers, inspecting top hotspots, IPC, cache misses, and context switches.
+   - `perf record -F 999 -g` and `perf stat` on `usb4-rdmad` during steady-state 64 B latency and 16 MiB duplex transfers, inspecting top hotspots, IPC, cache misses, and context switches.
 3. **Correctness & Counter Gates**:
    - Every measurement enforces payload CRC32 or element-wise verification and verifies balanced per-link daemon payload counters via `usb4-rdma-ctl monitor --links`.
