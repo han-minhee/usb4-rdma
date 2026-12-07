@@ -107,11 +107,15 @@ fn non_empty_env_path(name: &str) -> Option<PathBuf> {
 pub(crate) fn resolve_optional_socket(arg: Option<PathBuf>) -> Option<PathBuf> {
     arg.filter(|p| !p.as_os_str().is_empty())
         .or_else(|| non_empty_env_path("USB4_RDMA_SOCKET"))
+        .or_else(|| {
+            let default = usb4_rdma_core::default_socket_path();
+            default.exists().then_some(default)
+        })
 }
 
-fn resolve_socket(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    resolve_optional_socket(arg)
-        .ok_or_else(|| anyhow::anyhow!("--socket is required (or set USB4_RDMA_SOCKET)"))
+pub(crate) fn resolve_socket(arg: Option<PathBuf>) -> PathBuf {
+    arg.filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(usb4_rdma_core::default_socket_path)
 }
 
 fn resolve_backend(
@@ -147,9 +151,9 @@ enum Command {
     },
     /// Preview or apply USB4STREAM ConfigFS endpoint provisioning.
     Init {
-        /// Thunderbolt stream service ID from `doctor` (e.g. 0-1.0).
+        /// Thunderbolt stream service ID from `doctor` (auto-selected when only one exists).
         #[arg(long)]
-        service: String,
+        service: Option<String>,
         /// ConfigFS endpoint name (max 8 bytes).
         #[arg(long, default_value = "u4rd")]
         name: String,
@@ -159,31 +163,42 @@ enum Command {
         /// Outbound HopID (-1 to auto-allocate).
         #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
         out_hopid: i32,
-        /// Kernel DMA ring entry count.
-        #[arg(long, default_value_t = 256)]
-        ring_size: u32,
-        /// Interrupt moderation in nanoseconds (Linux `io_uring` requires 0).
-        #[arg(long, default_value_t = 0)]
-        throttling_ns: u32,
         /// Enable kernel ring polling on this endpoint.
         #[arg(long)]
         busy_poll: bool,
         /// Write the ConfigFS attributes instead of only printing a preview.
         #[arg(long)]
         apply: bool,
+        /// Kernel DMA ring entry count.
+        #[arg(long, default_value_t = 256, help_heading = "Advanced")]
+        ring_size: u32,
+        /// Interrupt moderation in nanoseconds (Linux `io_uring` requires 0).
+        #[arg(long, default_value_t = 0, help_heading = "Advanced")]
+        throttling_ns: u32,
         /// USB4STREAM ConfigFS root directory.
-        #[arg(long, default_value = "/sys/kernel/config/thunderbolt/stream")]
+        #[arg(
+            long,
+            default_value = "/sys/kernel/config/thunderbolt/stream",
+            help_heading = "Advanced"
+        )]
         configfs: PathBuf,
+        /// Thunderbolt sysfs root directory for `--service` auto-detection.
+        #[arg(
+            long,
+            default_value = "/sys/bus/thunderbolt/devices",
+            help_heading = "Advanced"
+        )]
+        sysfs: PathBuf,
     },
     /// Start the per-host USB4 RDMA fabric daemon.
     Serve {
-        /// Cluster topology TOML file.
+        /// Cluster topology TOML file (omit for zero-config two-node mode).
         #[arg(short = 'c', long)]
-        config: PathBuf,
-        /// Local node ID from `--config`.
-        #[arg(short = 'n', long)]
+        config: Option<PathBuf>,
+        /// Local node ID (`0` or `1` in zero-config mode, or from `--config`).
+        #[arg(short = 'n', long, default_value_t = 0)]
         node: u32,
-        /// Local IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
+        /// Local IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
         #[arg(short = 's', long)]
         socket: Option<PathBuf>,
         /// Transport backend (defaults to `emulated` with `--emulated-dir`, else `uring`).
@@ -192,34 +207,57 @@ enum Command {
         /// Directory for software-emulated links (implies `--backend emulated`).
         #[arg(long)]
         emulated_dir: Option<PathBuf>,
+        /// Explicit ConfigFS endpoint path(s) for zero-config two-node mode.
+        #[arg(
+            short = 'e',
+            long = "endpoint",
+            value_name = "PATH",
+            conflicts_with = "config"
+        )]
+        endpoints: Vec<PathBuf>,
+        /// Cluster epoch for zero-config two-node mode.
+        #[arg(long, default_value_t = 1, conflicts_with = "config")]
+        epoch: u64,
+        /// USB4STREAM ConfigFS root for zero-config endpoint discovery.
+        #[arg(
+            long,
+            default_value = "/sys/kernel/config/thunderbolt/stream",
+            help_heading = "Advanced"
+        )]
+        configfs: PathBuf,
         /// Maximum total bytes of daemon-mapped client remote MRs (accepts K/M/G suffixes).
-        #[arg(long, default_value = "2G", value_parser = parse_byte_size_usize)]
+        #[arg(
+            long,
+            default_value = "2G",
+            value_parser = parse_byte_size_usize,
+            help_heading = "Tuning"
+        )]
         max_mr_bytes: usize,
         /// Enable `IORING_SETUP_SQPOLL` (requires `uring` or `emulated-uring`).
-        #[arg(long)]
+        #[arg(long, help_heading = "Tuning")]
         sqpoll: bool,
         /// Post-progress spin budget in microseconds (usb4: 200, busy-poll: 500, otherwise: 0).
-        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=10000))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=10000), help_heading = "Tuning")]
         spin_us: Option<u64>,
         /// Active probe interval in microseconds (usb4: 100, busy-poll: 50, otherwise: 1000).
-        #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000), help_heading = "Tuning")]
         active_probe_us: Option<u64>,
         /// Run each link on a dedicated I/O worker (default true for `usb4` and `usb4-busy-poll`).
-        #[arg(long, action = clap::ArgAction::Set)]
+        #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
         threaded: Option<bool>,
         /// Pin the reactor and link workers to physical cores on the primary L3 cache/CCD (default true for `usb4` and `usb4-busy-poll`).
-        #[arg(long, action = clap::ArgAction::Set)]
+        #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
         pin_cores: Option<bool>,
         /// Wait for a coordinated stop on an inherited Unix stream descriptor.
-        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
+        #[arg(long, hide = true, value_parser = clap::value_parser!(i32).range(3..))]
         shutdown_fd: Option<i32>,
         /// Time allowed for the entire stop exchange in milliseconds.
-        #[arg(long, requires = "shutdown_fd", value_parser = clap::value_parser!(u64).range(1..=30000))]
+        #[arg(long, hide = true, requires = "shutdown_fd", value_parser = clap::value_parser!(u64).range(1..=30000))]
         shutdown_timeout_ms: Option<u64>,
     },
     /// Query live daemon readiness and frame/payload counters.
     Monitor {
-        /// Local IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
+        /// Local IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
         #[arg(short = 's', long)]
         socket: Option<PathBuf>,
         /// Include per-link payload counters in local config link order.
@@ -246,6 +284,7 @@ fn main() -> anyhow::Result<()> {
             busy_poll,
             apply,
             configfs,
+            sysfs,
         } => cmd_init(InitOpts {
             service,
             name,
@@ -256,6 +295,7 @@ fn main() -> anyhow::Result<()> {
             busy_poll,
             apply,
             configfs: &configfs,
+            sysfs: &sysfs,
         }),
         Command::Serve {
             config,
@@ -263,6 +303,9 @@ fn main() -> anyhow::Result<()> {
             socket,
             backend,
             emulated_dir,
+            endpoints,
+            epoch,
+            configfs,
             max_mr_bytes,
             sqpoll,
             spin_us,
@@ -272,11 +315,14 @@ fn main() -> anyhow::Result<()> {
             shutdown_fd,
             shutdown_timeout_ms,
         } => cmd_serve(ServeOpts {
-            config: &config,
+            config: config.as_deref(),
             node,
             socket,
             backend,
             emulated_dir: emulated_dir.as_deref(),
+            endpoints: &endpoints,
+            epoch,
+            configfs: &configfs,
             max_mr_bytes,
             sqpoll,
             spin_us,
@@ -313,7 +359,7 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
 }
 
 struct InitOpts<'a> {
-    service: String,
+    service: Option<String>,
     name: String,
     in_hopid: i32,
     out_hopid: i32,
@@ -322,6 +368,33 @@ struct InitOpts<'a> {
     busy_poll: bool,
     apply: bool,
     configfs: &'a Path,
+    sysfs: &'a Path,
+}
+
+fn resolve_init_service(
+    service: Option<String>,
+    services: &[configfs::Service],
+    sysfs: &Path,
+) -> anyhow::Result<String> {
+    if let Some(service) = service {
+        return Ok(service);
+    }
+    let supported: Vec<&str> = services
+        .iter()
+        .filter(|s| s.supported)
+        .map(|s| s.name.as_str())
+        .collect();
+    match supported.as_slice() {
+        [] => anyhow::bail!(
+            "no supported USB4STREAM service found under {}; run `usb4-rdma-ctl doctor` or pass --service <id>",
+            sysfs.display()
+        ),
+        [only] => Ok((*only).to_string()),
+        many => anyhow::bail!(
+            "multiple USB4STREAM services found ({}); pass --service <id>",
+            many.join(", ")
+        ),
+    }
 }
 
 fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
@@ -335,7 +408,14 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         busy_poll,
         apply,
         configfs,
+        sysfs,
     } = opts;
+    let service = if let Some(service) = service {
+        service
+    } else {
+        let services = configfs::discover(sysfs)?;
+        resolve_init_service(None, &services, sysfs)?
+    };
     let p = configfs::Provision {
         service,
         name,
@@ -351,10 +431,35 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     if apply {
-        println!(
-            "device={}",
-            p.apply_with_busy_poll(configfs, busy_poll)?.display()
-        );
+        let device = p.apply_with_busy_poll(configfs, busy_poll)?;
+        let ep_dir = configfs.join(&p.service).join(&p.name);
+        let in_hop = std::fs::read_to_string(ep_dir.join("in_hopid"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        let out_hop = std::fs::read_to_string(ep_dir.join("out_hopid"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        match (in_hop.as_deref(), out_hop.as_deref()) {
+            (Some(in_id), Some(out_id)) => {
+                println!(
+                    "device={} in_hopid={in_id} out_hopid={out_id}",
+                    device.display()
+                );
+                if p.in_hopid == -1 || p.out_hopid == -1 {
+                    let mut peer_cmd = format!(
+                        "peer: sudo usb4-rdma-ctl init --in-hopid {out_id} --out-hopid {in_id} --apply"
+                    );
+                    if p.name != "u4rd" {
+                        peer_cmd.push_str(&format!(" --name {}", p.name));
+                    }
+                    if busy_poll {
+                        peer_cmd.push_str(" --busy-poll");
+                    }
+                    println!("{peer_cmd}");
+                }
+            }
+            _ => println!("device={}", device.display()),
+        }
     } else {
         println!("preview only; pass --apply to provision host USB4STREAM endpoints");
     }
@@ -362,11 +467,14 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
 }
 
 struct ServeOpts<'a> {
-    config: &'a Path,
+    config: Option<&'a Path>,
     node: u32,
     socket: Option<PathBuf>,
     backend: Option<Backend>,
     emulated_dir: Option<&'a Path>,
+    endpoints: &'a [PathBuf],
+    epoch: u64,
+    configfs: &'a Path,
     max_mr_bytes: usize,
     sqpoll: bool,
     spin_us: Option<u64>,
@@ -377,6 +485,130 @@ struct ServeOpts<'a> {
     shutdown_timeout_ms: Option<u64>,
 }
 
+struct LocalEndpoint {
+    path: PathBuf,
+    controller: String,
+}
+
+fn endpoint_controller_label(endpoint: &Path) -> String {
+    endpoint
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| endpoint.display().to_string())
+}
+
+fn discover_configfs_endpoints(configfs: &Path) -> anyhow::Result<Vec<LocalEndpoint>> {
+    if !configfs.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for group in std::fs::read_dir(configfs)? {
+        let g = group?.path();
+        if !g.is_dir() {
+            continue;
+        }
+        let service = g
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for entry in std::fs::read_dir(&g)? {
+            let p = entry?.path();
+            if p.is_dir() && p.join("index").is_file() {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                found.push((service.clone(), name, p));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(found
+        .into_iter()
+        .map(|(controller, _, path)| LocalEndpoint { path, controller })
+        .collect())
+}
+
+fn synthesize_two_node_cluster(epoch: u64, link_count: usize) -> anyhow::Result<Cluster> {
+    anyhow::ensure!(epoch > 0, "--epoch must be positive");
+    anyhow::ensure!(link_count > 0, "at least one link is required");
+    let links = (0..link_count)
+        .map(|i| usb4_rdma_core::config::Link {
+            id: format!("link{i}"),
+            a: 0,
+            b: 1,
+            endpoint_a: format!("auto-{i}"),
+            endpoint_b: format!("auto-{i}"),
+            controller_a: format!("ctrl{i}"),
+            controller_b: format!("ctrl{i}"),
+            speed_mbps: 40000,
+        })
+        .collect();
+    let cluster = Cluster {
+        epoch,
+        nodes: vec![
+            usb4_rdma_core::config::Node {
+                id: 0,
+                name: "node0".into(),
+            },
+            usb4_rdma_core::config::Node {
+                id: 1,
+                name: "node1".into(),
+            },
+        ],
+        links,
+        queue_depth: 64,
+        timeout_ms: 10000,
+    };
+    cluster.validate()?;
+    Ok(cluster)
+}
+
+fn resolve_serve_cluster(
+    config: Option<&Path>,
+    node: u32,
+    backend: Backend,
+    endpoints: &[PathBuf],
+    epoch: u64,
+    configfs: &Path,
+) -> anyhow::Result<(Cluster, Option<Vec<LocalEndpoint>>)> {
+    if let Some(path) = config {
+        return Ok((Cluster::load(path)?, None));
+    }
+    anyhow::ensure!(
+        node <= 1,
+        "zero-config mode supports nodes 0 and 1; pass --config for larger topologies"
+    );
+    let emulated = matches!(backend, Backend::Emulated | Backend::EmulatedUring);
+    if emulated {
+        anyhow::ensure!(
+            endpoints.is_empty(),
+            "--endpoint only applies to native USB4 backends"
+        );
+        return Ok((synthesize_two_node_cluster(epoch, 1)?, None));
+    }
+    let local_endpoints: Vec<LocalEndpoint> = if !endpoints.is_empty() {
+        endpoints
+            .iter()
+            .map(|p| LocalEndpoint {
+                path: p.clone(),
+                controller: endpoint_controller_label(p),
+            })
+            .collect()
+    } else {
+        let discovered = discover_configfs_endpoints(configfs)?;
+        anyhow::ensure!(
+            !discovered.is_empty(),
+            "no provisioned USB4STREAM endpoints found; run 'usb4-rdma-ctl init --apply', pass --endpoint, or pass --config"
+        );
+        discovered
+    };
+    let cluster = synthesize_two_node_cluster(epoch, local_endpoints.len())?;
+    Ok((cluster, Some(local_endpoints)))
+}
+
 fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     let ServeOpts {
         config,
@@ -384,6 +616,9 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         socket,
         backend,
         emulated_dir,
+        endpoints,
+        epoch,
+        configfs,
         max_mr_bytes,
         sqpoll,
         spin_us,
@@ -393,7 +628,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         shutdown_fd,
         shutdown_timeout_ms,
     } = opts;
-    let socket = resolve_socket(socket)?;
+    let socket = resolve_socket(socket);
     let backend = resolve_backend(backend, emulated_dir)?;
     let (default_spin_us, default_probe_us, default_threaded) = backend.defaults();
     let spin_us = spin_us.unwrap_or(default_spin_us);
@@ -409,7 +644,8 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         usb4_stream_hal::affinity::pin_current_thread(core0);
     }
     lifecycle::install()?;
-    let c = Cluster::load(config)?;
+    let (c, local_endpoints) =
+        resolve_serve_cluster(config, node, backend, endpoints, epoch, configfs)?;
     let stop_barrier = shutdown_fd
         .map(|fd| {
             lifecycle::ShutdownBarrier::from_inherited_fd(
@@ -426,6 +662,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         node,
         backend,
         emulated_dir,
+        local_endpoints.as_deref(),
         sqpoll,
         threaded,
         spin_us,
@@ -481,7 +718,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
 }
 
 fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
-    let socket = resolve_socket(socket)?;
+    let socket = resolve_socket(socket);
     let mut c = usb4_rdma_core::ipc::Client::connect(&socket)?;
     let slot = c
         .post(
@@ -573,6 +810,7 @@ fn open_links(
     node: u32,
     backend: Backend,
     dir: Option<&Path>,
+    local_endpoints: Option<&[LocalEndpoint]>,
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
@@ -590,13 +828,26 @@ fn open_links(
         spin_us,
     };
     let mut out: Vec<Box<dyn StreamTransport>> = Vec::new();
+    let mut local_idx = 0usize;
     for l in &c.links {
-        let (peer, endpoint, controller) = if l.a == node {
+        let (peer, cfg_endpoint, cfg_controller) = if l.a == node {
             (l.b, &l.endpoint_a, &l.controller_a)
         } else if l.b == node {
             (l.a, &l.endpoint_b, &l.controller_b)
         } else {
             continue;
+        };
+        let (endpoint_str, controller): (String, &str) = if let Some(eps) = local_endpoints {
+            let ep = eps
+                .get(local_idx)
+                .ok_or_else(|| anyhow::anyhow!("local endpoint count mismatch"))?;
+            local_idx += 1;
+            (
+                ep.path.to_string_lossy().into_owned(),
+                ep.controller.as_str(),
+            )
+        } else {
+            (cfg_endpoint.clone(), cfg_controller.as_str())
         };
         use sha2::{Digest, Sha256};
         let group = u64::from_le_bytes(
@@ -624,7 +875,7 @@ fn open_links(
         let link = if emulated {
             open_emulated_link(c, node, l, dir, caps, rt)?
         } else {
-            open_native_link(c, endpoint, caps, rt, pin_core)?
+            open_native_link(c, &endpoint_str, caps, rt, pin_core)?
         };
         out.push(link);
     }
@@ -838,7 +1089,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(config, PathBuf::from("cluster.toml"));
+        assert_eq!(config, Some(PathBuf::from("cluster.toml")));
         assert_eq!(node, 1);
         assert_eq!(socket, Some(PathBuf::from("n1.sock")));
         assert_eq!(max_mr_bytes, 512 * 1024 * 1024);
@@ -848,6 +1099,23 @@ mod tests {
         );
         assert!(resolve_backend(Some(Backend::Usb4), emulated_dir.as_deref()).is_err());
 
+        let Command::Serve {
+            config: default_config,
+            node: default_node,
+            epoch: default_epoch,
+            socket: default_socket,
+            ..
+        } = Cli::try_parse_from(["usb4-rdma-ctl", "serve"])
+            .unwrap()
+            .command
+        else {
+            unreachable!();
+        };
+        assert_eq!(default_config, None);
+        assert_eq!(default_node, 0);
+        assert_eq!(default_epoch, 1);
+        assert_eq!(default_socket, None);
+
         assert!(matches!(
             Cli::try_parse_from(["usb4-rdma-ctl", "monitor", "-s", "n0.sock", "-l"])
                 .unwrap()
@@ -855,6 +1123,15 @@ mod tests {
             Command::Monitor {
                 socket: Some(_),
                 links: true
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["usb4-rdma-ctl", "monitor"])
+                .unwrap()
+                .command,
+            Command::Monitor {
+                socket: None,
+                links: false
             }
         ));
         assert!(matches!(
@@ -873,6 +1150,118 @@ mod tests {
             .command,
             Command::Bench(bench::Command::Client { .. })
         ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "usb4-rdma-ctl",
+                "bench",
+                "client",
+                "-p",
+                "198.51.100.2",
+                "--rdma-socket",
+                "n0.sock",
+            ])
+            .unwrap()
+            .command,
+            Command::Bench(bench::Command::Client { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_config_cluster_symmetry_and_validation() {
+        let c0 = synthesize_two_node_cluster(1, 2).unwrap();
+        let c1 = synthesize_two_node_cluster(1, 2).unwrap();
+        assert_eq!(c0.digest(), c1.digest());
+        assert_eq!(c0.links.len(), 2);
+
+        assert!(
+            resolve_serve_cluster(
+                None,
+                2,
+                Backend::Emulated,
+                &[],
+                1,
+                Path::new("/nonexistent")
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_serve_cluster(
+                None,
+                0,
+                Backend::Emulated,
+                &[],
+                0,
+                Path::new("/nonexistent")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn configfs_endpoint_discovery_sorts_and_filters() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "usb4-ctl-disc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("1-1.0/u4rd")).unwrap();
+        fs::create_dir_all(root.join("0-1.0/u4rd1")).unwrap();
+        fs::create_dir_all(root.join("0-1.0/u4rd0")).unwrap();
+        fs::create_dir_all(root.join("0-1.0/incomplete")).unwrap();
+        fs::write(root.join("1-1.0/u4rd/index"), "2\n").unwrap();
+        fs::write(root.join("0-1.0/u4rd1/index"), "1\n").unwrap();
+        fs::write(root.join("0-1.0/u4rd0/index"), "0\n").unwrap();
+
+        let eps = discover_configfs_endpoints(&root).unwrap();
+        let names: Vec<(&str, String)> = eps
+            .iter()
+            .map(|ep| {
+                (
+                    ep.controller.as_str(),
+                    ep.path.file_name().unwrap().to_string_lossy().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("0-1.0", "u4rd0".to_string()),
+                ("0-1.0", "u4rd1".to_string()),
+                ("1-1.0", "u4rd".to_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_service_auto_selection() {
+        let svc = |name: &str, supported: bool| configfs::Service {
+            name: name.into(),
+            protocol: "stream".into(),
+            protocol_id: Some(1),
+            protocol_version: Some(1),
+            supported,
+            negotiated_speed: None,
+            peer_uuid: None,
+            controller: None,
+        };
+        let sysfs = Path::new("/sys/bus/thunderbolt/devices");
+        assert!(resolve_init_service(None, &[], sysfs).is_err());
+        assert!(resolve_init_service(None, &[svc("0-1.0", false)], sysfs).is_err());
+        assert_eq!(
+            resolve_init_service(None, &[svc("0-1.0", true), svc("0-2.0", false)], sysfs).unwrap(),
+            "0-1.0"
+        );
+        assert!(
+            resolve_init_service(None, &[svc("0-1.0", true), svc("1-1.0", true)], sysfs).is_err()
+        );
     }
 
     #[test]

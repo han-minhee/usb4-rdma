@@ -31,6 +31,22 @@ impl TestCluster {
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("cluster.toml");
         fs::write(&cfg, config_toml).unwrap();
+        Self::spawn_with_args(dir, node_ids, Some(&cfg), controlled_stop)
+    }
+
+    pub(super) fn spawn_zero_config() -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("u4rd-zero-cfg-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self::spawn_with_args(dir, &[0, 1], None, false)
+    }
+
+    fn spawn_with_args(
+        dir: PathBuf,
+        node_ids: &[u32],
+        cfg: Option<&Path>,
+        controlled_stop: bool,
+    ) -> Self {
         let emu_dir = dir.join("emu");
         fs::create_dir_all(&emu_dir).unwrap();
 
@@ -44,17 +60,16 @@ impl TestCluster {
         for &node in node_ids {
             let sock = cluster.dir.join(format!("n{node}.sock"));
             let mut command = Command::new(bin);
+            command.arg("serve");
+            if let Some(cfg) = cfg {
+                command.args(["--config", cfg.to_str().unwrap(), "--node", &node.to_string()]);
+            } else if node != 0 {
+                command.args(["-n", &node.to_string()]);
+            }
             command
                 .args([
-                    "serve",
-                    "--config",
-                    cfg.to_str().unwrap(),
-                    "--node",
-                    &node.to_string(),
                     "--socket",
                     sock.to_str().unwrap(),
-                    "--backend",
-                    "emulated",
                     "--emulated-dir",
                     emu_dir.to_str().unwrap(),
                 ])

@@ -2,7 +2,6 @@ use crate::bindings::*;
 use std::{
     ffi::{c_int, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     sync::{Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
@@ -276,9 +275,8 @@ pub unsafe extern "C" fn init(
         let state = STATE.get_or_init(|| Mutex::new(None));
         let mut state = state.lock().map_err(|_| INTERNAL)?;
         if state.is_none() {
-            let path = std::env::var("USB4_RDMA_SOCKET")
-                .unwrap_or_else(|_| "/run/usb4-rdma/node.sock".into());
-            let client = Client::connect(Path::new(&path)).map_err(map_error)?;
+            let path = usb4_rdma_core::default_socket_path();
+            let client = Client::connect(&path).map_err(map_error)?;
             let speed = std::env::var("USB4_RDMA_SPEED_MBPS")
                 .ok()
                 .and_then(|s| s.parse::<c_int>().ok())

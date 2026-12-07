@@ -1,14 +1,8 @@
 # Development
 
-Use Linux and the Rust toolchain pinned in `rust-toolchain.toml`. The full
-workspace check needs a C11 compiler, Python 3, `pkg-config`, and libfabric
-2.7.0 or later development headers for the native OFI provider.
-`scripts/test-plugins.sh` uses `cbindgen` 0.29.2 to verify the RPC header. The
-published RPC crate includes the checked-in header for C consumers.
+Use the Rust toolchain in `rust-toolchain.toml`, a C11 compiler, Python 3, `pkg-config`, and libfabric 2.7.0+ headers for the OFI provider. `scripts/test-plugins.sh` also uses `cbindgen` 0.29.2 to verify `include/usb4_rpc.h`.
 
-The workspace tests require `io_uring` with registered buffers and run without
-USB4 hardware or GPU SDKs. Locate symbols with `rg` in the owning crate and use
-a focused check during iteration.
+Workspace tests require `io_uring` with registered buffers and run without USB4 hardware or GPU SDKs. Locate symbols with `rg` in the owning crate and use focused checks during iteration:
 
 ```sh
 cargo check --locked -p usb4-rdma-core --message-format=short
@@ -16,32 +10,20 @@ cargo test --locked -p usb4-rdma-core --quiet
 agent-workflow check
 ```
 
-`agent-workflow check` runs `sh scripts/check.sh` and prints the full log path.
-Use `agent-workflow check --stream` for live output.
-
-For the four-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source)
-and run `make -C adapters/ofi && sh adapters/ofi/test.sh`.
-See the [llama.cpp adapter guide](../adapters/llama-rpc/README.md) for the
-`ggml-rpc` fixture.
+`agent-workflow check` runs `sh scripts/check.sh` and prints the full log path (pass `--stream` for live output). For the 4-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source) and run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
 
 ## Daemon CLI and transport backends
 
 | Profile | Mechanism | Notes |
 | --- | --- | --- |
-| `usb4` | Readiness polling (`busy_poll=0`) | Keeps endpoint moderation; `200 µs` spin, `100 µs` active probe |
-| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | Default on Linux; SQPOLL opt-in |
-| `usb4-busy-poll` | Kernel busy polling (`busy_poll=1`) | Per-link workers; `500 µs` spin, `50 µs` active probe |
+| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | Default on Linux; `--sqpoll` opt-in |
+| `usb4` | Readiness polling (`busy_poll=0`) | Keeps endpoint moderation; `200 µs` spin, `100 µs` probe |
+| `usb4-busy-poll` | Kernel busy polling (`busy_poll=1`) | Per-link workers; `500 µs` spin, `50 µs` probe |
 | `emulated` / `emulated-uring` | Unix socket reactor | Software testing (`--emulated-dir` implies `emulated`) |
 
-Requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).
+Native operation requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).
 
-- `serve`, `monitor`, and `bench` fall back to `$USB4_RDMA_SOCKET` when `--socket` / `--rdma-socket` is omitted.
-- `serve --pin-cores <bool>` pins `Service` and per-link `ThreadedLink` workers onto distinct primary L3/CCD physical cores (defaults `true` for `usb4` and `usb4-busy-poll`).
-- `bench --inflight <N>` pipelines `1..=32` concurrent one-sided `RDMA_WRITE` / `RDMA_READ` operations in bandwidth sub-benchmarks.
-- Byte-size flags (`--max-mr-bytes`, `--mr-bytes`, `--bytes`, `--bw-total-bytes`, `--lat-sizes`, `--bw-sizes`) accept `K`/`M`/`G` binary suffixes (`64K`, `4M`, `2G`).
-- Idle `Service` and `ThreadedLink` workers sleep in `ppoll` after `--spin-us` elapses without polling CPU timers, and blocking CQ waits use paired `eventfd` notifications (`client_wake_fd`).
-
-## Fault reporting and coordinated stops
-
-- On link error, heartbeat timeout, or closed stream, `usb4-rdma-ctl serve` logs local node/epoch/port/link ID and exits nonzero cleanly.
-- Paired test harnesses can pass `--shutdown-fd <fd>` (`--shutdown-timeout-ms`, default `5,000 ms`) to coordinate clean `PREPARE`/`PREPARED`/`RELEASE` teardown across both daemons before signaling `SIGTERM`/`SIGINT`.
+- **Optional config & defaults**: `init` auto-detects `--service` when one supported stream service exists; `serve` defaults to node `0`, `--epoch 1`, and auto-discovers ConfigFS endpoints when `-c/--config` is omitted; `serve`, `monitor`, `bench`, and `Context::open_default()` resolve the IPC socket via `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`.
+- **Affinity & idle behavior**: `serve --pin-cores <bool>` pins `Service` and per-link workers to primary L3/CCD physical cores (default `true` for `usb4` / `usb4-busy-poll`). Idle workers sleep in `ppoll` after `--spin-us` elapses; blocking CQ waits use `eventfd` (`client_wake_fd`).
+- **Size flags**: `--max-mr-bytes`, `--mr-bytes`, `--bytes`, `--bw-total-bytes`, `--lat-sizes`, and `--bw-sizes` accept `K`/`M`/`G` binary suffixes (`64K`, `4M`, `2G`).
+- **Faults & coordinated stops**: On link error or timeout, `serve` logs node/epoch/port/link ID and exits nonzero. Internal test harnesses can pass `--shutdown-fd <fd>` (`--shutdown-timeout-ms`, default `5000`) for coordinated `PREPARE`/`PREPARED`/`RELEASE` teardown.

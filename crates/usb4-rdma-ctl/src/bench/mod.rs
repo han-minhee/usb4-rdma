@@ -58,11 +58,11 @@ pub(crate) enum Command {
         /// Control TCP bind address (e.g. `0.0.0.0:19400` or `198.51.100.2:19400`).
         #[arg(short = 'b', long, default_value = "0.0.0.0:19400")]
         bind: String,
-        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
-        #[arg(short = 's', long, alias = "socket")]
-        rdma_socket: Option<PathBuf>,
+        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
+        #[arg(short = 's', long, alias = "rdma-socket")]
+        socket: Option<PathBuf>,
         /// Pre-allocated RDMA memory region size (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize)]
+        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize, help_heading = "Tuning")]
         mr_bytes: usize,
         /// Handle one client session and exit cleanly.
         #[arg(long)]
@@ -73,9 +73,9 @@ pub(crate) enum Command {
         /// Server control TCP address (`host[:port]`, default port `19400`).
         #[arg(short = 'p', long)]
         peer: String,
-        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET`).
-        #[arg(short = 's', long, alias = "socket")]
-        rdma_socket: Option<PathBuf>,
+        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
+        #[arg(short = 's', long, alias = "rdma-socket")]
+        socket: Option<PathBuf>,
         /// Which benchmark suites to execute.
         #[arg(long, value_enum, default_value = "all")]
         suite: Suite,
@@ -83,28 +83,28 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value = "both")]
         only: TransportSelect,
         /// Comma-separated latency message sizes (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64,4K,64K,256K,1M")]
+        #[arg(long, default_value = "64,4K,64K,256K,1M", help_heading = "Tuning")]
         lat_sizes: String,
         /// Comma-separated bandwidth message sizes (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64K,1M,4M,16M")]
+        #[arg(long, default_value = "64K,1M,4M,16M", help_heading = "Tuning")]
         bw_sizes: String,
         /// Comma-separated `f32` element counts for 2-node AllReduce.
-        #[arg(long, default_value = "16384,262144,1048576")]
+        #[arg(long, default_value = "16384,262144,1048576", help_heading = "Tuning")]
         allreduce_elems: String,
         /// Measured latency iterations per size.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, help_heading = "Tuning")]
         lat_iters: usize,
         /// Warmup iterations before latency timing.
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, help_heading = "Tuning")]
         warmup: usize,
         /// Target total bytes transferred per bandwidth test point (accepts K/M/G suffixes).
-        #[arg(long, default_value = "128M", value_parser = super::parse_byte_size)]
+        #[arg(long, default_value = "128M", value_parser = super::parse_byte_size, help_heading = "Tuning")]
         bw_total_bytes: u64,
         /// Local RDMA memory region size (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize)]
+        #[arg(long, default_value = "64M", value_parser = super::parse_byte_size_usize, help_heading = "Tuning")]
         mr_bytes: usize,
         /// Concurrent in-flight RDMA requests during bandwidth tests.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, help_heading = "Tuning")]
         inflight: usize,
         /// Optional path to write structured JSON results.
         #[arg(short = 'o', long)]
@@ -1365,16 +1365,16 @@ pub(crate) fn run(command: Command) -> Result<()> {
         ),
         Command::Server {
             bind,
-            rdma_socket,
+            socket,
             mr_bytes,
             once,
         } => {
-            let rdma_socket = super::resolve_optional_socket(rdma_socket);
+            let rdma_socket = super::resolve_optional_socket(socket);
             run_server(&bind, rdma_socket.as_ref(), mr_bytes, once)
         }
         Command::Client {
             peer,
-            rdma_socket,
+            socket,
             suite,
             only,
             lat_sizes,
@@ -1397,7 +1397,12 @@ pub(crate) fn run(command: Command) -> Result<()> {
                 "iteration count overflow"
             );
             let peer = normalize_peer(&peer);
-            let rdma_socket = super::resolve_optional_socket(rdma_socket);
+            let rdma_socket = match only {
+                TransportSelect::Rdma => Some(super::resolve_socket(socket)),
+                TransportSelect::Both | TransportSelect::Tcp => {
+                    super::resolve_optional_socket(socket)
+                }
+            };
             let lat_sizes = parse_sizes(&lat_sizes)?;
             let bw_sizes = parse_sizes(&bw_sizes)?;
             let allreduce_elems = parse_positive_counts(&allreduce_elems)?;
