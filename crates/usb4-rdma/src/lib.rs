@@ -1,6 +1,6 @@
 //! Client SDK for tagged messaging and one-sided RDMA over USB4.
 //!
-//! Start `usb4-rdma-ctl serve` on each host (`-n 1` on the peer), then connect
+//! Start `usb4-rdmad` on each host (`-n 1` on the peer), then connect
 //! with [`Context::open_default`]. See the [two-host setup guide] for link
 //! provisioning. Use a [`ProtectionDomain`] to register memory and establish
 //! [`QueuePair`]s, and poll the [`CompletionQueue`] before reusing memory for

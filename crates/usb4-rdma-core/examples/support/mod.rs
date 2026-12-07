@@ -19,10 +19,10 @@ impl Cluster {
             .parent()
             .and_then(|p| p.parent())
             .expect("profile dir")
-            .join("usb4-rdma-ctl");
+            .join("usb4-rdmad");
         assert!(
             daemon.exists(),
-            "build usb4-rdma-ctl first (cargo build -p usb4-rdma-ctl)"
+            "build usb4-rdmad first (cargo build -p usb4-rdma-ctl)"
         );
 
         let dir = std::env::temp_dir().join(format!("u4rd-ex-{name}-{}", std::process::id()));
@@ -40,7 +40,7 @@ impl Cluster {
             let sock = cluster.dir.join(format!("n{node}.sock"));
             cluster.children.push(
                 Command::new(&daemon)
-                    .args(["serve", "--config"])
+                    .arg("--config")
                     .arg(&cfg)
                     .arg("--node")
                     .arg(node.to_string())

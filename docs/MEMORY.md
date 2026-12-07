@@ -1,6 +1,6 @@
 # Memory and completion ownership
 
-`usb4-rdma-ctl` runs in a separate process without `CAP_SYS_PTRACE` and supports two memory registration models:
+`usb4-rdmad` runs in a separate process without `CAP_SYS_PTRACE` and supports two memory registration models:
 
 - **Shared MRs (`alloc_mr` / `reg_mr_fd`)**: Page-aligned sealed `memfd` passed via `SCM_RIGHTS`. Handles one-sided `RDMA_WRITE` and `RDMA_READ` inside the daemon without target app involvement and skips app-to-IPC copies (`MAX_CLIENT_MRS = 64`, default `--max-mr-bytes = 2 GiB`).
 - **Borrowed Local MRs (`reg_mr_local`)**: Borrows caller buffers (`LOCAL_READ | LOCAL_WRITE` only; remote access rejected) and stages payloads through a bounded 64-slot (`1 MiB`/slot) shared-memory IPC arena.

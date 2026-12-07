@@ -4,6 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 target=${CARGO_TARGET_DIR:-"$root/target"}
 target=$(CDPATH= cd -- "$target" && pwd)
 profile=${U4RD_PROFILE:-debug}
+daemon="$target/$profile/usb4-rdmad"
 ctl="$target/$profile/usb4-rdma-ctl"
 work=$(mktemp -d)
 pids=
@@ -19,7 +20,7 @@ ln -s "$target/$profile/libusb4_fi.so" "$work/providers/libusb4-fi.so"
 ${CC:-cc} -std=c11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags libfabric) \
     "$root/adapters/ofi/rma-test.c" $(pkg-config --libs libfabric) -o "$work/rma"
 for node in 0 1; do
-    "$ctl" serve --config "$root/examples/two-node.toml" --node "$node" --socket "$work/node$node" \
+    "$daemon" --config "$root/examples/two-node.toml" --node "$node" --socket "$work/node$node" \
         --backend emulated --emulated-dir "$work/links" > "$work/node$node.log" 2>&1 &
     pids="$pids $!"
 done

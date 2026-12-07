@@ -175,9 +175,12 @@ def stop_perf(proc: subprocess.Popen | None) -> None:
 
 def run_emulated_matrix(args, scenarios: list[str]) -> dict:
     artifacts_dir = Path(args.artifacts_dir).resolve()
+    daemon = artifacts_dir / "usb4-rdmad"
     ctl = artifacts_dir / "usb4-rdma-ctl"
     rpc_lib = artifacts_dir / "libusb4_rpc.so"
     net_lib = artifacts_dir / "libusb4_net.so"
+    if not daemon.exists():
+        raise FileNotFoundError(f"missing {daemon}; build `usb4-rdma-ctl` first")
     if not ctl.exists():
         raise FileNotFoundError(f"missing {ctl}; build `usb4-rdma-ctl` first")
 
@@ -196,8 +199,7 @@ def run_emulated_matrix(args, scenarios: list[str]) -> dict:
             sock = work / f"n{node}.sock"
             proc = subprocess.Popen(
                 [
-                    str(ctl),
-                    "serve",
+                    str(daemon),
                     "--config",
                     str(cfg),
                     "--node",

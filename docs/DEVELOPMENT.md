@@ -7,12 +7,12 @@ Workspace tests require `io_uring` with registered buffers and run without USB4 
 ```sh
 cargo check --locked -p usb4-rdma-core --message-format=short
 cargo test --locked -p usb4-rdma-core --quiet
-agent-workflow check
+sh scripts/check.sh
 ```
 
-`agent-workflow check` runs `sh scripts/check.sh` and prints the full log path (pass `--stream` for live output). For the 4-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source) and run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
+`sh scripts/check.sh` runs formatting, clippy, workspace tests, plugin checks, and IPC examples. For the 4-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source) and run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
 
-## Daemon CLI and transport backends
+## Daemon (`usb4-rdmad`) and transport backends
 
 | Profile | Mechanism | Notes |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ agent-workflow check
 
 Native operation requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).
 
-- **Optional config & defaults**: `init` auto-detects `--service` when one supported stream service exists; `serve` defaults to node `0`, `--epoch 1`, and auto-discovers ConfigFS endpoints when `-c/--config` is omitted; `serve`, `monitor`, `bench`, and `Context::open_default()` resolve the IPC socket via `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`.
-- **Affinity & idle behavior**: `serve --pin-cores <bool>` pins `Service` and per-link workers to primary L3/CCD physical cores (default `true` for `usb4` / `usb4-busy-poll`). Idle workers sleep in `ppoll` after `--spin-us` elapses; blocking CQ waits use `eventfd` (`client_wake_fd`).
+- **Optional config & defaults**: `usb4-rdma-ctl init` auto-detects `--service` when one supported stream service exists; `usb4-rdmad` defaults to node `0`, `--epoch 1`, and auto-discovers ConfigFS endpoints when `-c/--config` is omitted; `usb4-rdmad`, `monitor`, `bench`, and `Context::open_default()` resolve the IPC socket via `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`.
+- **Affinity & idle behavior**: `usb4-rdmad --pin-cores <bool>` pins `Service` and per-link workers to primary L3/CCD physical cores (default `true` for `usb4` / `usb4-busy-poll`). Idle workers sleep in `ppoll` after `--spin-us` elapses; blocking CQ waits use `eventfd` (`client_wake_fd`).
 - **Size flags**: `--max-mr-bytes`, `--mr-bytes`, `--bytes`, `--bw-total-bytes`, `--lat-sizes`, and `--bw-sizes` accept `K`/`M`/`G` binary suffixes (`64K`, `4M`, `2G`).
-- **Faults & coordinated stops**: On link error or timeout, `serve` logs node/epoch/port/link ID and exits nonzero. Internal test harnesses can pass `--shutdown-fd <fd>` (`--shutdown-timeout-ms`, default `5000`) for coordinated `PREPARE`/`PREPARED`/`RELEASE` teardown.
+- **Faults & coordinated stops**: On link error or timeout, `usb4-rdmad` logs node/epoch/port/link ID and exits nonzero. Internal test harnesses can pass `--shutdown-fd <fd>` (`--shutdown-timeout-ms`, default `5000`) for coordinated `PREPARE`/`PREPARED`/`RELEASE` teardown.

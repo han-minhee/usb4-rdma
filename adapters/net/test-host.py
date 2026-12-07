@@ -94,6 +94,7 @@ def worker(artifact, receiver):
 def run():
     root = Path(__file__).resolve().parents[2]
     target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / os.environ.get("U4RD_PROFILE", "debug")
+    daemon = target / "usb4-rdmad"
     ctl = target / "usb4-rdma-ctl"
     artifact = target / "libusb4_net.so"
     with tempfile.TemporaryDirectory() as tmp:
@@ -104,7 +105,7 @@ def run():
         try:
             for rank, socket in enumerate(sockets):
                 children.append(subprocess.Popen([
-                    ctl, "serve", "--config", root / "examples/two-node.toml", "--node", str(rank),
+                    daemon, "--config", root / "examples/two-node.toml", "--node", str(rank),
                     "--socket", socket, "--backend", "emulated", "--emulated-dir", work / "links",
                 ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             def ready():

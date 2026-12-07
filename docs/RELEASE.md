@@ -11,6 +11,7 @@ sha256sum -c usb4-rdma-linux-x86_64.tar.gz.sha256
 tar -xzf usb4-rdma-linux-x86_64.tar.gz
 (cd usb4-rdma-linux-x86_64 && sha256sum -c SHA256SUMS)
 export PATH="$PWD/usb4-rdma-linux-x86_64/bin:$PATH"
+usb4-rdmad --version
 usb4-rdma-ctl --version
 ```
 
@@ -44,6 +45,7 @@ Verify both published crates in a temporary directory:
     trap 'rm -rf -- "$install_dir"' EXIT
     cd "$install_dir"
     cargo install --registry crates-io --version '=0.1.0' --locked --root "$install_dir" usb4-rdma-ctl
+    test "$("$install_dir/bin/usb4-rdmad" --version)" = 'usb4-rdmad 0.1.0'
     test "$("$install_dir/bin/usb4-rdma-ctl" --version)" = 'usb4-rdma-ctl 0.1.0'
 
     cargo new --vcs none sdk-smoke

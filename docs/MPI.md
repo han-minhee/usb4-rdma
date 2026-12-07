@@ -1,6 +1,6 @@
 # Open MPI over USB4
 
-The `usb4` libfabric (`FI_EP_RDM`) provider bridges Open MPI (`mtl/ofi`) host-memory point-to-point messaging, collectives, and manual-progress RMA over `usb4-rdma-ctl`.
+The `usb4` libfabric (`FI_EP_RDM`) provider bridges Open MPI (`mtl/ofi`) host-memory point-to-point messaging, collectives, and manual-progress RMA over `usb4-rdmad`.
 
 ## Use the release provider
 

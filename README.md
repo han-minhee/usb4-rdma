@@ -6,13 +6,13 @@
 Userspace RDMA over direct USB4/Thunderbolt cables. A daemon on each
 host owns the USB4STREAM endpoints and stripes traffic across available cables.
 
-![Two hosts run usb4-rdma-ctl. Each Rust SDK client or adapter uses local IPC, and the daemons exchange data over USB4STREAM.](docs/usb4-rdma-topology.svg)
+![Two hosts run usb4-rdmad. Each Rust SDK client or adapter uses local IPC, and the daemons exchange data over USB4STREAM.](docs/usb4-rdma-topology.svg)
 
 ## Quickstart
 
-1. On both hosts, run `cargo build --locked --release -p usb4-rdma-ctl` from this checkout and add the absolute path to `target/release` to your PATH.
+1. Install `usb4-rdmad` and `usb4-rdma-ctl` on both hosts (`cargo install usb4-rdma-ctl --version 0.1.0 --locked`), unpack the [Linux release bundle](docs/RELEASE.md), or build from source (`cargo build --locked --release -p usb4-rdma-ctl`).
 2. Connect the cables. On host A, run `sudo "$(command -v usb4-rdma-ctl)" init --apply`. Run the same command on host B with the printed `--in-hopid` and `--out-hopid` values.
-3. Run `usb4-rdma-ctl serve` on host A and `usb4-rdma-ctl serve -n 1` on host B. Verify with `usb4-rdma-ctl monitor --links`.
+3. Run `usb4-rdmad` on host A and `usb4-rdmad -n 1` on host B. Verify with `usb4-rdma-ctl monitor --links`.
 
 See the [quickstart guide](docs/QUICKSTART.md) for kernel requirements, multi-cable setup, and local emulation.
 
@@ -20,7 +20,7 @@ See the [quickstart guide](docs/QUICKSTART.md) for kernel requirements, multi-ca
 
 | Interface | Use |
 | --- | --- |
-| [Rust SDK](crates/README.md) | Tagged messaging, registered memory, and one-sided reads and writes |
+| [Rust SDK](crates/README.md) | `cargo add usb4-rdma` for tagged messaging, registered memory, and one-sided reads/writes |
 | [Libfabric / Open MPI](docs/MPI.md) | Host messaging and RMA through the `usb4` provider |
 | [NCCL / RCCL](docs/ROCM.md) | GPU collectives with launchers for vLLM and SGLang |
 | [llama.cpp](adapters/llama-rpc/README.md) | Distributed inference through the ggml-rpc adapter |
