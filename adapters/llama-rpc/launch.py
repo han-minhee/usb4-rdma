@@ -40,7 +40,7 @@ def main() -> int:
     env["GGML_RPC_USB4"] = "1"
     env.setdefault("USB4_RPC_PIPELINE_SEND", "1")
     if args.check_env:
-        if not check_env(env, "libusb4_rpc.so", "pass --lib-dir"):
+        if not check_env(args, env, "libusb4_rpc.so", "pass --lib-dir"):
             return 1
         print("[check-env] OK: socket and libusb4_rpc.so resolved")
     return launch(

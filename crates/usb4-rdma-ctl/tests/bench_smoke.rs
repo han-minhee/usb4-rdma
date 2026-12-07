@@ -19,7 +19,7 @@ fn bench_client_server_smoke_emulated_and_tcp() {
     drop(probe);
     let addr = format!("127.0.0.1:{port}");
 
-    let mut srv = Command::new(&bench)
+    let mut srv = Command::new(bench)
         .args([
             "bench",
             "server",
@@ -39,7 +39,7 @@ fn bench_client_server_smoke_emulated_and_tcp() {
     std::thread::sleep(Duration::from_millis(200));
 
     let json_path = cluster.dir.join("out.json");
-    let status = Command::new(&bench)
+    let status = Command::new(bench)
         .args([
             "bench",
             "client",
