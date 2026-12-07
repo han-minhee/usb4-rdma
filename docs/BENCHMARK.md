@@ -29,13 +29,19 @@ python3 scripts/bench-usb4-vs-eth.py run \
 
 ### Raw character-device ceiling (`stream-roofline.c`)
 
-Test `/dev/tbstream*` directly (pass `--busy-poll` for `busy_poll=1`; use `pong`/`ping` for half-RTT):
+Test `/dev/tbstream*` directly (`send`, `recv`, `duplex`, `ping`, `pong`; pass `--busy-poll` for `busy_poll=1`):
 
 ```sh
-cc -O3 -std=c11 -Wall -Wextra -Werror benchmarks/stream-roofline.c -o stream-roofline
+cc -O3 -std=c11 -pthread -Wall -Wextra -Werror benchmarks/stream-roofline.c -o stream-roofline
 ./stream-roofline "$DEVICE" recv "$READY" "$GO" 2048 262144  # start GO on receiver first
 ./stream-roofline "$DEVICE" send "$READY" "$GO" 2048 262144
 ```
+
+### Extended suites & plugin harnesses
+
+- **Extended `bench client` suites**: `--suite send-bw` (two-sided goodput), `--suite mixed` (concurrent bulk `RDMA_WRITE` + latency with `--mixed-bulk-size`, `--mixed-lat-sizes`), `--suite idle-wake` (sleep `--idle-ms` + `eventfd` wakeup), and `--suite verify` (boundary tags/CRCs, unaligned offsets, and ordered `RDMA_WRITE_WITH_IMM`).
+- **`benchmarks/net-v12.py`**: Benchmarks `ncclNetPlugin_v12` latency, unidirectional, and full-duplex bandwidth (`--self-test` runs locally against emulated daemons).
+- **`scripts/bench-matrix.py`**: Runs the full verification/benchmark matrix locally (`--emulated`, optional `--emulated-links 2`) or across two hosts.
 
 ### GGML RPC
 

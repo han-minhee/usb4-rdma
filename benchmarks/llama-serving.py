@@ -87,18 +87,28 @@ def positive_int(text):
     return value
 
 
+def cell_spec(text):
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("expected PROMPT,CONCURRENCY")
+    return positive_int(parts[0]), positive_int(parts[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="HTTP base URL of the running server")
     parser.add_argument("--prompt-tokens", nargs="+", type=positive_int, help="Prompt lengths to measure")
     parser.add_argument("--concurrency", type=positive_int, help="Requests per measured burst")
+    parser.add_argument("--cells", nargs="+", type=cell_spec, help="Explicit PROMPT,CONCURRENCY pairs")
     parser.add_argument("--repeats", type=positive_int, default=REPEATS, help="Measured bursts per cell")
     args = parser.parse_args()
     completion_url = args.url.rstrip("/") + "/completion"
     rng = random.Random(SEED)
     cells = []
     workloads = CELLS
-    if args.prompt_tokens or args.concurrency:
+    if args.cells:
+        workloads = args.cells
+    elif args.prompt_tokens or args.concurrency:
         lengths = args.prompt_tokens or (128, 1024)
         concurrency_values = (args.concurrency,) if args.concurrency else (1, 4)
         workloads = [(length, count) for count in concurrency_values for length in lengths]

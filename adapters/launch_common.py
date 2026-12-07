@@ -13,6 +13,14 @@ import sys
 from pathlib import Path
 
 
+def default_socket():
+    if env_sock := os.environ.get("USB4_RDMA_SOCKET"):
+        return env_sock
+    if xdg := os.environ.get("XDG_RUNTIME_DIR"):
+        return str(Path(xdg) / "usb4-rdma/node.sock")
+    return f"/tmp/usb4-rdma-{os.getuid()}/node.sock"
+
+
 def read_links(ctl, socket_path):
     if ctl and socket_path and os.path.exists(socket_path):
         try:
@@ -74,15 +82,12 @@ def base_env(args):
 
 def check_env(args, env, plugin, hint):
     errors = []
-    sock = env.get("USB4_RDMA_SOCKET", "")
-    if not sock:
-        errors.append("USB4_RDMA_SOCKET is not set (pass --socket or export it)")
-    else:
-        try:
-            if not stat.S_ISSOCK(os.stat(sock).st_mode):
-                errors.append(f"USB4_RDMA_SOCKET '{sock}' exists but is not a Unix socket")
-        except OSError as exc:
-            errors.append(f"USB4_RDMA_SOCKET '{sock}' not accessible: {exc}")
+    sock = env.get("USB4_RDMA_SOCKET") or default_socket()
+    try:
+        if not stat.S_ISSOCK(os.stat(sock).st_mode):
+            errors.append(f"daemon socket '{sock}' exists but is not a Unix socket")
+    except OSError as exc:
+        errors.append(f"daemon socket '{sock}' not accessible: {exc}")
     dirs = env.get("LD_LIBRARY_PATH", "").split(":")
     if args.lib_dir and args.lib_dir not in dirs:
         dirs.insert(0, args.lib_dir)
@@ -102,7 +107,7 @@ def launch(args, env, cmd, display_keys, *, model_error="", per_link=False):
         print(model_error, file=sys.stderr)
         return 2
 
-    sock = args.monitor_socket or env.get("USB4_RDMA_SOCKET", "")
+    sock = args.monitor_socket or env.get("USB4_RDMA_SOCKET") or default_socket()
     before = read_links(args.ctl_bin, sock)
     rc = subprocess.call(cmd, env=env)
     print_link_delta(before, read_links(args.ctl_bin, sock), per_link)
