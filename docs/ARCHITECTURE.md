@@ -1,6 +1,6 @@
 # Architecture
 
-One `usb4-rdma-ctl serve` process per host owns the USB4STREAM endpoints. Applications use the Rust API or load an independent adapter. The reactor is shared across the transport paths and assigns queue pairs, memory keys, credits, and rails.
+One `usb4-rdmad` process per host owns the USB4STREAM endpoints. Applications use the Rust API or load an independent adapter. The reactor is shared across the transport paths and assigns queue pairs, memory keys, credits, and rails.
 
 | Crate | Responsibility |
 | --- | --- |

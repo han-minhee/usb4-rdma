@@ -1,6 +1,6 @@
 # vLLM over USB4 RDMA (`usb4-nccl-net`)
 
-Run distributed vLLM (`TP=2` or `PP=2`) across two GPU hosts connected via `usb4-rdma-ctl` using the `Usb4Rdma` NCCL/RCCL Net v12 plugin.
+Run distributed vLLM (`TP=2` or `PP=2`) across two GPU hosts connected via `usb4-rdmad` using the `Usb4Rdma` NCCL/RCCL Net v12 plugin.
 
 ## 1. Build and stage the plugin
 

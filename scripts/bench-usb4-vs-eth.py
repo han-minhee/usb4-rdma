@@ -232,7 +232,9 @@ def stop_run(host: str, remote_dir: str) -> bool:
     script = r"""
 cd "$1" || exit 1
 running() {
-    [ -e "/proc/$pid/exe" ] && [ "$(readlink "/proc/$pid/exe")" = "$PWD/usb4-rdma-ctl" ]
+    [ -e "/proc/$pid/exe" ] || return 1
+    exe=$(readlink "/proc/$pid/exe")
+    [ "$exe" = "$PWD/usb4-rdmad" ] || [ "$exe" = "$PWD/usb4-rdma-ctl" ]
 }
 for file in bench-server.pid daemon.pid; do
     [ -f "$file" ] || continue
@@ -269,9 +271,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         if len(svcs_a) * args.streams_per_cable > 256:
             sys.exit("error: at most 256 fresh endpoints are supported per host")
 
-    binary = Path(args.artifacts_dir) / "usb4-rdma-ctl"
-    if not binary.is_file():
-        sys.exit(f"error: missing binary {binary}")
+    daemon_binary = Path(args.artifacts_dir) / "usb4-rdmad"
+    ctl_binary = Path(args.artifacts_dir) / "usb4-rdma-ctl"
+    for binary in (daemon_binary, ctl_binary):
+        if not binary.is_file():
+            sys.exit(f"error: missing binary {binary}")
 
     # Preflight disk headroom & ConfigFS before touching either host.
     for label, host in [("host_a", args.host_a), ("host_b", args.host_b)]:
@@ -300,8 +304,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     for host in (args.host_a, args.host_b):
         ssh(host, f"umask 077 && mkdir {shlex.quote(remote_dir)}")
-        scp_to(binary, host, f"{remote_dir}/usb4-rdma-ctl")
-        ssh(host, f"chmod +x {shlex.quote(remote_dir)}/usb4-rdma-ctl")
+        scp_to(daemon_binary, host, f"{remote_dir}/usb4-rdmad")
+        scp_to(ctl_binary, host, f"{remote_dir}/usb4-rdma-ctl")
+        ssh(host, f"chmod +x {shlex.quote(remote_dir)}/usb4-rdmad {shlex.quote(remote_dir)}/usb4-rdma-ctl")
 
     owned_endpoints = [] if create_fresh_endpoints else None
     cfg_local = None
@@ -341,7 +346,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         sock_b = f"{remote_dir}/node1.sock"
         for host, node, sock in [(args.host_a, 0, sock_a), (args.host_b, 1, sock_b)]:
             cmd = (
-                f"nohup {shlex.quote(remote_dir)}/usb4-rdma-ctl serve "
+                f"nohup {shlex.quote(remote_dir)}/usb4-rdmad "
                 f"--config {shlex.quote(remote_dir)}/cluster.toml --node {node} "
                 f"--socket {shlex.quote(sock)} --backend {args.backend} {serve_overrides}"
                 f">{shlex.quote(remote_dir)}/daemon.log 2>&1 < /dev/null & echo $! > {shlex.quote(remote_dir)}/daemon.pid"
@@ -430,7 +435,7 @@ def main() -> int:
     p_run.add_argument("--services-a", required=True, help="Comma-separated USB4 stream services on Host A (e.g. 0-2.0 or 0-2.0,1-2.0)")
     p_run.add_argument("--services-b", required=True, help="Comma-separated USB4 stream services on Host B (e.g. 0-2.1 or 0-2.1,1-2.1)")
     p_run.add_argument("--artifacts-dir", default="target/release",
-                       help="Local directory containing Linux x86_64 usb4-rdma-ctl (default: target/release)")
+                       help="Local directory containing Linux x86_64 usb4-rdmad and usb4-rdma-ctl (default: target/release)")
     p_run.add_argument("--backend", choices=["usb4", "usb4-busy-poll", "uring"], default="uring")
     p_run.add_argument("--stream-prefix", default="u4rd",
                        help="Endpoint prefix (fresh endpoints use the first two ASCII characters)")

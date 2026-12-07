@@ -48,7 +48,7 @@ git archive "$revision" -- README.md CHANGELOG.md LICENSE NOTICE CONTRIBUTING.md
     include docs examples benchmarks adapters/launch_common.py adapters/llama-rpc adapters/vllm adapters/sglang \
     scripts/bench-usb4-vs-eth.py scripts/bench-rocm-rccl.py |
     tar -xf - -C "$bundle"
-cp "$CARGO_TARGET_DIR"/release/usb4-rdma-ctl "$bundle/bin/"
+cp "$CARGO_TARGET_DIR"/release/{usb4-rdmad,usb4-rdma-ctl} "$bundle/bin/"
 cp "$CARGO_TARGET_DIR"/release/lib{usb4-fi,usb4_rpc}.so "$bundle/lib/"
 cp "$work/cuda/release/libusb4_net.so" "$bundle/lib/libnccl-net-usb4.so"
 cp "$work/rocm/release/libusb4_net.so" "$bundle/lib/librccl-net-usb4.so"

@@ -9,6 +9,7 @@ source=$1
 build=$2
 target=${CARGO_TARGET_DIR:-"$root/target"}
 profile=${U4RD_PROFILE:-debug}
+daemon="$target/$profile/usb4-rdmad"
 ctl="$target/$profile/usb4-rdma-ctl"
 work=$(mktemp -d)
 pids=
@@ -26,7 +27,7 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$source/ggml/includ
     "$root/adapters/llama-rpc/rpc-fixture.cpp" -L"$build/bin" -lggml-rpc -lggml-cpu -lggml -lggml-base -o "$work/rpc"
 mkdir "$work/links"
 for node in 0 1; do
-    "$ctl" serve --config "$root/examples/two-node.toml" --node "$node" --socket "$work/node$node" \
+    "$daemon" --config "$root/examples/two-node.toml" --node "$node" --socket "$work/node$node" \
         --backend emulated --emulated-dir "$work/links" > "$work/node$node.log" 2>&1 &
     pids="$pids $!"
 done

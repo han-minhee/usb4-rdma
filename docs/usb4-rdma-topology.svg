@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="672" height="232" viewBox="0 0 672 232" role="img" aria-labelledby="title description">
   <title id="title">Two-host USB4 RDMA topology</title>
-  <desc id="description">On each host, a Rust SDK client or adapter communicates with its local usb4-rdma-ctl daemon over IPC. The daemons exchange data over USB4STREAM on one or more USB4 cables.</desc>
+  <desc id="description">On each host, a Rust SDK client or adapter communicates with its local usb4-rdmad daemon over IPC. The daemons exchange data over USB4STREAM on one or more USB4 cables.</desc>
   <style>
     svg {
       --canvas: #f2f6fb;
@@ -59,8 +59,8 @@
 
   <rect x="36.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
   <rect x="468.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
-  <text x="120" y="183" text-anchor="middle" class="command">usb4-rdma-ctl</text>
-  <text x="552" y="183" text-anchor="middle" class="command">usb4-rdma-ctl</text>
+  <text x="120" y="183" text-anchor="middle" class="command">usb4-rdmad</text>
+  <text x="552" y="183" text-anchor="middle" class="command">usb4-rdmad</text>
 
   <text x="336" y="128" text-anchor="middle" class="transport">USB4STREAM</text>
   <text x="336" y="149" text-anchor="middle" class="label">One or more USB4 cables</text>

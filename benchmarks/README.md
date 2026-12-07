@@ -75,7 +75,7 @@ One warmup burst and three measured bursts per cell. USB4 carried `29.85 GB` dur
 | 1,024 | 4 | 6.883 s | **6.624 s** | 21.84 tok/s | **22.62 tok/s** |
 | 1,024 | 8 | 12.537 s | **9.889 s (-21.1%)** | 21.92 tok/s | **22.97 tok/s (+4.8%)** |
 
-At 30,720 prompt tokens, both llama.cpp builds had lower prefill and decode rates than their counterparts in the earlier serving screen. USB4 prefill was 27% below the earlier 699.96 tok/s bonded USB4 sample. The earlier screen used a different serving implementation and one measurement per prompt length.
+At 30,720 prompt tokens, both llama.cpp builds had lower prefill and decode rates than an earlier serving screen using a different serving implementation and one measurement per prompt length (where bonded USB4 measured 699.96 tok/s).
 
 The SGLang v0.5.23 GGUF loader preflight rejected the Flash Next model type with `Unknown gguf model_type: qwen4_exp`. A fresh peer-to-head TCP check also failed on the benchmark network, where RCCL had stopped during bootstrap. No full-model SGLang serving rates were collected. [SGLang loader](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/model_loader/loader.py#L3039-L3090) · [SGLang Flash Next deployment](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next)
 

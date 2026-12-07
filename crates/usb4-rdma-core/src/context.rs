@@ -783,7 +783,7 @@ fn op_to_wc_opcode(kind: OpKind, recv_imm: bool) -> WcOpcode {
     }
 }
 
-/// Connection to a local daemon started with `usb4-rdma-ctl serve`.
+/// Connection to a local `usb4-rdmad` daemon.
 #[derive(Clone)]
 pub struct Context {
     pub(crate) inner: Arc<Mutex<ContextInner>>,
