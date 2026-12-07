@@ -72,7 +72,7 @@ def base_env(args):
     return env
 
 
-def check_env(env, plugin, hint):
+def check_env(args, env, plugin, hint):
     errors = []
     sock = env.get("USB4_RDMA_SOCKET", "")
     if not sock:
@@ -84,6 +84,8 @@ def check_env(env, plugin, hint):
         except OSError as exc:
             errors.append(f"USB4_RDMA_SOCKET '{sock}' not accessible: {exc}")
     dirs = env.get("LD_LIBRARY_PATH", "").split(":")
+    if args.lib_dir and args.lib_dir not in dirs:
+        dirs.insert(0, args.lib_dir)
     if not any(Path(d, plugin).exists() for d in dirs if d):
         errors.append(f"{plugin} not found in LD_LIBRARY_PATH ({hint})")
     for error in errors:
@@ -143,7 +145,7 @@ def net_main(description, build_command, *, vllm=False):
         env.setdefault("NCCL_SOCKET_IFNAME", args.ifname)
     if args.check_env:
         plugin = "librccl-net-usb4.so" if args.backend == "rocm" else "libnccl-net-usb4.so"
-        if not check_env(env, plugin, f"copy target/release/libusb4_net.so to {plugin}"):
+        if not check_env(args, env, plugin, f"copy target/release/libusb4_net.so to {plugin}"):
             return 1
         print("[check-env] OK: socket and net v12 plugin resolved")
 
