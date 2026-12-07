@@ -34,6 +34,7 @@ impl TestCluster {
         Self::spawn_with_args(dir, node_ids, Some(&cfg), controlled_stop)
     }
 
+    #[allow(dead_code)] // Used by rdma_integration; shared with bench_smoke.
     pub(super) fn spawn_zero_config() -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("u4rd-zero-cfg-{}-{seq}", std::process::id()));
@@ -62,7 +63,12 @@ impl TestCluster {
             let mut command = Command::new(bin);
             command.arg("serve");
             if let Some(cfg) = cfg {
-                command.args(["--config", cfg.to_str().unwrap(), "--node", &node.to_string()]);
+                command.args([
+                    "--config",
+                    cfg.to_str().unwrap(),
+                    "--node",
+                    &node.to_string(),
+                ]);
             } else if node != 0 {
                 command.args(["-n", &node.to_string()]);
             }

@@ -13,7 +13,7 @@ cmake --build /path/to/build --target rpc-server llama-server
 
 Set `GGML_RPC_USB4=1`, `USB4_RDMA_SOCKET`, and `LD_LIBRARY_PATH` on both hosts, or source [env.sh](env.sh) / run `python3 adapters/llama-rpc/launch.py` to export `GGML_RPC_USB4=1` and `USB4_RPC_PIPELINE_SEND=1`. Start `rpc-server` and point `llama-server --rpc` to its private IP endpoint. The TCP connection exchanges the USB4 listener handle. RPC payloads then use the USB4 queue pair. Start from [the USB4 fabric setup](../../docs/QUICKSTART.md).
 
-`usb4_socket.hpp` keeps the single-thread transaction mutex across back-to-back synchronous `receive()` calls while no waiter is queued, and `usb4-llama-rpc` drains RX before reaping overlapped TX ACKs (`send_staged()`) so request-TX and worker-compute overlap.
+`usb4-llama-rpc` runs a credit-based `U4R3` 32-slot × `1 MiB` `RDMA_WRITE_WITH_IMM` ring (`USB4_RPC_PIPELINE_SEND=0` disables multi-slot batching; `USB4_RPC_IDLE_SPIN_US` tunes idle spin), using `reg_mr_local` for zero-copy sends `>= 2 MiB` and staging smaller payloads in the ring.
 
 Verify `USB4STREAM` selection in the transport log, load concurrent tensor ranges, and check payload-byte deltas on both nodes with `usb4-rdma-ctl monitor --links`. Pass `--emulated-dir <dir>` to two `usb4-rdma-ctl serve` nodes for local software verification.
 

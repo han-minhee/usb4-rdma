@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -85,20 +86,49 @@ static int compare_latency(const void *a, const void *b)
     return (left > right) - (left < right);
 }
 
+struct duplex_tx_args {
+    int fd;
+    size_t block;
+    uint64_t rounds;
+    bool busy_poll;
+    const unsigned char *base_pattern;
+    double elapsed_seconds;
+};
+
+static void *duplex_tx_worker(void *arg)
+{
+    struct duplex_tx_args *ctx = arg;
+    unsigned char *tx_buf = malloc(ctx->block);
+    CHECK(tx_buf);
+    memcpy(tx_buf, ctx->base_pattern, ctx->block);
+    const double t0 = monotonic_seconds();
+    for (uint64_t sequence = 0; sequence < ctx->rounds; ++sequence) {
+        for (size_t i = 0; i < sizeof(sequence); ++i)
+            tx_buf[i] = (unsigned char)(sequence >> (i * 8));
+        transfer(ctx->fd, tx_buf, ctx->block, true, ctx->busy_poll);
+    }
+    unsigned char ack[8] = "U4RDOK!";
+    transfer(ctx->fd, ack, sizeof(ack), true, ctx->busy_poll);
+    ctx->elapsed_seconds = monotonic_seconds() - t0;
+    free(tx_buf);
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     const bool busy_poll = argc == 8 && strcmp(argv[7], "--busy-poll") == 0;
     if (argc != 7 && !busy_poll) {
-        fprintf(stderr, "usage: %s DEVICE send|recv READY GO MiB BLOCK_BYTES [--busy-poll]\n"
+        fprintf(stderr, "usage: %s DEVICE send|recv|duplex READY GO MiB BLOCK_BYTES [--busy-poll]\n"
                         "       %s DEVICE ping|pong READY GO ITERS BLOCK_BYTES [--busy-poll]\n",
                 argv[0], argv[0]);
         return EXIT_FAILURE;
     }
     const bool ping = strcmp(argv[2], "ping") == 0;
     const bool pong = strcmp(argv[2], "pong") == 0;
+    const bool duplex = strcmp(argv[2], "duplex") == 0;
     const bool round_trip = ping || pong;
     const bool sending = ping || strcmp(argv[2], "send") == 0;
-    CHECK(sending || pong || strcmp(argv[2], "recv") == 0);
+    CHECK(sending || pong || duplex || strcmp(argv[2], "recv") == 0);
     const size_t block = (size_t)number(argv[6], round_trip ? 8 : 4096, 4 * MIB);
     const uint64_t count = number(argv[5], 1, round_trip ? 65536 : 8192);
     CHECK(round_trip || (count * MIB) % block == 0);
@@ -128,6 +158,48 @@ int main(int argc, char **argv)
     unsigned char ack[8] = "U4RDOK!";
     const double start = monotonic_seconds();
     const double cpu_start = cpu_seconds();
+    if (duplex) {
+        struct duplex_tx_args tx_args = {
+            .fd = fd,
+            .block = block,
+            .rounds = rounds,
+            .busy_poll = busy_poll,
+            .base_pattern = expected,
+            .elapsed_seconds = 0.0,
+        };
+        pthread_t tx_thread;
+        CHECK(pthread_create(&tx_thread, NULL, duplex_tx_worker, &tx_args) == 0);
+        const double rx_t0 = monotonic_seconds();
+        for (uint64_t sequence = 0; sequence < rounds; ++sequence) {
+            for (size_t i = 0; i < sizeof(sequence); ++i)
+                expected[i] = (unsigned char)(sequence >> (i * 8));
+            transfer(fd, data, block, false, busy_poll);
+            CHECK(memcmp(data, expected, block) == 0);
+        }
+        unsigned char received[sizeof(ack)];
+        transfer(fd, received, sizeof(received), false, busy_poll);
+        CHECK(memcmp(received, ack, sizeof(ack)) == 0);
+        const double rx_seconds = monotonic_seconds() - rx_t0;
+        CHECK(pthread_join(tx_thread, NULL) == 0);
+        const double seconds = monotonic_seconds() - start;
+        const double cpu = cpu_seconds() - cpu_start;
+        const uint64_t per_dir = rounds * block;
+        const uint64_t total = per_dir * 2;
+        printf("{\"mode\":\"duplex\",\"bytes\":%" PRIu64 ",\"per_direction_bytes\":%" PRIu64
+               ",\"block\":%zu,\"seconds\":%.9f,\"GBps\":%.6f,"
+               "\"tx_GBps\":%.6f,\"rx_GBps\":%.6f,\"cpu_seconds\":%.6f,\"verified\":true}\n",
+               total, per_dir, block, seconds, total / seconds / 1e9,
+               per_dir / tx_args.elapsed_seconds / 1e9,
+               per_dir / rx_seconds / 1e9, cpu);
+        fflush(stdout);
+        const struct timespec delay = {.tv_nsec = 200000000};
+        nanosleep(&delay, NULL);
+        CHECK(close(fd) == 0);
+        free(data);
+        free(expected);
+        free(latencies);
+        return EXIT_SUCCESS;
+    }
     for (uint64_t sequence = 0; sequence < rounds; ++sequence) {
         for (size_t i = 0; i < sizeof(sequence); ++i)
             expected[i] = (unsigned char)(sequence >> (i * 8));
