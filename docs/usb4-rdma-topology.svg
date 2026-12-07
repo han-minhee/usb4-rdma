@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="672" height="232" viewBox="0 0 672 232" role="img" aria-labelledby="title description">
+  <title id="title">Two-host USB4 RDMA topology</title>
+  <desc id="description">On each host, a Rust SDK client or adapter communicates with its local usb4-rdma-ctl daemon over IPC. The daemons exchange data over USB4STREAM on one or more USB4 cables.</desc>
+  <style>
+    svg {
+      --canvas: #f2f6fb;
+      --panel: #ffffff;
+      --border: #c9d6e7;
+      --text: #132741;
+      --muted: #445b76;
+      --client: #f3f7fc;
+      --daemon: #dce9ff;
+      --daemon-border: #a7c1ec;
+      --accent: #285db8;
+      --bridge: #3b70c4;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --canvas: #0e1726;
+        --panel: #162238;
+        --border: #314766;
+        --text: #e9f1ff;
+        --muted: #adbed7;
+        --client: #1b2b43;
+        --daemon: #213b65;
+        --daemon-border: #44699f;
+        --accent: #bad5ff;
+        --bridge: #86b6ff;
+      }
+    }
+    text { font: 15px system-ui, sans-serif; fill: var(--text); }
+    .heading { font-size: 18px; font-weight: 650; }
+    .label { font-size: 13px; fill: var(--muted); }
+    .command { font: 600 15px ui-monospace, Consolas, monospace; fill: var(--text); }
+    .transport { font-size: 16px; font-weight: 700; fill: var(--accent); }
+    .panel { fill: var(--panel); stroke: var(--border); }
+    .client { fill: var(--client); stroke: var(--border); }
+    .daemon { fill: var(--daemon); stroke: var(--daemon-border); }
+    .ipc { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .cable { fill: none; stroke: var(--bridge); stroke-width: 2.5; stroke-linecap: round; }
+  </style>
+
+  <rect x="0.5" y="0.5" width="671" height="231" rx="20" fill="var(--canvas)" stroke="var(--border)"/>
+  <rect x="20.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
+  <rect x="452.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
+
+  <text x="37" y="53" class="heading">host A</text>
+  <text x="469" y="53" class="heading">host B</text>
+
+  <rect x="36.5" y="68.5" width="167" height="39" rx="10" class="client"/>
+  <rect x="468.5" y="68.5" width="167" height="39" rx="10" class="client"/>
+  <text x="120" y="93" text-anchor="middle">Rust SDK / adapter</text>
+  <text x="552" y="93" text-anchor="middle">Rust SDK / adapter</text>
+
+  <path d="M85 117v31m-3-28 3-3 3 3m-6 25 3 3 3-3" class="ipc"/>
+  <path d="M517 117v31m-3-28 3-3 3 3m-6 25 3 3 3-3" class="ipc"/>
+  <text x="96" y="137" class="label">Local IPC</text>
+  <text x="528" y="137" class="label">Local IPC</text>
+
+  <rect x="36.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
+  <rect x="468.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
+  <text x="120" y="183" text-anchor="middle" class="command">usb4-rdma-ctl</text>
+  <text x="552" y="183" text-anchor="middle" class="command">usb4-rdma-ctl</text>
+
+  <text x="336" y="128" text-anchor="middle" class="transport">USB4STREAM</text>
+  <text x="336" y="149" text-anchor="middle" class="label">One or more USB4 cables</text>
+  <path d="M204 177h36c21 0 24-7 45-7h102c21 0 24 7 45 7h36" class="cable"/>
+  <path d="M240 177c21 0 24 7 45 7h102c21 0 24-7 45-7" class="cable"/>
+  <circle cx="204" cy="177" r="4" fill="var(--bridge)"/>
+  <circle cx="468" cy="177" r="4" fill="var(--bridge)"/>
+</svg>
