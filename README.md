@@ -63,7 +63,7 @@ Measured at commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts 
 | 64 B ping-pong half-RTT p50 | 34.9 µs | **6.7 µs** |
 | 1 MiB host `f32` SUM AllReduce p50 | 1,270 µs | **299.1 µs** |
 
-Dual-GPU `llama.cpp` serving (Qwen3.8 Flash Next IQ4_NL, 32K context, Q8_0 KV) improved long-prompt prefill by 5% (`509.67` vs. `484.20` tok/s) and decode by 12% (`17.74` vs. `15.86` tok/s) over 10 GbE. See [benchmarks](benchmarks/README.md).
+Dual-GPU `llama.cpp` serving (Qwen3.8 Flash Next IQ4_NL, Q8_0 KV) improved `30,720`-token prefill by 5.0% (`580.00` vs. `552.48` tok/s), decode to `17.75` tok/s, and `1,024`-token batched (`c=8`) TTFT by 21.1% (`9.889` vs. `12.537` s) over 10 GbE. See [benchmarks](benchmarks/README.md).
 
 ## Docs
 
