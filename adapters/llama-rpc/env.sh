@@ -1,6 +1,4 @@
 #!/usr/bin/env sh
-# Source this script to configure llama.cpp ggml-rpc over usb4-rdma:
-#   . adapters/llama-rpc/env.sh
 
 if [ -n "${U4RD_LIB:-}" ]; then
     export LD_LIBRARY_PATH="${U4RD_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

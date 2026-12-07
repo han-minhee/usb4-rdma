@@ -6,14 +6,18 @@ workspace check needs a C11 compiler, Python 3, `pkg-config`, and libfabric
 `scripts/test-plugins.sh` uses `cbindgen` 0.29.2 to verify the RPC header. The
 published RPC crate includes the checked-in header for C consumers.
 
-The workspace tests require `io_uring` with registered buffers. They run
-without USB4 hardware or GPU SDKs.
+The workspace tests require `io_uring` with registered buffers and run without
+USB4 hardware or GPU SDKs. Locate symbols with `rg` in the owning crate and use
+a focused check during iteration.
 
 ```sh
-cargo check --locked --workspace
-cargo test --locked --workspace
-sh scripts/check.sh
+cargo check --locked -p usb4-rdma-core --message-format=short
+cargo test --locked -p usb4-rdma-core --quiet
+agent-workflow check
 ```
+
+`agent-workflow check` runs `sh scripts/check.sh` and prints the full log path.
+Use `agent-workflow check --stream` for live output.
 
 For the four-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source)
 and run `make -C adapters/ofi && sh adapters/ofi/test.sh`.

@@ -1,0 +1,154 @@
+"""Shared preflight and process handling for framework launchers."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+def read_links(ctl, socket_path):
+    if ctl and socket_path and os.path.exists(socket_path):
+        try:
+            return json.loads(subprocess.check_output(
+                [ctl, "monitor", "--socket", socket_path, "--links"],
+                text=True, stderr=subprocess.DEVNULL,
+            ))
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+            pass
+    return None
+
+
+def print_link_delta(before, after, per_link):
+    if not before or not after:
+        return
+    tx = after.get("submitted_payload_bytes", 0) - before.get("submitted_payload_bytes", 0)
+    rx = after.get("received_payload_bytes", 0) - before.get("received_payload_bytes", 0)
+    print(f"[usb4-rdma] payload delta: tx={tx} B, rx={rx} B", file=sys.stderr)
+    old, new = before.get("links", []), after.get("links", [])
+    if per_link and new and len(old) == len(new):
+        parts = []
+        for idx, (previous, current) in enumerate(zip(old, new)):
+            tx = current.get("tx_payload_bytes", current.get("tx", 0)) - previous.get(
+                "tx_payload_bytes", previous.get("tx", 0)
+            )
+            rx = current.get("rx_payload_bytes", current.get("rx", 0)) - previous.get(
+                "rx_payload_bytes", previous.get("rx", 0)
+            )
+            parts.append(f"link{idx}(tx={tx},rx={rx})")
+        print(f"[usb4-rdma] per-link deltas: {' '.join(parts)}", file=sys.stderr)
+
+
+def add_socket_args(parser):
+    parser.add_argument("--socket", default="")
+    parser.add_argument("--monitor-socket", default="")
+    parser.add_argument("--lib-dir", default="")
+    parser.add_argument("--ctl-bin", default=shutil.which("usb4-rdma-ctl") or "")
+
+
+def parse_launch_args(parser):
+    parser.add_argument("--check-env", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("extra", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.extra and args.extra[0] == "--":
+        args.extra = args.extra[1:]
+    return args
+
+
+def base_env(args):
+    env = os.environ.copy()
+    if args.lib_dir:
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{args.lib_dir}:{prev}" if prev else args.lib_dir
+    if args.socket:
+        env["USB4_RDMA_SOCKET"] = args.socket
+    return env
+
+
+def check_env(env, plugin, hint):
+    errors = []
+    sock = env.get("USB4_RDMA_SOCKET", "")
+    if not sock:
+        errors.append("USB4_RDMA_SOCKET is not set (pass --socket or export it)")
+    else:
+        try:
+            if not stat.S_ISSOCK(os.stat(sock).st_mode):
+                errors.append(f"USB4_RDMA_SOCKET '{sock}' exists but is not a Unix socket")
+        except OSError as exc:
+            errors.append(f"USB4_RDMA_SOCKET '{sock}' not accessible: {exc}")
+    dirs = env.get("LD_LIBRARY_PATH", "").split(":")
+    if not any(Path(d, plugin).exists() for d in dirs if d):
+        errors.append(f"{plugin} not found in LD_LIBRARY_PATH ({hint})")
+    for error in errors:
+        print(f"[check-env] FAIL: {error}", file=sys.stderr)
+    return not errors
+
+
+def launch(args, env, cmd, display_keys, *, model_error="", per_link=False):
+    if args.dry_run:
+        print("ENV:", {key: env[key] for key in display_keys if key in env})
+        print("CMD:", shlex.join(cmd))
+        return 0
+    if model_error and not args.model:
+        print(model_error, file=sys.stderr)
+        return 2
+
+    sock = args.monitor_socket or env.get("USB4_RDMA_SOCKET", "")
+    before = read_links(args.ctl_bin, sock)
+    rc = subprocess.call(cmd, env=env)
+    print_link_delta(before, read_links(args.ctl_bin, sock), per_link)
+    return rc
+
+
+def net_main(description, build_command, *, vllm=False):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--backend", choices=("rocm", "cuda"), default="rocm")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--tp", type=int, default=2)
+    parser.add_argument("--pp" if vllm else "--ep", type=int, default=1)
+    parser.add_argument("--nnodes", type=int, default=2)
+    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument("--master-addr", default="127.0.0.1")
+    parser.add_argument("--master-port", type=int, default=29500)
+    if vllm:
+        parser.add_argument("--host-ip", default="")
+    parser.add_argument("--ifname", default="")
+    add_socket_args(parser)
+    parser.add_argument("--speed-mbps", type=int, default=80000)
+    parser.add_argument("--buffsize", type=int, default=16 * 1024 * 1024)
+    parser.add_argument("--channels", type=int, default=4)
+    args = parse_launch_args(parser)
+
+    options = {
+        "NCCL_NET": "Usb4Rdma",
+        "NCCL_NET_PLUGIN": "usb4",
+        "NCCL_NET_GDR_LEVEL": "LOC",
+        "NCCL_BUFFSIZE": str(args.buffsize),
+        "NCCL_MIN_NCHANNELS": str(args.channels),
+        "USB4_RDMA_SPEED_MBPS": str(args.speed_mbps),
+    }
+    env = base_env(args)
+    env.update(options)
+    if vllm and args.host_ip:
+        env["VLLM_HOST_IP"] = args.host_ip
+    if args.ifname:
+        env["GLOO_SOCKET_IFNAME"] = args.ifname
+        env.setdefault("NCCL_SOCKET_IFNAME", args.ifname)
+    if args.check_env:
+        plugin = "librccl-net-usb4.so" if args.backend == "rocm" else "libnccl-net-usb4.so"
+        if not check_env(env, plugin, f"copy target/release/libusb4_net.so to {plugin}"):
+            return 1
+        print("[check-env] OK: socket and net v12 plugin resolved")
+
+    framework = "vllm serve" if vllm else "sglang.launch_server"
+    return launch(
+        args, env, build_command(args), (*options, "USB4_RDMA_SOCKET"),
+        model_error=f"error: --model is required when launching {framework}", per_link=True,
+    )
