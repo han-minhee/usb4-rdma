@@ -1,10 +1,10 @@
 //! Client SDK for tagged messaging and one-sided RDMA over USB4.
 //!
-//! Start `usb4-rdma-ctl serve` on each host and set `USB4_RDMA_SOCKET` to the
-//! local daemon's Unix socket. The [two-host setup guide] covers provisioning
-//! the fabric. Use [a protection domain](ProtectionDomain) to register memory
-//! and establish [queue pairs](QueuePair). Poll the associated
-//! [completion queue](CompletionQueue) before reusing memory for posted work.
+//! Start `usb4-rdma-ctl serve` on each host (`-n 1` on the peer), then connect
+//! with [`Context::open_default`]. See the [two-host setup guide] for link
+//! provisioning. Use a [`ProtectionDomain`] to register memory and establish
+//! [`QueuePair`]s, and poll the [`CompletionQueue`] before reusing memory for
+//! posted work.
 //!
 //! ```no_run
 //! use usb4_rdma::{AccessFlags, Context, Result};
@@ -27,5 +27,5 @@
 pub use usb4_rdma_core::{
     AccessFlags, BorrowedMr, CompletionQueue, ConnectionRequest, Context, DeviceAttr,
     EndpointHandle, Error, FabricStats, Listener, MrRef, NodeId, OwnedMr, ProtectionDomain,
-    QueuePair, Result, WcOpcode, WcStatus, WorkCompletion,
+    QueuePair, Result, WcOpcode, WcStatus, WorkCompletion, default_socket_path,
 };
