@@ -3,13 +3,11 @@
 > A userspace RDMA fabric over USB4STREAM. The public Rust SDK is
 > `usb4-rdma` and the daemon ships in `usb4-rdma-ctl`.
 
-Add the SDK with `cargo add usb4-rdma`. Start the local daemon with
-`usb4-rdma-ctl serve`, set `USB4_RDMA_SOCKET` to its Unix socket, and connect
-with `usb4_rdma::Context::open_default()`.
-
-- [Two-host setup](docs/QUICKSTART.md): Provision links and start the daemon.
-- [Rust SDK](crates/README.md): Installation and crate roles.
-- [SDK API docs](https://docs.rs/usb4-rdma): Connection, memory, queue pairs, and completions.
-- [Memory ownership](docs/MEMORY.md): Registration, buffer lifetimes, and completion ordering.
-- [Development](docs/DEVELOPMENT.md): Linux prerequisites and repository checks.
-- [Release](docs/RELEASE.md): Packaging, publication, and installation checks.
+- [Architecture](docs/ARCHITECTURE.md): Crate ownership and data flow.
+- [Rust SDK](crates/usb4-rdma/src/lib.rs): Public facade and example.
+- [Daemon](crates/usb4-rdma-ctl/src/main.rs): CLI and Linux backends.
+- [Framework launchers](adapters/launch_common.py): Shared preflight and process handling.
+- [Wire protocol](docs/PROTOCOL.md): Frames and ordering.
+- [Memory ownership](docs/MEMORY.md): Registration and completion contracts.
+- [Development](docs/DEVELOPMENT.md): Linux checks.
+- [Release](docs/RELEASE.md): Packaging and installation.

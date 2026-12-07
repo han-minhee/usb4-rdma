@@ -1,36 +1,14 @@
 //! Self-contained example demonstrating one-sided RDMA_WRITE, RDMA_READ, and SEND/RECV
 //! across two emulated `usb4-rdma-ctl` nodes.
 
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+mod support;
+
+use std::time::Duration;
 use usb4_rdma_core::{AccessFlags, Context, WcStatus};
 
-fn find_daemon_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    // Cargo places examples in target/<profile>/examples/<name>
-    let bin = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("profile dir")
-        .join("usb4-rdma-ctl");
-    assert!(
-        bin.exists(),
-        "build usb4-rdma-ctl first (cargo build -p usb4-rdma-ctl)"
-    );
-    bin
-}
-
 fn main() {
-    let dir = std::env::temp_dir().join(format!("u4rd-ex-wr-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("emu")).unwrap();
-    let cfg = dir.join("cluster.toml");
-    fs::write(
-        &cfg,
+    let cluster = support::Cluster::spawn(
+        "wr",
         r#"
 epoch = 11
 queue_depth = 16
@@ -51,46 +29,9 @@ controller_a = "c0"
 controller_b = "c0"
 speed_mbps = 40000
 "#,
-    )
-    .unwrap();
-
-    let bin = find_daemon_bin();
-    let mut procs: Vec<Child> = Vec::new();
-    let mut socks = Vec::new();
-    for node in [0u32, 1] {
-        let sock = dir.join(format!("n{node}.sock"));
-        let child = Command::new(&bin)
-            .args([
-                "serve",
-                "--config",
-                cfg.to_str().unwrap(),
-                "--node",
-                &node.to_string(),
-                "--socket",
-                sock.to_str().unwrap(),
-                "--backend",
-                "emulated",
-                "--emulated-dir",
-                dir.join("emu").to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn daemon");
-        procs.push(child);
-        socks.push(sock);
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for sock in &socks {
-        while Context::open(sock)
-            .and_then(|c| c.stats())
-            .map_or(true, |s| !s.ready)
-        {
-            assert!(Instant::now() < deadline, "daemon startup timed out");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+        2,
+    );
+    let socks = &cluster.sockets;
 
     let ctx0 = Context::open(&socks[0]).unwrap();
     let ctx1 = Context::open(&socks[1]).unwrap();
@@ -134,10 +75,4 @@ speed_mbps = 40000
     mr0.read_bytes(0, &mut out).unwrap();
     assert_eq!(&out, msg);
     println!("rdma_write_read OK: {}", String::from_utf8_lossy(&out));
-
-    for mut p in procs {
-        let _ = p.kill();
-        let _ = p.wait();
-    }
-    let _ = fs::remove_dir_all(&dir);
 }

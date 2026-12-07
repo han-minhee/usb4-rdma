@@ -1,6 +1,4 @@
 #!/usr/bin/env sh
-# Source this script to configure ROCm/CUDA RCCL/NCCL for SGLang over usb4-rdma:
-#   . adapters/sglang/env.sh
 
 USB4_BACKEND="${USB4_BACKEND:-rocm}"
 case "$USB4_BACKEND" in
