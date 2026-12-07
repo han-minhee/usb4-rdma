@@ -1,34 +1,13 @@
 //! 3-node host-memory Ring AllReduce (SUM) over `usb4-rdma` using one-sided `RDMA_WRITE_WITH_IMM`.
 
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+mod support;
+
+use std::time::Duration;
 use usb4_rdma_core::{AccessFlags, Context, WcOpcode, WcStatus};
 
-fn find_daemon_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let bin = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("profile dir")
-        .join("usb4-rdma-ctl");
-    assert!(
-        bin.exists(),
-        "build usb4-rdma-ctl first (cargo build -p usb4-rdma-ctl)"
-    );
-    bin
-}
-
 fn main() {
-    let dir = std::env::temp_dir().join(format!("u4rd-ex-ring-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("emu")).unwrap();
-    let cfg = dir.join("ring.toml");
-    fs::write(
-        &cfg,
+    let cluster = support::Cluster::spawn(
+        "ring",
         r#"
 epoch = 22
 queue_depth = 16
@@ -67,46 +46,9 @@ endpoint_b = "e5"
 controller_a = "c1"
 controller_b = "c1"
 "#,
-    )
-    .unwrap();
-
-    let bin = find_daemon_bin();
-    let mut procs: Vec<Child> = Vec::new();
-    let mut socks = Vec::new();
-    for node in 0..3u32 {
-        let sock = dir.join(format!("n{node}.sock"));
-        let child = Command::new(&bin)
-            .args([
-                "serve",
-                "--config",
-                cfg.to_str().unwrap(),
-                "--node",
-                &node.to_string(),
-                "--socket",
-                sock.to_str().unwrap(),
-                "--backend",
-                "emulated",
-                "--emulated-dir",
-                dir.join("emu").to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn daemon");
-        procs.push(child);
-        socks.push(sock);
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for sock in &socks {
-        while Context::open(sock)
-            .and_then(|c| c.stats())
-            .map_or(true, |s| !s.ready)
-        {
-            assert!(Instant::now() < deadline, "daemon startup timed out");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+        3,
+    );
+    let socks = &cluster.sockets;
 
     let n_ranks = 3usize;
     let elems = 1024usize;
@@ -218,10 +160,4 @@ controller_b = "c1"
     println!(
         "ring_allreduce OK: 3 ranks reduced {elems} u32 elements (sum=6) via one-sided RDMA_WRITE_WITH_IMM"
     );
-
-    for mut p in procs {
-        let _ = p.kill();
-        let _ = p.wait();
-    }
-    let _ = fs::remove_dir_all(&dir);
 }
