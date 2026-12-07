@@ -2,10 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
-fn default_one() -> usize {
-    1
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ControlReq {
@@ -47,7 +43,7 @@ pub enum ControlReq {
         peer_rkey: u64,
         #[serde(default)]
         report_transfer_completion: bool,
-        #[serde(default = "default_one")]
+        #[serde(default)]
         inflight: usize,
     },
     RdmaDuplexStart,
@@ -61,6 +57,28 @@ pub enum ControlReq {
         elems: usize,
         warmup: usize,
         iters: usize,
+        peer_rkey: u64,
+    },
+    RdmaSendUni {
+        size: usize,
+        iters: usize,
+        #[serde(default)]
+        verify: bool,
+    },
+    RdmaMixed {
+        bulk_size: usize,
+        bulk_iters: usize,
+        lat_size: usize,
+        lat_iters: usize,
+        peer_rkey: u64,
+    },
+    RdmaIdleWake {
+        size: usize,
+        idle_ms: u64,
+        iters: usize,
+    },
+    RdmaVerify {
+        max_size: usize,
         peer_rkey: u64,
     },
     Quit,
