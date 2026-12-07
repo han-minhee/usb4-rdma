@@ -1,8 +1,383 @@
 {
-  "usb4_rdma_commit": "d4d724910b6b588fa7345aeb561357908cdf50e9",
-  "fabric": "Same dual-cable, four-stream busy-poll configuration as host-rdma.json",
+  "transport": "usb4-llama-rpc (Wave 7: 32-slot RDMA_WRITE_WITH_IMM ring + BorrowedMr multi-window bulk fast path)",
+  "fabric": "Dual 40 Gbit/s USB4 Gen3x2 cables, 2 streams/cable (4 streams), usb4-busy-poll, queue_depth=128, pin_cores=true",
+  "host_power_profile": "EPP=power, boost=0",
   "method": "CRC32 response, one warmup per cell, 100 measured rounds per cell",
+  "raw_rdma_reference_at_same_power_profile": {
+    "rdma_send_recv_64B_half_rtt_us": 9.1,
+    "rdma_write_64B_rtt_us": 16.5,
+    "rdma_read_64B_rtt_us": 14.4,
+    "rdma_write_uni_16MiB_gbps": 35.96,
+    "rdma_read_uni_16MiB_gbps": 36.98,
+    "rdma_duplex_16MiB_gbps": 46.94,
+    "ethernet_10gbe_tcp_pingpong_64B_half_rtt_us": 35.0,
+    "ethernet_10gbe_tcp_uni_16MiB_gbps": 9.16,
+    "ethernet_10gbe_tcp_duplex_16MiB_gbps": 13.12
+  },
+  "medians": [
+    {
+      "bytes": 64,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 21.334,
+      "rtt_us_p99_median": 85.709,
+      "verified_gbps_median": 0.024
+    },
+    {
+      "bytes": 64,
+      "idle_ms": 10,
+      "rounds": 100,
+      "rtt_us_p50_median": 63.964,
+      "rtt_us_p99_median": 78.675,
+      "verified_gbps_median": 0.008
+    },
+    {
+      "bytes": 4096,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 27.03,
+      "rtt_us_p99_median": 33.502,
+      "verified_gbps_median": 1.2123
+    },
+    {
+      "bytes": 16384,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 47.057,
+      "rtt_us_p99_median": 60.352,
+      "verified_gbps_median": 2.7854
+    },
+    {
+      "bytes": 65536,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 80.008,
+      "rtt_us_p99_median": 122.036,
+      "verified_gbps_median": 6.5529
+    },
+    {
+      "bytes": 1048576,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 582.523,
+      "rtt_us_p99_median": 1356.119,
+      "verified_gbps_median": 14.4005
+    },
+    {
+      "bytes": 16777216,
+      "idle_ms": 0,
+      "rounds": 100,
+      "rtt_us_p50_median": 8419.642,
+      "rtt_us_p99_median": 11614.118,
+      "verified_gbps_median": 15.941
+    }
+  ],
   "runs": [
+    {
+      "ring_slots": 16,
+      "bulk_batch": 8,
+      "trial": 1,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 453410832,
+            "received_payload_bytes": 24
+          },
+          {
+            "submitted_payload_bytes": 451396160,
+            "received_payload_bytes": 2792
+          },
+          {
+            "submitted_payload_bytes": 453410816,
+            "received_payload_bytes": 16
+          },
+          {
+            "submitted_payload_bytes": 450887744,
+            "received_payload_bytes": 12
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 24,
+            "received_payload_bytes": 453410832
+          },
+          {
+            "submitted_payload_bytes": 2792,
+            "received_payload_bytes": 451396160
+          },
+          {
+            "submitted_payload_bytes": 16,
+            "received_payload_bytes": 453410816
+          },
+          {
+            "submitted_payload_bytes": 12,
+            "received_payload_bytes": 450887744
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 27.1205,
+          "rtt_us_p99": 85.709,
+          "verified_gbps": 0.018878707988422044
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 47.748,
+          "rtt_us_p99": 60.021,
+          "verified_gbps": 0.01072296221831281
+        },
+        {
+          "bytes": 4096,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 27.03,
+          "rtt_us_p99": 33.502,
+          "verified_gbps": 1.21228264890862
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 48.385,
+          "rtt_us_p99": 60.542,
+          "verified_gbps": 2.708938720677896
+        },
+        {
+          "bytes": 65536,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 84.5065,
+          "rtt_us_p99": 125.031,
+          "verified_gbps": 6.204114476401224
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 666.899,
+          "rtt_us_p99": 1356.119,
+          "verified_gbps": 12.578528382858574
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 9465.818,
+          "rtt_us_p99": 11614.118,
+          "verified_gbps": 14.179200149421845
+        }
+      ]
+    },
+    {
+      "ring_slots": 16,
+      "bulk_batch": 8,
+      "trial": 2,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 453410880,
+            "received_payload_bytes": 24
+          },
+          {
+            "submitted_payload_bytes": 451130816,
+            "received_payload_bytes": 2772
+          },
+          {
+            "submitted_payload_bytes": 453410832,
+            "received_payload_bytes": 28
+          },
+          {
+            "submitted_payload_bytes": 451153024,
+            "received_payload_bytes": 20
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 24,
+            "received_payload_bytes": 453410880
+          },
+          {
+            "submitted_payload_bytes": 2772,
+            "received_payload_bytes": 451130816
+          },
+          {
+            "submitted_payload_bytes": 28,
+            "received_payload_bytes": 453410832
+          },
+          {
+            "submitted_payload_bytes": 20,
+            "received_payload_bytes": 451153024
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 19.436,
+          "rtt_us_p99": 65.511,
+          "verified_gbps": 0.026342868903066474
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 77.188,
+          "rtt_us_p99": 93.153,
+          "verified_gbps": 0.00663315541275846
+        },
+        {
+          "bytes": 4096,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 25.978,
+          "rtt_us_p99": 36.177,
+          "verified_gbps": 1.2613750096235277
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 45.4795,
+          "rtt_us_p99": 55.322,
+          "verified_gbps": 2.8820017810222187
+        },
+        {
+          "bytes": 65536,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 77.799,
+          "rtt_us_p99": 111.636,
+          "verified_gbps": 6.739006928109616
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 573.2555,
+          "rtt_us_p99": 1322.777,
+          "verified_gbps": 14.633279576035468
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8232.787,
+          "rtt_us_p99": 10338.457,
+          "verified_gbps": 16.30283013516565
+        }
+      ]
+    },
+    {
+      "ring_slots": 16,
+      "bulk_batch": 8,
+      "trial": 3,
+      "per_stream_payload_delta_by_node": [
+        [
+          {
+            "submitted_payload_bytes": 453410816,
+            "received_payload_bytes": 20
+          },
+          {
+            "submitted_payload_bytes": 451141968,
+            "received_payload_bytes": 2164
+          },
+          {
+            "submitted_payload_bytes": 453427200,
+            "received_payload_bytes": 4
+          },
+          {
+            "submitted_payload_bytes": 451125568,
+            "received_payload_bytes": 656
+          }
+        ],
+        [
+          {
+            "submitted_payload_bytes": 20,
+            "received_payload_bytes": 453410816
+          },
+          {
+            "submitted_payload_bytes": 2164,
+            "received_payload_bytes": 451141968
+          },
+          {
+            "submitted_payload_bytes": 4,
+            "received_payload_bytes": 453427200
+          },
+          {
+            "submitted_payload_bytes": 656,
+            "received_payload_bytes": 451125568
+          }
+        ]
+      ],
+      "results": [
+        {
+          "bytes": 64,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 21.3345,
+          "rtt_us_p99": 118.359,
+          "verified_gbps": 0.023998687571773418
+        },
+        {
+          "bytes": 64,
+          "idle_ms": 10,
+          "rounds": 100,
+          "rtt_us_p50": 63.9635,
+          "rtt_us_p99": 78.675,
+          "verified_gbps": 0.00800456510353561
+        },
+        {
+          "bytes": 4096,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 27.9415,
+          "rtt_us_p99": 32.931,
+          "verified_gbps": 1.1727358946370094
+        },
+        {
+          "bytes": 16384,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 47.057,
+          "rtt_us_p99": 60.352,
+          "verified_gbps": 2.785387933782434
+        },
+        {
+          "bytes": 65536,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 80.008,
+          "rtt_us_p99": 122.036,
+          "verified_gbps": 6.552944705529447
+        },
+        {
+          "bytes": 1048576,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 582.523,
+          "rtt_us_p99": 1656.485,
+          "verified_gbps": 14.400475174370797
+        },
+        {
+          "bytes": 16777216,
+          "idle_ms": 0,
+          "rounds": 100,
+          "rtt_us_p50": 8419.642,
+          "rtt_us_p99": 12564.326,
+          "verified_gbps": 15.941025521037593
+        }
+      ]
+    }
+  ],
+  "previous_d4d7249_runs": [
     {
       "pipeline_send": false,
       "trial": 1,

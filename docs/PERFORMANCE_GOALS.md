@@ -43,10 +43,13 @@ Because upstream `USB4STREAM` performs kernel DMA staging copies (`StreamLink` /
 | Host net v12 16 MiB uni / duplex (1c) | 1.823 / 3.416 GB/s (14.59 / 27.33 Gbit/s) | **≥ 2.35 GB/s uni / ≥ 4.6 GB/s duplex** |
 | ROCm RCCL BF16 AllReduce 8 KiB (p50 / p99) | 193 / 1,628 µs | **≤ 120 / ≤ 220 µs** |
 | ROCm RCCL BF16 AllReduce 16 MiB (p50) | 10.78 ms | **≤ 5.8 ms** |
-| **`ggml-rpc` (`usb4-llama-rpc`)** | *(1-cable baseline)* | |
-| Small decode RPC (64 B / 4 KiB) RTT (active) | 30.0 / 38.8 µs | **≤ 19 / ≤ 25 µs** |
+| **`ggml-rpc` (`usb4-llama-rpc`)** | *(1-cable / 2-cable baseline)* | |
+| Small decode RPC (64 B / 4 KiB) RTT (active) | 30.0 / 38.8 µs (1c), 24.2 µs (2c) | **≤ 13.5 / ≤ 22 µs** (`perf`) / **≤ 22 µs** (`power`) |
 | Small decode RPC (64 B) RTT after 10 ms idle | 177.0 / 264.0 µs (p50 / p99) | **≤ 30 / ≤ 45 µs** |
-| Large tensor load (1 MiB / 16 MiB) throughput (1c) | 1.730 / 1.941 GB/s (13.84 / 15.53 Gbit/s) | **≥ 2.25 GB/s** (1c) / **≥ 4.3 GB/s** (2c) |
+| Large tensor load (1 MiB / 16 MiB) throughput (1c / 2c) | 1.730 / 1.941 GB/s (1c), 16.74 Gb/s (2c) | **≥ 2.25 GB/s** (1c) / **≥ 4.25 GB/s (34 Gb/s)** (2c wire) |
+| **Qwen3.8 Flash Next Serving (`llama.cpp` layer-split, Q8_0 KV)** | *(d4d7249 2c vs 10 GbE)* | |
+| 32K single-slot (`prompt=30,720`, `c=1`) prefill / decode | 509.67 / 17.74 tok/s | **≥ 575 / ≥ 17.7 tok/s** (exceed 10 GbE across all cells) |
+| Batched serving (`prompt=1,024`, `c=8`) TTFT / aggregate | — | **≥ 15% lower TTFT** and **higher tok/s** vs 10 GbE TCP |
 
 ## Single-Cable Scaling Expectations (2 Streams on 1 × 40 Gbit/s Link)
 
@@ -95,6 +98,7 @@ Measured on healthy single 40 Gbit/s Gen3x2 hardware (`2` stream pairs, payload 
 - **Wave 4 (GPU/Net v12 Staging & `ggml-rpc`)**: Thread-local device cache (`ensure_device`) + `STAGING_SLOTS = 8` in `usb4-gpu-staging`, lazy registered `2 × 16 MiB` host `StagePool` in `usb4-nccl-net` (`1 MiB < size <= 16 MiB`) with transparent `1 MiB` fallback and 50 ms `last_alive`, and `8 MiB` `tx_mr`/`rx_mr` stream windows + adaptive spin-then-sleep idle receive in `usb4-llama-rpc`.
 - **Wave 5 (Idle Sleep, IPC Bitmasks, Zero-Bounce OFI & Double-Buffered RX)**: Fixed idle spin-reset on `ppoll` timeout and closed `SeqCst` wake races in `usb4-stream-hal` and `Service` (dropping idle emulated CPU from ~89% to < 1%); added `posted_mask` IPC wakeups, 0/1-job tick fast path, `IntoBytes` `WireHeader` + cached `Framer` CRC, precomputed routes + coalesced fabric credits + `poll_fast_batch`, `EAGER_LIMIT = 64 KiB` zero-bounce OFI RMA + 0-byte `RDMA_WRITE_WITH_IMM` credits, and double-buffered `2 × 8 MiB` `rx_mr` in `usb4-llama-rpc`.
 - **Wave 6 (CCD Core Pinning, Pipelined RDMA, Eventfd Client Wake & 4-Slot OFI)**: Added L3/CCD physical-core affinity pinning (`--pin-cores`), `16`-frame `writev` TX coalescing, `io_uring` `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG` with `RLIMIT_MEMLOCK`-bounded buffers (`<= 8 MiB` across 4 links), 3-FD `eventfd` client wakeups (`client_wake_fd`) + `poll_blocking_idle`, `MADV_HUGEPAGE` + direct-indexed `fast_mrs` + single-chunk `RdmaWrite` fast path + `PIPE_WINDOWS = 8` + up to 16 concurrent ordered `RdmaWrite` ops per QP (`bench --inflight`), flat route/cost-scale lookup in `Fabric`, aligned `f32` AllReduce summation, default-on 2-deep `usb4-llama-rpc` send pipelining, and 4-deep `4 MiB` OFI bulk pipelining.
+- **Wave 7 (Credit-Based `RDMA_WRITE_WITH_IMM` Ring & `BorrowedMr` Bulk Path in `usb4-llama-rpc`)**: Replaced two-sided `RTS`/`GRANT` `SEND`/`RECV` framing in `crates/usb4-llama-rpc` with a 32-slot × 1 MiB credit-based `RDMA_WRITE_WITH_IMM` ring (`U4R3` `rkey` handshake + 4 pre-posted standing receives + piggybacked slot credits), added a zero-copy-TX `BorrowedMr` multi-window fast path (`>= 2 MiB`) for bulk tensor transfers, and fixed `Usb4Socket::receive_impl` in `adapters/llama-rpc/usb4_socket.hpp` to close transactions cleanly across thread handoffs (`negotiate_hello` -> `rpc_dispatcher`). On Dual USB4 at default host `EPP=power` (`boost=0`), `rpc-stream.py` 64 B active RTT improved from `24.16–25.20 µs` (`25.43 µs` Wave 6 `power`) to **`21.33 µs`** (best trial `19.44 µs`, raw `usb4-rdma-ctl bench` at `power`: `9.1 µs` `send_recv` half-RTT, `35.96 / 36.98 / 46.94 Gbit/s` 16 MiB uni-write / uni-read / duplex).
 
 ## Measured Dual-Cable Userspace Results (`4` Streams, `--backend usb4-busy-poll --queue-depth 128`)
 
