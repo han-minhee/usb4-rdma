@@ -160,11 +160,19 @@
          if (cmd >= RPC_CMD_COUNT) {
 --- a/ggml/src/ggml-rpc/CMakeLists.txt
 +++ b/ggml/src/ggml-rpc/CMakeLists.txt
-@@ -50,3 +50,7 @@
+@@ -50,3 +50,15 @@
  else()
      message(STATUS "  RDMA transport disabled")
  endif()
 +
++find_path(USB4_PEER_INCLUDE_DIR usb4_peer_stream.hpp REQUIRED)
++find_path(USB4_RPC_INCLUDE_DIR usb4_rpc.h REQUIRED)
++find_library(USB4_RPC_LIBRARY usb4_rpc REQUIRED)
++foreach(key IN ITEMS USB4_TRANSPORT_ENV USB4_ALLOWED_PEER_ENV)
++    if(NOT "${${key}}" MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
++        message(FATAL_ERROR "Set ${key} to the runtime environment variable name")
++    endif()
++    target_compile_definitions(ggml-rpc PRIVATE ${key}="${${key}}")
++endforeach()
 +target_include_directories(ggml-rpc PRIVATE "${USB4_PEER_INCLUDE_DIR}" "${USB4_RPC_INCLUDE_DIR}")
-+target_link_directories(ggml-rpc PRIVATE /opt/usb4/lib)
-+target_link_libraries(ggml-rpc PRIVATE usb4_rpc)
++target_link_libraries(ggml-rpc PRIVATE "${USB4_RPC_LIBRARY}")

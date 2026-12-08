@@ -17,12 +17,12 @@
 namespace usb4_rpc_peer {
 
 inline bool required() {
-    const char *mode = std::getenv("USB4_RPC_TRANSPORT");
+    const char *mode = std::getenv(USB4_TRANSPORT_ENV);
     return mode && std::strcmp(mode, "usb4") == 0;
 }
 
 inline bool peer_allowed(int fd) {
-    const char *address = std::getenv("USB4_RPC_ALLOWED_PEER");
+    const char *address = std::getenv(USB4_ALLOWED_PEER_ENV);
     if (!address) return true;
     in_addr expected{};
     sockaddr_in peer{};
