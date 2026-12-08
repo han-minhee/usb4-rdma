@@ -2,7 +2,7 @@
 
 > USB4STREAM transport. Use `usb4-rdma` for the Rust SDK and `usb4-rdma-ctl` for the CLI and daemon.
 
-After publication: `cargo add usb4-rdma`. Connect with `usb4_rdma::Context::open_default()`.
+Add the SDK with `cargo add usb4-rdma`. Install the CLI and daemon with `cargo install usb4-rdma-ctl --version 0.1.0 --locked`. Connect with `usb4_rdma::Context::open_default()`. [SDK API](https://docs.rs/usb4-rdma/0.1.0/usb4_rdma/)
 
 - [Documentation site](https://han-minhee.github.io/usb4-rdma/) · [Two-host setup](docs/QUICKSTART.md) · [Local emulation](docs/QUICKSTART.md#local-emulation)
 - [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md)
