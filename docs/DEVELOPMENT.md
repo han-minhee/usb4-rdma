@@ -1,5 +1,11 @@
 # Development
 
+## Documentation site
+
+Use Python 3.12 in a virtual environment. From the repository root run `python -m pip install -r website/requirements.txt` and `python website/build.py`. Preview with `python -m http.server --directory target/pages`. GitHub Pages deploys the site from `main`.
+
+## Workspace checks
+
 Use the Rust toolchain in `rust-toolchain.toml`, a C11 compiler, Python 3, `pkg-config`, and libfabric 2.7.0+ headers for the OFI provider. `scripts/test-plugins.sh` also uses `cbindgen` 0.29.2 to verify `include/usb4_rpc.h`.
 
 Workspace tests require `io_uring` with registered buffers and run without USB4 hardware or GPU SDKs. Locate symbols with `rg` in the owning crate and use focused checks during iteration:

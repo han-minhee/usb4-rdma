@@ -1,0 +1,12 @@
+:root {
+  --md-primary-fg-color: #152e41;
+  --md-accent-fg-color: #087365;
+  --md-typeset-a-color: #096b62;
+}
+.md-header { box-shadow: none; }
+.md-tabs { border-bottom: 3px solid #67cdb4; }
+.md-typeset h1 { color: #152e41; font-weight: 650; letter-spacing: -.035em; }
+.md-typeset h2 { font-weight: 600; letter-spacing: -.02em; }
+.md-typeset .md-button { border-radius: .3rem; font-size: .78rem; padding: .55em 1em; }
+.md-typeset .md-button--primary { background: #135e59; border-color: #135e59; }
+.md-typeset .architecture { display: block; width: 100%; max-width: 42rem; margin: 1.4rem 0; }
