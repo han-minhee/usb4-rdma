@@ -107,8 +107,7 @@ mod tests {
         let mut framer = Framer::default();
         framer.filled(n1 + n2, buf.len()).unwrap();
         assert_eq!(framer.frame(&buf).unwrap().unwrap().1, b"abcd");
-        // Corrupt CRC of the already-verified first frame in place; cached flag avoids re-hashing
-        // until consume(), while the second frame must still verify its own CRC.
+        // Cache verification until consume(), then check the next frame independently.
         buf[96] ^= 0xff;
         assert_eq!(framer.frame(&buf).unwrap().unwrap().1, b"abcd");
         framer.consume();
@@ -116,7 +115,6 @@ mod tests {
         framer.consume();
         assert!(framer.is_empty());
 
-        // Now corrupt the second frame before first frame() call to ensure reset worked.
         let n3 = p2.encode(&mut buf).unwrap();
         buf[n3 - 1] ^= 1;
         let mut framer2 = Framer::default();

@@ -1,24 +1,12 @@
 # usb4-rdma
 
-> A userspace RDMA fabric over USB4STREAM. The public Rust SDK is
-> `usb4-rdma`, and the `usb4-rdmad` daemon + `usb4-rdma-ctl` CLI ship in `usb4-rdma-ctl`.
+> USB4STREAM transport. Use `usb4-rdma` for the Rust SDK and `usb4-rdma-ctl` for the CLI and daemon.
 
-Add the SDK with `cargo add usb4-rdma`. Provision endpoints with
-`sudo usb4-rdma-ctl init --apply`, start the daemon with `usb4-rdmad`
-(`-n 1` on the peer), and connect with `usb4_rdma::Context::open_default()`
-(resolves `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or
-`/tmp/usb4-rdma-<uid>/node.sock`).
+After publication: `cargo add usb4-rdma`. Connect with `usb4_rdma::Context::open_default()`.
 
-- [Documentation site](https://han-minhee.github.io/usb4-rdma/): Search the public guides.
-- [Quickstart](docs/QUICKSTART.md): Provision links and start the daemon.
-- [Architecture](docs/ARCHITECTURE.md): Crate ownership and data flow.
-- [Rust SDK](crates/usb4-rdma/src/lib.rs): Public facade and example.
-- [SDK round trip](crates/usb4-rdma/examples/round_trip.rs): Verify a one-sided write and read with [two local daemons](docs/QUICKSTART.md#local-emulation).
-- [Crate guide](crates/README.md): Installation and crate roles.
-- [Daemon](crates/usb4-rdma-ctl/src/bin/usb4-rdmad.rs): `usb4-rdmad` daemon and Linux backends.
-- [Control CLI](crates/usb4-rdma-ctl/src/main.rs): `usb4-rdma-ctl` provisioning, monitoring, and benchmarks.
-- [Framework launchers](adapters/launch_common.py): Shared preflight and process handling.
-- [Wire protocol](docs/PROTOCOL.md): Frames and ordering.
-- [Memory ownership](docs/MEMORY.md): Registration and completion contracts.
-- [Development](docs/DEVELOPMENT.md): Linux checks.
-- [Release](docs/RELEASE.md): Packaging and installation.
+- [Documentation site](https://han-minhee.github.io/usb4-rdma/) · [Two-host setup](docs/QUICKSTART.md) · [Local emulation](docs/QUICKSTART.md#local-emulation)
+- [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md)
+- [SDK exports](crates/usb4-rdma/src/lib.rs) · [One-sided round trip](crates/usb4-rdma/examples/round_trip.rs)
+- [Daemon and backends](crates/usb4-rdma-ctl/src/bin/usb4-rdmad.rs) · [Control CLI](crates/usb4-rdma-ctl/src/main.rs) · [Framework launchers](adapters/launch_common.py)
+- [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md)
+- [Workspace checks](docs/DEVELOPMENT.md) · [Release procedure](docs/RELEASE.md)

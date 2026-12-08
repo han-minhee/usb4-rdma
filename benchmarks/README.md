@@ -6,9 +6,9 @@ See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
 ### Host RDMA and 10 GbE TCP
 
-The 10 GbE and dual-cable measurements were collected at commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The dual-cable fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. Those two columns report the median across the three trials. [Run receipt and per-stream counters](results/host-rdma.json)
+10 GbE and dual USB4 results are medians from three trials on two Ryzen AI Max+ 395 / Radeon 8060S hosts at `d4d7249`. Each 40 Gbit/s cable carried two streams with busy polling, 256-entry hardware rings, and fabric queue depth 128. Each trial used 30 warmup and 300 measured iterations per latency cell and 512 MiB per bandwidth direction. [Run receipt and per-stream counters](results/host-rdma.json)
 
-The single-cable column comes from a separate busy-poll optimization run with two streams on one 40 Gbit/s cable and queue depth 128. It gives the best reported goodput and the reported p50 latencies. [Single-cable measurements](../docs/PERFORMANCE_GOALS.md)
+Single USB4 shows the best goodput and p50 latencies from a separate busy-poll run with two streams, one 40 Gbit/s cable, and queue depth 128. [Single-cable measurements](../docs/PERFORMANCE_GOALS.md)
 
 | Metric | 10 GbE TCP | Single USB4 | Dual USB4 |
 | --- | ---: | ---: | ---: |

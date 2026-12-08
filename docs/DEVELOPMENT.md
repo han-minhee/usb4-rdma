@@ -8,7 +8,7 @@ Use Python 3.12 in a virtual environment. From the repository root run `python -
 
 Use the Rust toolchain in `rust-toolchain.toml`, a C11 compiler, Python 3, `pkg-config`, and libfabric 2.7.0+ headers for the OFI provider. `scripts/test-plugins.sh` also uses `cbindgen` 0.29.2 to verify `include/usb4_rpc.h`.
 
-Workspace tests require `io_uring` with registered buffers and run without USB4 hardware or GPU SDKs. Locate symbols with `rg` in the owning crate and use focused checks during iteration:
+Workspace tests need `io_uring` with registered buffers. They run without USB4 hardware or GPU SDKs. Check the crate you changed first:
 
 ```sh
 cargo check --locked -p usb4-rdma-core --message-format=short
@@ -16,7 +16,7 @@ cargo test --locked -p usb4-rdma-core --quiet
 sh scripts/check.sh
 ```
 
-`sh scripts/check.sh` runs formatting, clippy, workspace tests, plugin checks, and IPC examples. For the 4-rank OFI emulation check, install the [reference MPI stack](MPI.md#build-from-source) and run `make -C adapters/ofi && sh adapters/ofi/test.sh`. See [adapters/llama-rpc/README.md](../adapters/llama-rpc/README.md) for the `ggml-rpc` fixture.
+`sh scripts/check.sh` checks formatting, runs Clippy, and tests the workspace, plugins, and IPC examples. For four-rank OFI emulation, install the [reference MPI stack](MPI.md#build-from-source) and run `make -C adapters/ofi && sh adapters/ofi/test.sh`. For ggml-rpc, use the [llama.cpp fixture](../adapters/llama-rpc/README.md).
 
 ## Daemon (`usb4-rdmad`) and transport backends
 

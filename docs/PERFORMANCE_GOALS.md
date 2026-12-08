@@ -1,6 +1,6 @@
 # Userspace Performance & Latency Goals
 
-This document defines the userspace performance and latency targets for `usb4-rdma` across all supported layers, anchored to the empirical Linux `USB4STREAM` character-device ceiling on dual 40 Gbit/s USB4 Gen3x2 links (`76.38 Gbit/s` raw line rate per direction after 128b/132b + 256/260 framing).
+These targets use the measured Linux `USB4STREAM` ceiling as a baseline. Two 40 Gbit/s USB4 Gen3x2 links carry up to `76.38 Gbit/s` per direction after 128b/132b and 256/260 framing.
 
 ## Hardware & Kernel Ceiling (`USB4STREAM`)
 
@@ -11,7 +11,7 @@ Measured directly on `/dev/tbstream*` with [`benchmarks/stream-roofline.c`](../b
 - **64 B raw ping-pong half-RTT (`--busy-poll`)**: `7.17 µs` p50 / `8.54 µs` p99.
 - **4 KiB raw ping-pong half-RTT (`--busy-poll`)**: `11.51 µs` p50 / `13.55 µs` p99.
 
-Because upstream `USB4STREAM` performs kernel DMA staging copies (`StreamLink` / `UringLink` `read()` / `write()`), the objective of userspace optimization is to minimize every source of overhead *above* the character device: extra buffer copies, per-packet wake/sleep latency, protocol round-trip stalls, lock contention, and unnecessary syscalls.
+Linux `USB4STREAM` copies through kernel DMA pages on `read()` and `write()`. Above that boundary, reduce copies, wakeups, round trips, lock contention, and syscalls.
 
 ## Target Goals (Dual-Cable 4-Stream `--backend usb4-busy-poll`, CRC32-Verified)
 
