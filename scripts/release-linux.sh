@@ -45,7 +45,7 @@ sh adapters/ofi/test.sh --correctness
 bundle=$work/$name
 mkdir -p "$bundle"/{bin,lib}
 git archive "$revision" -- README.md CHANGELOG.md LICENSE NOTICE CONTRIBUTING.md SECURITY.md crates/README.md \
-    include docs examples benchmarks adapters/launch_common.py adapters/llama-rpc adapters/vllm adapters/sglang \
+    include docs examples crates/usb4-rdma/examples/round_trip.rs benchmarks adapters/launch_common.py adapters/llama-rpc adapters/vllm adapters/sglang \
     scripts/bench-usb4-vs-eth.py scripts/bench-rocm-rccl.py |
     tar -xf - -C "$bundle"
 cp "$CARGO_TARGET_DIR"/release/{usb4-rdmad,usb4-rdma-ctl} "$bundle/bin/"
