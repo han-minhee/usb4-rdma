@@ -4,6 +4,8 @@ See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
 ## Current benchmarks
 
+Results for v0.1.0.
+
 ### Host RDMA and 10 GbE TCP
 
 10 GbE and dual USB4 results are medians from three trials on two Ryzen AI Max+ 395 / Radeon 8060S hosts at `d4d7249`. Each 40 Gbit/s cable carried two streams with busy polling, 256-entry hardware rings, and fabric queue depth 128. Each trial used 30 warmup and 300 measured iterations per latency cell and 512 MiB per bandwidth direction. [Run receipt and per-stream counters](results/host-rdma.json)
@@ -79,9 +81,7 @@ The SGLang v0.5.23 GGUF loader preflight rejected the Flash Next model type with
 
 ### ROCm RCCL
 
-Latest completed two-rank suite, November 25, 2026.
-
-[8 KiB latency](results/rccl-link-8kib.png) · [16 MiB latency](results/rccl-link-16mib.png) · [Link receipts](results/link-profile-20261125.json) · [Suite receipts](results/rccl-v01.json)
+[8 KiB latency](results/rccl-link-8kib.png) · [16 MiB latency](results/rccl-link-16mib.png) · [Link receipts](results/link-profile.json) · [Suite receipts](results/rccl.json)
 
 A later RCCL 2.30.7 run selected `Usb4Rdma` on both ranks but stopped during TCP bootstrap.
 
@@ -96,9 +96,7 @@ Two-rank BF16 AllReduce (Ring, Simple, 1 channel, slower rank reported):
 
 ### Two-host ROCm inference
 
-Latest completed SGLang TP=2 suite, November 25, 2026.
-
-[Qwen TTFT](results/llm-v01-qwen-ttft.png) · [Qwen throughput](results/llm-v01-qwen-throughput.png) · [Gemma TTFT](results/llm-v01-gemma-ttft.png) · [Gemma throughput](results/llm-v01-gemma-throughput.png) · [Receipts](results/llm-v01.json)
+[Qwen TTFT](results/llm-qwen-ttft.png) · [Qwen throughput](results/llm-qwen-throughput.png) · [Gemma TTFT](results/llm-gemma-ttft.png) · [Gemma throughput](results/llm-gemma-throughput.png) · [Receipts](results/llm.json)
 
 SGLang `TP=2` (`--disable-custom-all-reduce`, 64 output tokens, 4 USB4 streams):
 
