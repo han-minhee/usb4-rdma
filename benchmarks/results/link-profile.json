@@ -1,5 +1,5 @@
 {
-  "date": "2026-11-25",
+  "release": "0.1.0",
   "ethernet_speed_mbps": 10000,
   "usb4_speed_mbps_per_cable": 40000,
   "host": {

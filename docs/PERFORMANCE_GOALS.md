@@ -4,7 +4,7 @@ These targets use the measured `USB4STREAM` ceiling. Two 40 Gbit/s USB4 Gen3x2 l
 
 ## Hardware & Kernel Ceiling (`USB4STREAM`)
 
-Measured on November 25, 2026, directly on `/dev/tbstream*` with [`benchmarks/stream-roofline.c`](../benchmarks/stream-roofline.c) (`ring_size=256`, `throttling=0`, `busy_poll=1`). [Device run receipt](../benchmarks/results/usb4stream-device.json)
+Measured directly on `/dev/tbstream*` with [`benchmarks/stream-roofline.c`](../benchmarks/stream-roofline.c) (`ring_size=256`, `throttling=0`, `busy_poll=1`). [Device run receipt](../benchmarks/results/usb4stream-device.json)
 
 - **Unidirectional 4-stream bulk (`256 KiB` blocks)**: `5.36 GB/s` TX / `5.47 GB/s` RX (`42.9–43.8 Gbit/s`), `5.20 GB/s` at `32 KiB` blocks.
 - **Per-cable 2-stream bulk**: ~`2.68 GB/s` unidirectional, ~`5.0+ GB/s` full duplex.

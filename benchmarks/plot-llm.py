@@ -29,7 +29,7 @@ def draw(axis, rows, field, units, labels):
 
 def main():
     root = Path(__file__).resolve().parent / "results"
-    report = json.loads((root / "llm-v01.json").read_text())
+    report = json.loads((root / "llm.json").read_text())
     for key, name in (("qwen", "Qwen dummy"), ("gemma", "Gemma 4 31B")):
         rows = report[key]["summary"]
         labels = [f"{row['shape']} tokens (c{row['concurrency']})" for row in rows] if key == "qwen" else [
@@ -42,7 +42,7 @@ def main():
             figure, axis = chart(f"{name} {metric}", height=3.5)
             draw(axis, rows, field, units, labels)
             axis.legend(loc="upper right", ncols=2)
-            save_chart(figure, root / f"llm-v01-{key}-{metric.lower()}.png")
+            save_chart(figure, root / f"llm-{key}-{metric.lower()}.png")
 
 
 if __name__ == "__main__":
