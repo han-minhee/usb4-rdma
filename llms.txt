@@ -9,6 +9,7 @@ Add the SDK with `cargo add usb4-rdma`. Provision endpoints with
 (resolves `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or
 `/tmp/usb4-rdma-<uid>/node.sock`).
 
+- [Documentation site](https://han-minhee.github.io/usb4-rdma/): Search the public guides.
 - [Quickstart](docs/QUICKSTART.md): Provision links and start the daemon.
 - [Architecture](docs/ARCHITECTURE.md): Crate ownership and data flow.
 - [Rust SDK](crates/usb4-rdma/src/lib.rs): Public facade and example.

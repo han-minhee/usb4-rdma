@@ -2,11 +2,16 @@
 
 ## 1. Install
 
-Install `usb4-rdma-ctl` on both hosts (Rust 1.100+), unpack the [prebuilt x86-64 bundle](RELEASE.md#install-the-linux-bundle), or build from source (`cargo build --locked --release -p usb4-rdma-ctl`):
+With Rust 1.100.0 and a C toolchain, build the daemon and CLI from the release tag:
 
 ```sh
-cargo install usb4-rdma-ctl --version 0.1.0 --locked
+git clone --branch v0.1.0 --depth 1 https://github.com/han-minhee/usb4-rdma.git
+cd usb4-rdma
+cargo build --locked --release -p usb4-rdma-ctl
+export PATH="$PWD/target/release:$PATH"
 ```
+
+For physical USB4, repeat on both hosts. After publication you can also install with `cargo install usb4-rdma-ctl --version '=0.1.0' --locked` or unpack the [x86-64 Linux bundle](RELEASE.md#install-the-linux-bundle).
 
 To try the SDK on one Linux machine, skip to [local emulation](#local-emulation).
 
@@ -46,7 +51,7 @@ usb4-rdma-ctl monitor --links
 
 ## Local emulation
 
-Open three terminals in the same directory on one Linux machine. The first two commands that start daemons stay in the foreground.
+Open three terminals in the checkout on one Linux machine. In each terminal run `export PATH="$PWD/target/release:$PATH"`. Leave the two daemons running while using the client.
 
 **Terminal 1 — node 0**
 
@@ -69,17 +74,19 @@ peer_socket="$PWD/demo-run/n1.sock"
 usb4-rdma-ctl monitor --links
 ```
 
-Wait for `"fabric_ready":true`, then create a client:
+Wait for `"fabric_ready":true`, then run the [SDK example](../crates/usb4-rdma/examples/round_trip.rs) from the checkout:
+
+```sh
+cargo run --locked -p usb4-rdma --example round_trip -- "$peer_socket"
+```
+
+After crates.io publication, you can also run it from a fresh application:
 
 ```sh
 cargo new --vcs none usb4-demo
+cp crates/usb4-rdma/examples/round_trip.rs usb4-demo/src/main.rs
 cd usb4-demo
 cargo add usb4-rdma@=0.1.0
-```
-
-Copy the [SDK round-trip example](../crates/usb4-rdma/examples/round_trip.rs) into `src/main.rs`. Run it in the same terminal:
-
-```sh
 cargo run --locked -- "$peer_socket"
 ```
 

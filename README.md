@@ -8,9 +8,11 @@ host owns the USB4STREAM endpoints and stripes traffic across available cables.
 
 ![Two hosts run usb4-rdmad. Each Rust SDK client or adapter uses local IPC, and the daemons exchange data over USB4STREAM.](docs/usb4-rdma-topology.svg)
 
+[Project documentation](https://han-minhee.github.io/usb4-rdma/) · [Try the SDK without hardware](docs/QUICKSTART.md#local-emulation)
+
 ## Quickstart
 
-1. Install `usb4-rdmad` and `usb4-rdma-ctl` on both hosts (`cargo install usb4-rdma-ctl --version 0.1.0 --locked`), unpack the [Linux release bundle](docs/RELEASE.md), or build from source (`cargo build --locked --release -p usb4-rdma-ctl`).
+1. Build the daemon and CLI on both hosts from the tagged source using the [quickstart](docs/QUICKSTART.md#1-install). The Cargo installation and [Linux release bundle](docs/RELEASE.md) become available at publication.
 2. Connect the cables. On host A, run `sudo "$(command -v usb4-rdma-ctl)" init --apply`. Run the same command on host B with the printed `--in-hopid` and `--out-hopid` values.
 3. Run `usb4-rdmad` on host A and `usb4-rdmad -n 1` on host B. Verify with `usb4-rdma-ctl monitor --links`.
 

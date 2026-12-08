@@ -4,7 +4,7 @@ Version `0.1.0` uses wire protocol and daemon IPC v2 ([crate list](../crates/REA
 
 ## Install the Linux bundle
 
-Download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [GitHub release](https://github.com/han-minhee/usb4-rdma/releases) (requires glibc 2.34+; physical USB4 requires the kernel config in [QUICKSTART.md](QUICKSTART.md)):
+Build from the [tagged source](QUICKSTART.md#1-install) until the release is published. After publication, download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [GitHub release](https://github.com/han-minhee/usb4-rdma/releases). The bundle requires glibc 2.34+ and physical USB4 requires the kernel configuration in the quickstart.
 
 ```sh
 sha256sum -c usb4-rdma-linux-x86_64.tar.gz.sha256
