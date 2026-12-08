@@ -1,6 +1,6 @@
 # usb4-rdma
 
-Run `agent-workflow start`. Use [llms.txt](llms.txt) to find the owning component
+Use [llms.txt](llms.txt) to find the owning component
 and read the guides relevant to the change. Use [Workspace checks](docs/DEVELOPMENT.md)
 for iteration and [the release guide](docs/RELEASE.md) for packaging.
 
