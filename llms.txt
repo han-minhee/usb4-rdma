@@ -12,6 +12,7 @@ Add the SDK with `cargo add usb4-rdma`. Provision endpoints with
 - [Quickstart](docs/QUICKSTART.md): Provision links and start the daemon.
 - [Architecture](docs/ARCHITECTURE.md): Crate ownership and data flow.
 - [Rust SDK](crates/usb4-rdma/src/lib.rs): Public facade and example.
+- [SDK round trip](crates/usb4-rdma/examples/round_trip.rs): Verify a one-sided write and read with [two local daemons](docs/QUICKSTART.md#local-emulation).
 - [Crate guide](crates/README.md): Installation and crate roles.
 - [Daemon](crates/usb4-rdma-ctl/src/bin/usb4-rdmad.rs): `usb4-rdmad` daemon and Linux backends.
 - [Control CLI](crates/usb4-rdma-ctl/src/main.rs): `usb4-rdma-ctl` provisioning, monitoring, and benchmarks.

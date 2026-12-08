@@ -10,7 +10,7 @@ categories.workspace = true
 description = "Rust SDK for tagged messaging and one-sided RDMA over USB4"
 documentation = "https://docs.rs/usb4-rdma"
 keywords = ["usb4", "thunderbolt", "rdma"]
-include = ["/src/", "/LICENSE"]
+include = ["/src/", "/examples/", "/LICENSE"]
 
 [dependencies]
 usb4-rdma-core.workspace = true
