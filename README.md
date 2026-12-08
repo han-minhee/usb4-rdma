@@ -5,13 +5,29 @@
 
 Userspace RDMA over direct USB4 or Thunderbolt cables. One daemon per host owns the endpoints and stripes traffic across cables.
 
+## Install v0.1.0
+
+Add the SDK from your Rust project.
+
+```sh
+cargo add usb4-rdma
+```
+
+Install the CLI and daemon with Rust 1.100 or later and a C toolchain.
+
+```sh
+cargo install usb4-rdma-ctl --version 0.1.0 --locked
+```
+
+[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.0) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.0/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.0) · [Linux bundle](docs/RELEASE.md#install-the-linux-bundle)
+
 ![Clients and adapters use local IPC. The daemons communicate over USB4STREAM.](docs/usb4-rdma-topology.svg)
 
 [Project documentation](https://han-minhee.github.io/usb4-rdma/) · [Try the SDK without hardware](docs/QUICKSTART.md#local-emulation)
 
 ## Quickstart
 
-1. [Build the daemon and CLI](docs/QUICKSTART.md#1-install) on both hosts. Cargo packages and the [Linux bundle](docs/RELEASE.md) follow publication.
+1. [Install the daemon and CLI](docs/QUICKSTART.md#1-install) on both hosts.
 2. Connect the cables. Run `sudo "$(command -v usb4-rdma-ctl)" init --apply` on host A, then run its printed peer command on host B.
 3. Start `usb4-rdmad` on host A and `usb4-rdmad -n 1` on host B. Check `usb4-rdma-ctl monitor --links`.
 
@@ -19,7 +35,7 @@ Userspace RDMA over direct USB4 or Thunderbolt cables. One daemon per host owns 
 
 | Interface | Use |
 | --- | --- |
-| [Rust SDK](crates/README.md) | `cargo add usb4-rdma` for tagged messaging, registered memory, and one-sided reads/writes |
+| [Rust SDK](crates/README.md) | Tagged messaging, registered memory, and one-sided reads/writes |
 | [Libfabric / Open MPI](docs/MPI.md) | Host messaging and RMA through the `usb4` provider |
 | [NCCL / RCCL](docs/ROCM.md) | GPU collectives with launchers for vLLM and SGLang |
 | [llama.cpp](adapters/llama-rpc/README.md) | Distributed inference through the ggml-rpc adapter |
