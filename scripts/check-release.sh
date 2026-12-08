@@ -43,6 +43,9 @@ for package in metadata["packages"]:
             return archive.extractfile(member).read()
 
         expected = {"README.md": readme, "LICENSE": license_text}
+        if name == "usb4-rdma":
+            example = "examples/round_trip.rs"
+            expected[example] = Path(package["manifest_path"]).parent.joinpath(example).read_bytes()
         if name == "usb4-llama-rpc":
             header = "include/usb4_rpc.h"
             expected[header] = Path(header).read_bytes()

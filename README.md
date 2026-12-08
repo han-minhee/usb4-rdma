@@ -38,6 +38,8 @@ across three trials.
 | 64 B ping-pong half-RTT (p50) | 34.90 µs | **6.69 µs** |
 | 1 MiB host `f32` SUM AllReduce (p50) | 1,270.5 µs | **299.1 µs** |
 
+A separate one-cable run on November 25, 2026 used two streams on one 40 Gbit/s USB4 cable. For a 64 MiB payload, median goodput across five trials was **15.12 Gbit/s from A to B** and **14.47 Gbit/s from B to A**. [Per-direction measurements](benchmarks/results/link-profile-20261125.json)
+
 [Benchmark methodology and results](benchmarks/README.md)
 
 [Architecture](docs/ARCHITECTURE.md) · [Release](docs/RELEASE.md) · [Development](docs/DEVELOPMENT.md)
