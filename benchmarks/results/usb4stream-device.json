@@ -1,0 +1,146 @@
+{
+  "date": "2026-11-25",
+  "hosts": "two AMD Ryzen AI MAX+ 395 (Strix Halo) hosts, one rank and daemon per host",
+  "usb4": {
+    "cables": 2,
+    "lanes_per_cable": 2,
+    "lane_gbps": 20.0,
+    "max_open_streams_per_controller": 2,
+    "kernel_params": {
+      "dma_credits": 14,
+      "iommu": "DMA-FQ"
+    }
+  },
+  "ethernet_speed_mbps": 10000,
+  "theory_gbps": {
+    "phy_unidirectional": 80.0,
+    "usb4_framing_unidirectional": 76.38,
+    "framing_note": "128b/132b line coding and 256/260 transport packet header"
+  },
+  "raw_stream": {
+    "method": "stream-roofline, one sender per stream, sum of sent bytes over longest sender time",
+    "four_streams_two_per_cable": {
+      "throttling_8192_256k": [
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.80146957
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.801288814
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.800676813
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.800987703
+        }
+      ],
+      "throttling_8192_32k": [
+        {
+          "bytes": 1073741824,
+          "block_bytes": 32768,
+          "sender_seconds": 0.827737808
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 32768,
+          "sender_seconds": 0.827988536
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 32768,
+          "sender_seconds": 0.828290007
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 32768,
+          "sender_seconds": 0.827252645
+        }
+      ],
+      "throttling_0_256k": [
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.821612467
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.821178488
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.821153923
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.821654264
+        }
+      ],
+      "throttling_0_busy_poll_256k": [
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.801016703
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.799761106
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.800666852
+        },
+        {
+          "bytes": 1073741824,
+          "block_bytes": 262144,
+          "sender_seconds": 0.800238435
+        }
+      ]
+    },
+    "ping_half_rtt_us": {
+      "throttling_8192": {
+        "64": {
+          "p50_us": 7.889,
+          "p99_us": 9.463
+        },
+        "4096": {
+          "p50_us": 13.009,
+          "p99_us": 16.64
+        }
+      },
+      "throttling_0": {
+        "64": {
+          "p50_us": 9.663,
+          "p99_us": 12.568
+        },
+        "4096": {
+          "p50_us": 12.022,
+          "p99_us": 24.586
+        }
+      },
+      "throttling_0_busy_poll": {
+        "64": {
+          "p50_us": 7.168,
+          "p99_us": 8.536
+        },
+        "4096": {
+          "p50_us": 11.507,
+          "p99_us": 13.545
+        }
+      }
+    },
+    "ping_iterations": 2000
+  }
+}
