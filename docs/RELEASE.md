@@ -4,7 +4,7 @@ Version `0.1.0` uses wire protocol and daemon IPC v2 ([crate list](../crates/REA
 
 ## Install the Linux bundle
 
-[Build from the tag](QUICKSTART.md#1-install) until publication. Then download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [GitHub release](https://github.com/han-minhee/usb4-rdma/releases). The bundle needs glibc 2.34+. Physical links also need the kernel options in the quickstart.
+Download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [v0.1.0 GitHub release](https://github.com/han-minhee/usb4-rdma/releases/tag/v0.1.0). The bundle needs glibc 2.34+. Physical links also need the kernel options in the [quickstart](QUICKSTART.md#2-provision-usb4stream).
 
 ```sh
 sha256sum -c usb4-rdma-linux-x86_64.tar.gz.sha256
@@ -28,7 +28,7 @@ sh scripts/check-release.sh
 
 `check-release.sh` builds `usb4-rdma` docs (`-D warnings`), dry-runs `cargo publish` for all ten crates, and verifies each `.crate` archive's git revision, README, license, `include/usb4_rpc.h`, and `Cargo.lock`.
 
-Tag `v0.1.0`, upload the bundle, and publish all ten crates:
+For a new release, tag the verified commit, stage the bundle in a GitHub draft, and publish all ten crates.
 
 ```sh
 cargo login --registry crates-io && cargo publish --workspace --locked --all-features --registry crates-io

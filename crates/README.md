@@ -2,7 +2,7 @@
 
 The `usb4-rdma` SDK supports tagged messages, registered host memory, and one-sided reads and writes over USB4. Each host runs a daemon from `usb4-rdma-ctl` (Rust 1.100+ to build).
 
-[Build from the release tag](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md#1-install). After crates.io publication:
+Add the SDK from your Rust project and install the CLI and daemon on each host.
 
 ```sh
 cargo add usb4-rdma
@@ -13,7 +13,7 @@ On one host, [start two emulated daemons](https://github.com/han-minhee/usb4-rdm
 
 For physical links, follow the [two-host setup](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md). Connect to the local daemon with `usb4_rdma::Context::open_default()`.
 
-[SDK source](https://github.com/han-minhee/usb4-rdma/blob/main/crates/usb4-rdma/src/lib.rs) · [Emulation examples](https://github.com/han-minhee/usb4-rdma/tree/main/crates/usb4-rdma-core/examples)
+[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.0) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.0/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.0) · [Emulation examples](https://github.com/han-minhee/usb4-rdma/tree/main/crates/usb4-rdma-core/examples)
 
 | Crate | Role |
 | --- | --- |
