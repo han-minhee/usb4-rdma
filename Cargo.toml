@@ -19,6 +19,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/han-minhee/usb4-rdma"
+homepage = "https://han-minhee.github.io/usb4-rdma/"
 readme = "crates/README.md"
 keywords = ["usb4", "thunderbolt", "rdma", "nccl", "ofi"]
 categories = ["network-programming", "hardware-support"]

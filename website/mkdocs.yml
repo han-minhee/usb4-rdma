@@ -1,0 +1,50 @@
+site_name: usb4-rdma
+site_description: Userspace RDMA over USB4. Setup, Rust SDK, framework guides, and measured performance.
+site_url: https://han-minhee.github.io/usb4-rdma/
+repo_url: https://github.com/han-minhee/usb4-rdma
+repo_name: GitHub
+edit_uri: ''
+theme:
+  name: material
+  font: false
+  icon:
+    logo: material/usb-port
+  features:
+    - navigation.tabs
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+plugins: [search]
+markdown_extensions:
+  - attr_list
+  - tables
+  - pymdownx.superfences
+extra_css: [assets/project.css]
+nav:
+  - Home: index.md
+  - Getting started:
+      - Quickstart: docs/QUICKSTART.md
+      - Development: docs/DEVELOPMENT.md
+  - Rust SDK:
+      - Crates and installation: crates/README.md
+      - Round-trip example: sdk/round-trip.md
+  - Frameworks:
+      - Open MPI and libfabric: docs/MPI.md
+      - NCCL and RCCL: docs/ROCM.md
+      - vLLM: adapters/vllm/README.md
+      - SGLang: adapters/sglang/README.md
+      - llama.cpp: adapters/llama-rpc/README.md
+  - Architecture:
+      - Overview: docs/ARCHITECTURE.md
+      - Wire protocol: docs/PROTOCOL.md
+      - Memory ownership: docs/MEMORY.md
+      - Roadmap: docs/ROADMAP.md
+  - Performance:
+      - Measurements: benchmarks/README.md
+      - Reproduce the benchmarks: docs/BENCHMARK.md
+      - Qualification: docs/QUALIFICATION.md
+      - Performance goals: docs/PERFORMANCE_GOALS.md
+  - Releases:
+      - Installation and verification: docs/RELEASE.md
+      - Changelog: CHANGELOG.md
+      - Security: SECURITY.md
