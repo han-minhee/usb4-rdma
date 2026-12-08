@@ -8,7 +8,7 @@ from matplotlib.lines import Line2D
 from chart_style import ETHERNET, MUTED, PANEL, TEAL, apply_style, chart, horizontal_axis, rounded_bar, save_chart
 
 RESULTS = Path(__file__).resolve().parent / "results"
-DATA = json.loads((RESULTS / "link-profile-20261125.json").read_text())
+DATA = json.loads((RESULTS / "link-profile.json").read_text())
 TCP = ("tcp", "10 GbE")
 SINGLES = (
     ("single_stream", "1 cable, 1 stream"),

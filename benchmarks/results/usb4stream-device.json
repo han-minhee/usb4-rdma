@@ -1,5 +1,5 @@
 {
-  "date": "2026-11-25",
+  "release": "0.1.0",
   "hosts": "two AMD Ryzen AI MAX+ 395 (Strix Halo) hosts, one rank and daemon per host",
   "usb4": {
     "cables": 2,
