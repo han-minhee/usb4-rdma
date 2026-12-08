@@ -34,6 +34,16 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p -- "${CARGO_TARGET_DIR:-target}"
 CARGO_TARGET_DIR=$(cd -- "${CARGO_TARGET_DIR:-target}" && pwd)
 export CARGO_TARGET_DIR
+# Keep checkout and dependency-cache paths out of embedded Rust source locations.
+cargo_home=$(cd -- "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+if [[ ! -v CARGO_ENCODED_RUSTFLAGS ]]; then
+    CARGO_ENCODED_RUSTFLAGS=${RUSTFLAGS:-}
+    CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS// /$'\x1f'}
+fi
+for mapping in "$root=usb4-rdma" "$cargo_home=cargo" "$CARGO_TARGET_DIR=target" "$work=build"; do
+    CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}--remap-path-prefix=$mapping"
+done
+export CARGO_ENCODED_RUSTFLAGS
 cargo build --locked --release --workspace --all-features
 U4RD_PROFILE=release sh scripts/test-plugins.sh
 cargo build --locked --release -p usb4-nccl-net --no-default-features --features cuda --target-dir "$work/cuda"

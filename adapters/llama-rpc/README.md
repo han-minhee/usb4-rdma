@@ -21,4 +21,6 @@ Run the CPU fixture with `sh adapters/llama-rpc/test.sh /path/to/llama.cpp /path
 
 ## Optional peer-filtered transport patch
 
-`usb4_peer_stream.hpp`, `llama-rpc.patch`, and `llama-rpc-attention.patch` preserve the `llama.cpp` `ggml-rpc` USB4 peer-allowlist stream wrapper and indexed-attention fallback.
+For builds using `llama-rpc.patch`, put `usb4_peer_stream.hpp` and `usb4_socket.hpp` in the adapter include directory. Point CMake's `CMAKE_INCLUDE_PATH` at the adapter and C API headers, and `CMAKE_LIBRARY_PATH` at the directory containing `libusb4_rpc.so`.
+
+Set `-DUSB4_TRANSPORT_ENV=USB4_RPC_TRANSPORT` and `-DUSB4_ALLOWED_PEER_ENV=USB4_RPC_ALLOWED_PEER` at configure time. Existing deployments can supply their current variable names. At runtime, select USB4 with the transport variable set to `usb4`. Set the peer variable to the allowed IPv4 address on the server; leaving it unset permits any peer. The separate `llama-rpc-attention.patch` provides the indexed-attention fallback.
