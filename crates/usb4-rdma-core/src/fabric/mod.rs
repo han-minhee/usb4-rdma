@@ -185,8 +185,7 @@ impl Fabric {
         if ports.is_empty() {
             return Err(Error::Config("node has no links".into()));
         }
-        // Build controller-interleaved port ordering per peer so even 2-chunk (64 KiB) transfers
-        // stripe across distinct USB4 host controllers before reusing the first controller.
+        // Interleave controllers so even two-chunk transfers use distinct controllers.
         let mut peer_ports: FastMap<NodeId, Vec<usize>> =
             FastMap::with_capacity_and_hasher(16, Default::default());
         let mut by_peer: BTreeMap<NodeId, Vec<(u64, usize)>> = BTreeMap::new();
@@ -522,8 +521,7 @@ impl Fabric {
                 .as_slice()
         };
         let count = order.len();
-        // The configured link ordinal stays fixed even while links are becoming ready.
-        // Wait for that link instead of letting a later RTS overtake this one.
+        // Wait for the assigned link to preserve RTS order.
         let fixed = (header.kind == Kind::Rts && header.connection != 0)
             .then_some((header.connection % count as u64) as usize);
         let stripe = (data && header.total > CHUNK as u64)
@@ -1367,7 +1365,6 @@ mod tests {
             }
         }
         assert!(f0.ready() && f1.ready());
-        // Freeze peer f1; f0 must fail after timeout_ms.
         let expired = base + Duration::from_secs(5);
         assert!(matches!(f0.poll_at(expired), Err(Error::Timeout)));
         assert!(f0.failed());
@@ -1674,8 +1671,7 @@ mod tests {
         }
         assert!(f0.ready() && f1.ready());
 
-        // Send a single data frame; receiver should coalesce credit return instead of emitting
-        // a Kind::Credit frame immediately.
+        // A single frame should leave its credit pending.
         let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 1, 7);
         h.connection = 1;
         h.request = 1;

@@ -2,7 +2,7 @@
 
 ## 1. Host RDMA vs. 10 GbE TCP
 
-With the fabric running (`usb4-rdmad` / `usb4-rdmad -n 1`), run the built-in benchmark pair directly:
+Start `usb4-rdmad` on node 0 and `usb4-rdmad -n 1` on node 1, then run:
 
 ```sh
 # Node 1 (peer)
@@ -12,7 +12,7 @@ usb4-rdma-ctl bench server --once
 usb4-rdma-ctl bench client -p <node1-ip>
 ```
 
-Both subcommands auto-detect the local daemon socket (`--socket` / alias `--rdma-socket` overrides it), `--peer` defaults to port `19400`, `--inflight <1..32>` pipelines RDMA bandwidth ops, and size flags accept `K`/`M`/`G` suffixes (`--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
+Both commands detect the local socket. Override it with `--socket` or `--rdma-socket`. The peer port defaults to `19400`. Use `--inflight <1..32>` to pipeline bandwidth operations. Sizes accept `K`, `M`, and `G` (e.g. `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
 
 For automated multi-cable provisioning and Ethernet vs. USB4 sweeps over SSH, use `scripts/bench-usb4-vs-eth.py` (`--artifacts-dir` defaults to `target/release`):
 

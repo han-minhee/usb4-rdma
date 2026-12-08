@@ -2,7 +2,7 @@
 
 ## 1. Install
 
-With Rust 1.100.0 and a C toolchain, build the daemon and CLI from the release tag:
+Build the daemon and CLI with Rust 1.100.0 and a C toolchain:
 
 ```sh
 git clone --branch v0.1.0 --depth 1 https://github.com/han-minhee/usb4-rdma.git
@@ -11,19 +11,19 @@ cargo build --locked --release -p usb4-rdma-ctl
 export PATH="$PWD/target/release:$PATH"
 ```
 
-For physical USB4, repeat on both hosts. After publication you can also install with `cargo install usb4-rdma-ctl --version '=0.1.0' --locked` or unpack the [x86-64 Linux bundle](RELEASE.md#install-the-linux-bundle).
+For physical links, build on both hosts. After publication, use `cargo install usb4-rdma-ctl --version '=0.1.0' --locked` or the [x86-64 Linux bundle](RELEASE.md#install-the-linux-bundle).
 
-To try the SDK on one Linux machine, skip to [local emulation](#local-emulation).
+For one host, skip to [local emulation](#local-emulation).
 
 ## 2. Provision USB4STREAM
 
-Connect the USB4 cable(s). On Host A, provision an endpoint (auto-detects the local service when one exists and prints the peer command):
+Check for kernel USB4STREAM and ConfigFS support. The default backend also needs io_uring with registered buffers. Connect the cables. Host A detects a single local service and prints the peer command:
 
 ```sh
 sudo "$(command -v usb4-rdma-ctl)" init --apply
 ```
 
-Run the printed peer command on Host B with the swapped hop IDs:
+On host B, run the printed command with the hop IDs swapped:
 
 ```sh
 sudo "$(command -v usb4-rdma-ctl)" init --in-hopid <A_OUT> --out-hopid <A_IN> --apply
@@ -51,7 +51,7 @@ usb4-rdma-ctl monitor --links
 
 ## Local emulation
 
-Open three terminals in the checkout on one Linux machine. In each terminal run `export PATH="$PWD/target/release:$PATH"`. Leave the two daemons running while using the client.
+Open three terminals in the checkout on one host. Run `export PATH="$PWD/target/release:$PATH"` in each. Keep both daemons running.
 
 **Terminal 1 — node 0**
 
@@ -80,7 +80,7 @@ Wait for `"fabric_ready":true`, then run the [SDK example](../crates/usb4-rdma/e
 cargo run --locked -p usb4-rdma --example round_trip -- "$peer_socket"
 ```
 
-After crates.io publication, you can also run it from a fresh application:
+After crates.io publication, try the example in a new project:
 
 ```sh
 cargo new --vcs none usb4-demo
@@ -90,7 +90,7 @@ cargo add usb4-rdma@=0.1.0
 cargo run --locked -- "$peer_socket"
 ```
 
-Expected output: `Verified one-sided write and read: hello over USB4`. The example waits for the write to complete, clears the local buffer, reads the peer's bytes back, and checks their contents. Stop both daemons with Ctrl+C when finished.
+The client clears its local buffer before reading back the peer’s bytes. On success it prints `Verified one-sided write and read: hello over USB4`. Stop the daemons with Ctrl+C.
 
 ## Custom topologies and containers
 

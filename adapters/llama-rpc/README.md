@@ -1,6 +1,6 @@
 # llama.cpp USB4STREAM transport
 
-Use an isolated llama.cpp `v1.1.0` checkout. Build the Rust plugin and apply the transport adapter to that checkout.
+Build the Rust plugin and apply the adapter to a separate llama.cpp `v1.1.0` checkout.
 
 ```sh
 cargo build --locked --release -p usb4-llama-rpc
@@ -11,7 +11,7 @@ cmake -S /path/to/llama.cpp -B /path/to/build \
 cmake --build /path/to/build --target rpc-server llama-server
 ```
 
-Set `GGML_RPC_USB4=1`, `USB4_RDMA_SOCKET`, and `LD_LIBRARY_PATH` on both hosts, or source [env.sh](env.sh) / run `python3 adapters/llama-rpc/launch.py` to export `GGML_RPC_USB4=1` and `USB4_RPC_PIPELINE_SEND=1`. Start `rpc-server` and point `llama-server --rpc` to its private IP endpoint. The TCP connection exchanges the USB4 listener handle. RPC payloads then use the USB4 queue pair. Start from [the USB4 fabric setup](../../docs/QUICKSTART.md).
+[Start the USB4 fabric](../../docs/QUICKSTART.md). Set `USB4_RDMA_SOCKET` and `LD_LIBRARY_PATH` on both hosts. Enable `GGML_RPC_USB4=1` manually or use [env.sh](env.sh) or `python3 adapters/llama-rpc/launch.py` to enable USB4 and pipelined sends. Point `llama-server --rpc` at the private IP of `rpc-server`. TCP exchanges the listener handle. RPC payloads use USB4.
 
 `usb4-llama-rpc` runs a credit-based `U4R3` 32-slot × `1 MiB` `RDMA_WRITE_WITH_IMM` ring (`USB4_RPC_PIPELINE_SEND=0` disables multi-slot batching; `USB4_RPC_IDLE_SPIN_US` tunes idle spin), using `reg_mr_local` for zero-copy sends `>= 2 MiB` and staging smaller payloads in the ring.
 

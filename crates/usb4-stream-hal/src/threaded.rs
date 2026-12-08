@@ -412,7 +412,6 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
     while !r.stop.load(Ordering::Acquire) {
         let mut progressed = false;
 
-        // 1. Drain TX SPSC slots into backend and flush kernel DMA ring.
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
         let tx_t = r.tx_tail.val.load(Ordering::Acquire);
         let mut submitted_any = false;
@@ -438,8 +437,7 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
         }
         backend.flush()?;
 
-        // Under busy_poll=1, a read() on an empty RX ring spins briefly in the kernel
-        // driver; if more TX slots are already waiting, keep feeding TX first.
+        // An empty RX read spins in busy-poll mode. Flush queued TX first.
         if busy_poll
             && submitted_any
             && r.tx_tail.val.load(Ordering::Acquire) != tx_h
@@ -451,7 +449,6 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             continue;
         }
 
-        // 2. Drain RX frames and sent completions from backend into RX SPSC.
         let mut rx_t = r.rx_tail.val.load(Ordering::Relaxed);
         let mut pushed_rx = false;
         for _ in 0..64 {
@@ -593,7 +590,7 @@ fn stream_worker_loop(
     while !r.stop.load(Ordering::Acquire) {
         let mut progressed = false;
 
-        // 1. Encode each TX batch right before write/writev so frames stay hot in L2 cache.
+        // Encode just before write/writev to keep frames hot in L2.
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
         let tx_t = r.tx_tail.val.load(Ordering::Acquire);
         let mut completed_bytes: u64 = 0;
@@ -684,7 +681,6 @@ fn stream_worker_loop(
             }
         }
 
-        // 2. Read directly into the active RX slab and publish frame descriptors zero-copy.
         let mut pushed_rx = false;
         let extract_complete = |framer: &mut Framer,
                                 cur_slab: usize,
@@ -1449,8 +1445,7 @@ mod tests {
             }
             std::thread::yield_now();
         }
-        // Drain remaining frames after callback error to ensure slab refcounts and rx_head
-        // stay consistent and the remaining 12 frames arrive intact.
+        // A callback error must leave the remaining frames readable.
         while got.len() < 16 {
             assert!(Instant::now() < deadline, "post-error drain timed out");
             let _ = b

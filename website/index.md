@@ -5,12 +5,12 @@ hide:
 
 # RDMA over USB4
 
-Use direct USB4 or Thunderbolt cables to connect two hosts. A daemon on each host manages the links. Rust applications use the SDK for tagged messaging, registered memory, and one-sided reads and writes.
+Connect two hosts with USB4 or Thunderbolt cables. The Rust SDK supports tagged messages, registered memory, and one-sided reads and writes.
 
 [Try the local quickstart](docs/QUICKSTART.md#local-emulation){ .md-button .md-button--primary }
 [Explore the Rust SDK](crates/README.md){ .md-button }
 
-![Each application connects to its local daemon over IPC. The two daemons exchange data over one or more USB4 cables.](docs/usb4-rdma-topology.svg){ .architecture }
+![Applications use local IPC to reach each daemon. The daemons communicate over one or more USB4 cables.](docs/usb4-rdma-topology.svg){ .architecture }
 
 ## Choose an interface
 
