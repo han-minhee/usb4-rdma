@@ -6,16 +6,18 @@ See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
 ### Host RDMA and 10 GbE TCP
 
-Measured at `usb4-rdma` commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The USB4 fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. The table reports the median across the three trials. [Run receipt and per-stream counters](results/host-rdma.json)
+The 10 GbE and dual-cable measurements were collected at commit `d4d7249` between two Ryzen AI Max+ 395 / Radeon 8060S hosts. The dual-cable fabric used two 40 Gbit/s cables, two streams per cable, busy polling, 256-entry hardware rings, and fabric queue depth 128. Each of three trials used 30 warmup and 300 measured iterations per latency cell, and a 512 MiB target per bandwidth direction. Those two columns report the median across the three trials. [Run receipt and per-stream counters](results/host-rdma.json)
 
-| Metric | Dual USB4 | 10 GbE TCP |
-| --- | ---: | ---: |
-| 64 B ping-pong half-RTT p50 | 6.69 µs | 34.90 µs |
-| 64 B RDMA write / read completion p50 | 12.04 / 11.47 µs | — |
-| 64 KiB RDMA write / read completion p50 | 49.24 / 47.68 µs | — |
-| 16 MiB one-way write / read goodput | 38.44 / 40.65 Gbit/s | 9.37 Gbit/s |
-| 16 MiB combined full-duplex goodput | 76.46 Gbit/s | 16.31 Gbit/s |
-| 1 MiB host `f32` SUM AllReduce p50 | 299.1 µs | 1,270.5 µs |
+The single-cable column comes from a separate busy-poll optimization run with two streams on one 40 Gbit/s cable and queue depth 128. It gives the best reported goodput and the reported p50 latencies. [Single-cable measurements](../docs/PERFORMANCE_GOALS.md)
+
+| Metric | 10 GbE TCP | Single USB4 | Dual USB4 |
+| --- | ---: | ---: | ---: |
+| 64 B ping-pong half-RTT p50 | 34.90 µs | 6.0–6.7 µs | 6.69 µs |
+| 64 B RDMA write / read completion p50 | — | 11.1–12.5 / 10.1–11.0 µs | 12.04 / 11.47 µs |
+| 64 KiB RDMA write / read completion p50 | — | — | 49.24 / 47.68 µs |
+| 16 MiB one-way write / read goodput | 9.37 Gbit/s | 20.94 / 21.96 Gbit/s | 38.44 / 40.65 Gbit/s |
+| 16 MiB combined full-duplex goodput | 16.31 Gbit/s | 42.00 Gbit/s | 76.46 Gbit/s |
+| 1 MiB host `f32` SUM AllReduce p50 | 1,270.5 µs | 460.3 µs | 299.1 µs |
 
 The USB4 duplex result ranged from 72.90 to 76.63 Gbit/s. All three trials completed the RDMA CRC32 and AllReduce value checks. Each USB4 stream's sent bytes matched its peer's received bytes.
 

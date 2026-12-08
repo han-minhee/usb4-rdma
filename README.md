@@ -29,16 +29,14 @@ See the [quickstart guide](docs/QUICKSTART.md) for kernel requirements, multi-ca
 
 ## Performance
 
-Measured on two Ryzen AI Max+ 395 hosts at commit `d4d7249`. The USB4 setup
-used two 40 Gbit/s cables with two streams per cable. Results are medians
-across three trials.
+The 10 GbE and dual-cable results are medians across three trials on two Ryzen AI Max+ 395 hosts at commit `d4d7249`. The single-cable column shows the best reported goodput and the reported p50 latencies from a separate optimization run. Both USB4 setups used two streams per 40 Gbit/s cable. [Single-cable measurements](docs/PERFORMANCE_GOALS.md)
 
-| Workload | 10 GbE TCP | Dual USB4 |
-| --- | ---: | ---: |
-| 16 MiB combined full-duplex goodput | 16.31 Gbit/s | **76.46 Gbit/s** |
-| 16 MiB one-way goodput (write / read) | 9.37 Gbit/s | **38.44 / 40.65 Gbit/s** |
-| 64 B ping-pong half-RTT (p50) | 34.90 µs | **6.69 µs** |
-| 1 MiB host `f32` SUM AllReduce (p50) | 1,270.5 µs | **299.1 µs** |
+| Workload | 10 GbE TCP | Single USB4 | Dual USB4 |
+| --- | ---: | ---: | ---: |
+| 16 MiB combined full-duplex goodput | 16.31 Gbit/s | 42.00 Gbit/s | 76.46 Gbit/s |
+| 16 MiB one-way goodput (write / read) | 9.37 Gbit/s | 20.94 / 21.96 Gbit/s | 38.44 / 40.65 Gbit/s |
+| 64 B ping-pong half-RTT (p50) | 34.90 µs | 6.0–6.7 µs | 6.69 µs |
+| 1 MiB host `f32` SUM AllReduce (p50) | 1,270.5 µs | 460.3 µs | 299.1 µs |
 
 A separate one-cable run on November 25, 2026 used two streams on one 40 Gbit/s USB4 cable. For a 64 MiB payload, median goodput across five trials was **15.12 Gbit/s from A to B** and **14.47 Gbit/s from B to A**. [Per-direction measurements](benchmarks/results/link-profile-20261125.json)
 
