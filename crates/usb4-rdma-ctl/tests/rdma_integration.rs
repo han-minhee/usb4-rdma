@@ -144,17 +144,15 @@ fn one_sided_rdma_write_read_and_write_with_imm() {
         | AccessFlags::REMOTE_READ
         | AccessFlags::REMOTE_WRITE;
 
-    // Allocate a 3 MiB remotely accessible MR on Node 1 and a local MR on Node 0.
     let size = 2 * 1024 * 1024 + 512 * 1024 + 137; // > 2.5 MiB (multi-window + unaligned tail)
     let mr0 = pd0.alloc_mr(size, rw_all).unwrap();
     let mr1 = pd1.alloc_mr(size, rw_all).unwrap();
     assert_ne!(mr1.rkey(), 0);
 
-    // Fill Node 0 source buffer with a deterministic pattern.
     let pattern: Vec<u8> = (0..size).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
     mr0.write_bytes(0, &pattern).unwrap();
 
-    // 1. One-sided RDMA_WRITE (2.5+ MiB) — ZERO recv calls on Node 1!
+    // Node 1 never posts a receive or polls during the write.
     qp0.post_rdma_write(1001, &mr0, 0..size, mr1.rkey(), 0)
         .unwrap();
     let wc = cq0.poll_blocking(Duration::from_secs(10)).unwrap();
@@ -163,12 +161,11 @@ fn one_sided_rdma_write_read_and_write_with_imm() {
     assert_eq!(wc.opcode, WcOpcode::RdmaWrite);
     assert_eq!(wc.byte_len, size as u64);
 
-    // Verify Node 1's memory received every byte without Node 1 ever polling or calling recv.
     let mut verify = vec![0u8; size];
     mr1.read_bytes(0, &mut verify).unwrap();
     assert_eq!(verify, pattern);
 
-    // 2. Zero-length RDMA_WRITE_WITH_IMM signaling a 32-bit immediate value.
+    // A zero-byte write still delivers immediate data.
     let dummy_recv_mr = pd1.alloc_mr(64, rw_all).unwrap();
     qp1.post_recv(2001, &dummy_recv_mr, 0..64, 0).unwrap();
     qp0.post_rdma_write_imm(1002, &mr0, 0..0, mr1.rkey(), 16, 0xCAFE_BABE)
@@ -186,7 +183,6 @@ fn one_sided_rdma_write_read_and_write_with_imm() {
     assert_eq!(wc_send.status, WcStatus::Success);
     assert_eq!(wc_send.opcode, WcOpcode::RdmaWrite);
 
-    // 3. One-sided RDMA_READ back into a borrowed local Vec<u8> — ZERO send calls on Node 1!
     let mut read_back = vec![0u8; size];
     // SAFETY: `read_back` stays live and untouched until `rdma_read` completes and `borrowed` drops.
     let borrowed = unsafe {
@@ -206,7 +202,7 @@ fn one_sided_rdma_write_read_and_write_with_imm() {
     assert_eq!(wc_read.byte_len, size as u64);
     assert_eq!(read_back, pattern);
 
-    // 4. Two-sided full-duplex SEND/RECV on the exact same QP (both directions simultaneously).
+    // Reuse the same QP in both directions.
     let msg0 = b"hello-from-node0-to-node1";
     let msg1 = b"hello-from-node1-to-node0";
     let mut buf0 = [0u8; 64];
@@ -258,7 +254,6 @@ fn access_control_bounds_and_deregistered_rkey_fail_closed() {
     let cq0 = ctx0.create_cq().unwrap();
     let cq1 = ctx1.create_cq().unwrap();
 
-    // 1. Borrowed local MR must reject REMOTE_* access flags fail-closed.
     let mut stack = [0u8; 64];
     // SAFETY: pointer valid during this call; rejected before retaining pointer.
     let err = unsafe {
@@ -288,19 +283,17 @@ fn access_control_bounds_and_deregistered_rkey_fail_closed() {
         .unwrap();
     let ro_rkey = ro_mr.rkey();
 
-    // 2. RDMA_WRITE to a REMOTE_READ-only MR must return RemoteAccessErr.
     qp0.post_rdma_write(1, &src, 0..64, ro_rkey, 0).unwrap();
     let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
     assert_eq!(wc.wr_id, 1);
     assert_eq!(wc.status, WcStatus::RemoteAccessErr);
 
-    // 3. Out-of-bounds RDMA_READ must return RemoteAccessErr.
     qp0.post_rdma_read(2, &src, 0..64, ro_rkey, 4080).unwrap();
     let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
     assert_eq!(wc.wr_id, 2);
     assert_eq!(wc.status, WcStatus::RemoteAccessErr);
 
-    // 4. Valid RDMA_READ works, then after deregistering ro_mr the same rkey fails cleanly.
+    // Reusing a key after deregistration must fail.
     ro_mr.write_bytes(0, b"readonly-ok").unwrap();
     qp0.post_rdma_read(3, &src, 0..11, ro_rkey, 0).unwrap();
     let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
@@ -349,7 +342,7 @@ fn multihop_chain_one_sided_rdma_across_intermediate_node() {
         .collect();
     mr0.write_bytes(0, &payload).unwrap();
 
-    // Node 0 writes 128 KiB to Node 2 through Node 1!
+    // Node 1 forwards traffic between nodes 0 and 2.
     qp0.post_rdma_write(501, &mr0, 0..payload.len(), mr2.rkey(), 0)
         .unwrap();
     let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
@@ -359,7 +352,6 @@ fn multihop_chain_one_sided_rdma_across_intermediate_node() {
     mr2.read_bytes(0, &mut check2).unwrap();
     assert_eq!(check2, payload);
 
-    // Node 0 reads it back from Node 2 through Node 1!
     mr0.write_bytes(0, &vec![0u8; payload.len()]).unwrap();
     qp0.post_rdma_read(502, &mr0, 0..payload.len(), mr2.rkey(), 0)
         .unwrap();
@@ -370,7 +362,6 @@ fn multihop_chain_one_sided_rdma_across_intermediate_node() {
     mr0.read_bytes(0, &mut check0).unwrap();
     assert_eq!(check0, payload);
 
-    // Confirm intermediate Node 1 actually forwarded frames.
     let stats1 = ctx1.stats().unwrap();
     assert!(
         stats1.forwarded_frames > 0,

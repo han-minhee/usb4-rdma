@@ -1,7 +1,7 @@
 # Qualification and follow-up
 
-- Run the current direct USB4STREAM profiles on a physical single- and dual-cable pair. Record directional throughput, payload counters, CPU cost, and small-message tail latency.
-- Qualify native OFI consumer releases individually. The provider exposes host message, tagged, and single-iovec host RMA operations. MPI windows, atomics, and accelerator-aware OFI each require their own acceptance.
-- Run CUDA NCCL v12 and ROCm RCCL v12 collectives on their matching vendor runtimes. Separately qualify Level Zero staging and the coherent UMA fast path on the intended allocations.
-- Measure the ggml-rpc transport with concurrent tensor loads and decode-sized requests using the pinned llama.cpp fixture. Track the source revision, backend, and link counters.
-- Driver-level direct GPU DMA requires a separate USB4STREAM memory registration and synchronization contract.
+- Test single- and dual-cable USB4STREAM on hardware. Record throughput by direction, payload counters, CPU cost, and small-message tail latency.
+- Qualify each native OFI consumer release for host messages, tagged operations, and single-iovec RMA. Test MPI windows, atomics, and accelerator-aware OFI separately.
+- Run CUDA NCCL v12 and ROCm RCCL v12 collectives on their vendor runtimes. Test Level Zero staging and coherent UMA on the intended allocations.
+- Measure concurrent tensor loads and decode-sized requests with the pinned llama.cpp fixture. Record revision, backend, and link counters.
+- Direct GPU DMA needs a USB4STREAM driver contract for memory registration and synchronization.

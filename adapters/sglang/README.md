@@ -1,6 +1,6 @@
 # SGLang over USB4 RDMA (`usb4-nccl-net`)
 
-Run distributed SGLang (`TP=2` / `EP=2`) across two GPU hosts connected via `usb4-rdmad` using the `Usb4Rdma` NCCL/RCCL Net v12 plugin.
+Run SGLang (TP=2 / EP=2) on two GPU hosts with `usb4-rdmad` and the `Usb4Rdma` NCCL/RCCL Net v12 plugin.
 
 ## 1. Build and stage the plugin
 
@@ -15,7 +15,7 @@ For CUDA, build with `--no-default-features --features cuda` and copy to `libncc
 
 ## 2. Launch with environment validation
 
-`adapters/sglang/env.sh` and `adapters/sglang/launch.py` export `NCCL_NET=Usb4Rdma`, `NCCL_NET_PLUGIN=usb4`, `NCCL_NET_GDR_LEVEL=LOC`, `NCCL_BUFFSIZE=16777216` (matching the dual-slot `16 MiB` GPU `StagePool`), and `NCCL_MIN_NCHANNELS=4`, and pass `--disable-custom-all-reduce` so TP/EP collectives traverse `usb4-rdma`:
+The [environment script](env.sh) selects the plugin, sets a 16 MiB buffer, and requests at least four channels. The [launcher](launch.py) passes `--disable-custom-all-reduce` to route collectives through the plugin.
 
 ```sh
 export USB4_RDMA_SOCKET=/run/usb4-rdma/node.sock
@@ -30,4 +30,4 @@ python3 adapters/sglang/launch.py \
   --check-env -- --host 127.0.0.1 --port 30000
 ```
 
-Add `--dry-run` with `--check-env` to verify the resolved socket, plugin shared library, and command line before launching weights.
+Use `--dry-run --check-env` to check the socket, plugin, and command before loading weights.

@@ -15,9 +15,7 @@ fi_info -p usb4 -t FI_EP_RDM
 
 ## Build from source
 
-From a repository checkout, build the reference stack under the same prefix on
-each host. The build pins [libfabric 2.7.0](https://github.com/ofiwg/libfabric/releases/tag/v2.7.0)
-and [Open MPI 5.0.11](https://www.open-mpi.org/software/ompi/v5.0/).
+Build [libfabric 2.7.0](https://github.com/ofiwg/libfabric/releases/tag/v2.7.0) and [Open MPI 5.0.11](https://www.open-mpi.org/software/ompi/v5.0/) from the checkout under the same prefix on both hosts.
 
 ```sh
 MPI_PREFIX="$HOME/.local/usb4-mpi"
@@ -33,9 +31,7 @@ fi_info -p usb4 -t FI_EP_RDM
 
 ## Verify across two hosts
 
-With the [USB4 fabric running](QUICKSTART.md), run the correctness suite with
-two ranks per host. The source checkout and release bundle both include
-`benchmarks/mpi-qualify.c`.
+[Start the USB4 fabric](QUICKSTART.md), then run two ranks per host. Both the source tree and Linux bundle include `benchmarks/mpi-qualify.c`.
 
 ```sh
 mpicc -O2 -std=c11 -Wall -Wextra -Werror benchmarks/mpi-qualify.c -o /tmp/mpi-qualify
