@@ -33,7 +33,7 @@ On host B, run the printed command with the hop IDs swapped:
 sudo "$(command -v usb4-rdma-ctl)" init --in-hopid <A_OUT> --out-hopid <A_IN> --apply
 ```
 
-Run `usb4-rdma-ctl doctor` to verify `/dev/tbstream*` permissions for the user running the daemon. For multi-cable bonds, pass distinct `--name` values (e.g. `--name u4rd0`, `--name u4rd1`) and `--service` if multiple links exist.
+Run `usb4-rdma-ctl doctor` to verify `/dev/tbstream*` permissions, `host_tuning` warnings (ASPM, `thunderbolt_net`, C-state latency, UMA VRAM/GTT), and `usb4_v2_80g` link negotiation. Pass `init --reset` (or `teardown`) between jobs to reset USB4 hop credit counters, or `couple` on Linux 7.5+ for hardware-hop coupling. For multi-cable bonds, pass distinct `--name` values (e.g. `--name u4rd0`, `--name u4rd1`) and `--service` if multiple links exist.
 
 ## 3. Start and verify
 

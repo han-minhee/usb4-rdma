@@ -23,7 +23,7 @@ For physical links, follow the [two-host setup](https://github.com/han-minhee/us
 | `usb4-proto` | Portable wire codec and stream framing |
 | `usb4-stream-hal` | USB4STREAM, bonded links, and optional Linux `uring` |
 | `usb4-sim` | In-memory and Unix-socket transports for tests |
-| `usb4-gpu-staging` | Host staging for accelerator transfers |
+| `usb4-gpu-staging` | Host staging, `dma-buf` sync, UMA inspection, and lazy registration cache |
 | `usb4-ofi-provider` | OFI plugin (`native`, libfabric 2.7.0 or later) |
 | `usb4-nccl-net` | NCCL/RCCL net v12 plugin (`rocm` and `cuda` features) |
 | `usb4-llama-rpc` | ggml-rpc C library and bundled `include/usb4_rpc.h` |

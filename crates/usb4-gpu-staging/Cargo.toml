@@ -19,6 +19,7 @@ ze = ["dep:libloading", "dep:usb4-proto"]
 uma = ["dep:usb4-proto"]
 
 [dependencies]
+libc.workspace = true
 usb4-proto = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 

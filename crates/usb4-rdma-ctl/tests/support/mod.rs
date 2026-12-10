@@ -25,13 +25,27 @@ impl TestCluster {
         Self::spawn_inner(config_toml, node_ids, false)
     }
 
+    #[allow(dead_code)] // Used by rdma_integration; shared with bench_smoke.
+    pub(super) fn spawn_with_extra(
+        config_toml: &str,
+        node_ids: &[u32],
+        extra_args: &[&str],
+    ) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("u4rd-it-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("cluster.toml");
+        fs::write(&cfg, config_toml).unwrap();
+        Self::spawn_with_args(dir, node_ids, Some(&cfg), false, extra_args)
+    }
+
     pub(super) fn spawn_inner(config_toml: &str, node_ids: &[u32], controlled_stop: bool) -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("u4rd-it-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("cluster.toml");
         fs::write(&cfg, config_toml).unwrap();
-        Self::spawn_with_args(dir, node_ids, Some(&cfg), controlled_stop)
+        Self::spawn_with_args(dir, node_ids, Some(&cfg), controlled_stop, &[])
     }
 
     #[allow(dead_code)] // Used by rdma_integration; shared with bench_smoke.
@@ -39,7 +53,7 @@ impl TestCluster {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("u4rd-zero-cfg-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        Self::spawn_with_args(dir, &[0, 1], None, false)
+        Self::spawn_with_args(dir, &[0, 1], None, false, &[])
     }
 
     fn spawn_with_args(
@@ -47,6 +61,7 @@ impl TestCluster {
         node_ids: &[u32],
         cfg: Option<&Path>,
         controlled_stop: bool,
+        extra_args: &[&str],
     ) -> Self {
         let emu_dir = dir.join("emu");
         fs::create_dir_all(&emu_dir).unwrap();
@@ -78,6 +93,7 @@ impl TestCluster {
                     "--emulated-dir",
                     emu_dir.to_str().unwrap(),
                 ])
+                .args(extra_args)
                 .stderr(Stdio::null())
                 .stdout(Stdio::null());
             if controlled_stop {

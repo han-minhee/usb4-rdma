@@ -16,6 +16,9 @@ pub struct Route {
     pub bottleneck_mbps: u64,
 }
 
+/// USB4 specification maximum router chain depth across a fabric path.
+pub const USB4_MAX_ROUTERS: usize = 6;
+
 #[derive(Clone)]
 pub struct Routes {
     routes: FastMap<(NodeId, NodeId), Vec<Route>>,
@@ -432,6 +435,7 @@ impl Routes {
         1 + self.transit_vcs
     }
 
+    /// Maximum hop count across all computed cluster paths.
     pub fn max_hops(&self) -> usize {
         self.max_hops
     }

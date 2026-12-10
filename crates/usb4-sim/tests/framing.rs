@@ -48,7 +48,7 @@ fn corruption_is_terminal() {
     let p = Packet::new(h, b"test").unwrap();
     let mut raw = [0; MAX_FRAME];
     let n = p.encode(&mut raw).unwrap();
-    raw[HEADER] ^= 1;
+    raw[n - 1] ^= 1;
     writer.write_all(&raw[..n]).unwrap();
     let mut receiver = StreamLink::new(Box::new(reader), caps(0));
     for _ in 0..3 {
@@ -108,9 +108,11 @@ fn fragmented_batch_completes_every_id_once_and_keeps_order() {
     let mut receiver = StreamLink::new(Box::new(ShortIo(b)), caps(0));
     let mut h = FrameHeader::control(Kind::Data, 0, 1, 1);
     h.total = 65;
+    let mut expected_wire_lens = Vec::new();
     for tag in 0..8u32 {
         h.tag_or_imm = tag.into();
         let p = Packet::new(h, &[tag as u8; 65]).unwrap();
+        expected_wire_lens.push(p.header.wire_len());
         assert_eq!(sender.try_submit(&p).unwrap(), Some(tag as u64 + 1));
     }
     let packet = Packet::new(h, &[0; 65]).unwrap();
@@ -120,7 +122,7 @@ fn fragmented_batch_completes_every_id_once_and_keeps_order() {
         if let Some(Event::Sent(id, bytes)) = sender.poll().unwrap() {
             sent += 1;
             assert_eq!(id, sent);
-            assert_eq!(bytes, HEADER + 65);
+            assert_eq!(bytes, expected_wire_lens[sent as usize - 1]);
         }
         if let Some(Event::Received(p)) = receiver.poll().unwrap() {
             assert_eq!(p.header.tag_or_imm, u64::from(received));

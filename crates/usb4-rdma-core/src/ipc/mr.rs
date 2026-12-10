@@ -1,11 +1,37 @@
-//! Cross-process shared memory regions backed by sealed `memfd` files.
+//! Cross-process shared memory regions backed by sealed `memfd` or `dma-buf` files.
 
 use crate::{Error, Result};
 use std::{
     fs::File,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     ptr::NonNull,
 };
+
+const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200u32 as libc::Ioctl;
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+fn ioctl_dmabuf_sync(fd: RawFd, flags: u64) -> std::io::Result<()> {
+    let mut arg = DmaBufSync { flags };
+    loop {
+        // SAFETY: `fd` is an open owned descriptor and `arg` matches Linux `struct dma_buf_sync`.
+        let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut arg) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
 
 /// Page-aligned shared memory mapping suitable for daemon-served one-sided RDMA.
 pub struct SharedRegion {
@@ -13,6 +39,7 @@ pub struct SharedRegion {
     mapped_len: usize,
     len: usize,
     writable: bool,
+    dmabuf_sync: bool,
     fd: OwnedFd,
 }
 
@@ -86,13 +113,43 @@ impl SharedRegion {
 
     /// Map an existing shared-memory file descriptor with explicit byte length and writability.
     pub fn map_fd(fd: OwnedFd, len: usize, writable: bool) -> Result<Self> {
+        Self::map_fd_inner(fd, len, writable, false)
+    }
+
+    /// Map a Linux `dma-buf` file descriptor (or fallback `memfd`) with explicit CPU sync bracketing.
+    pub fn map_dmabuf(fd: OwnedFd, len: usize, writable: bool) -> Result<Self> {
+        Self::map_fd_inner(fd, len, writable, true)
+    }
+
+    fn map_fd_inner(fd: OwnedFd, len: usize, writable: bool, probe_dmabuf: bool) -> Result<Self> {
         let file = File::from(fd);
-        let file_len = file.metadata()?.len();
+        let mut file_len = file.metadata()?.len();
+        if file_len == 0 && probe_dmabuf {
+            // SAFETY: `file` is a valid open descriptor; query size via SEEK_END when st_size == 0.
+            let seek_end = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };
+            if seek_end > 0 {
+                file_len = seek_end as u64;
+                // SAFETY: restore seek position on the owned descriptor.
+                let _ = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) };
+            }
+        }
         let mapped_len = usize::try_from(file_len).map_err(|_| Error::Exhausted)?;
         if mapped_len == 0 || len > mapped_len {
             return Err(Error::Protocol("MR backing size smaller than length"));
         }
         let fd = OwnedFd::from(file);
+        let dmabuf_sync = if probe_dmabuf {
+            match ioctl_dmabuf_sync(fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) {
+                Ok(()) => {
+                    let _ = ioctl_dmabuf_sync(fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+                    true
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOTTY) => false,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            false
+        };
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
@@ -124,8 +181,13 @@ impl SharedRegion {
             mapped_len,
             len,
             writable,
+            dmabuf_sync,
             fd,
         })
+    }
+
+    pub fn is_dmabuf_synced(&self) -> bool {
+        self.dmabuf_sync
     }
 
     pub fn len(&self) -> usize {
@@ -167,6 +229,9 @@ impl SharedRegion {
         if out.is_empty() {
             return Ok(());
         }
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)?;
+        }
         // SAFETY: `offset..end` is verified within `self.len <= self.mapped_len`
         // and `out` is a distinct Rust buffer not aliasing the shared mapping.
         unsafe {
@@ -175,6 +240,9 @@ impl SharedRegion {
                 out.as_mut_ptr(),
                 out.len(),
             );
+        }
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)?;
         }
         Ok(())
     }
@@ -193,10 +261,16 @@ impl SharedRegion {
         if data.is_empty() {
             return Ok(());
         }
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)?;
+        }
         // SAFETY: `self.writable` guarantees `PROT_WRITE`, `offset..end` is within
         // `self.len <= self.mapped_len`, and `data` does not overlap this mapping.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(offset), data.len());
+        }
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)?;
         }
         Ok(())
     }

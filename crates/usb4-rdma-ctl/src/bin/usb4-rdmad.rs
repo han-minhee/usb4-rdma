@@ -10,9 +10,33 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use usb4_rdma_core::{Service, config::Cluster};
+use usb4_rdma_core::{ChecksumMode, Service, config::Cluster};
 use usb4_stream_hal::configfs;
 use usb4_stream_hal::{LinkCapabilities, StreamTransport, TransportKind, stream::StreamLink};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ChecksumArg {
+    /// Validate frame headers only (rely on USB4 RS-FEC, Transport HEC, and PCIe LCRC for bulk payloads).
+    Header,
+    /// Validate full header + payload software CRC32 on every frame.
+    Full,
+}
+
+impl ChecksumArg {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Full => "full",
+        }
+    }
+
+    const fn mode(self) -> ChecksumMode {
+        match self {
+            Self::Header => ChecksumMode::HeaderOnly,
+            Self::Full => ChecksumMode::FullPayload,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Backend {
@@ -114,8 +138,26 @@ struct Cli {
     #[arg(long, help_heading = "Tuning")]
     sqpoll: bool,
     /// Post-progress spin budget in microseconds (usb4: 200, busy-poll: 500, otherwise: 0).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=10000), help_heading = "Tuning")]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=1_000_000), help_heading = "Tuning")]
     spin_us: Option<u64>,
+    /// Wire CRC32 mode (`header` skips software payload hashing; `full` hashes payload bytes too).
+    #[arg(long, value_enum, default_value_t = ChecksumArg::Header, help_heading = "Tuning")]
+    checksum: ChecksumArg,
+    /// Hold `/dev/cpu_dma_latency` at `<us>` microseconds during daemon lifetime (default `0` for `usb4-busy-poll`).
+    #[arg(long, value_name = "US", help_heading = "Tuning")]
+    cpu_dma_latency_us: Option<u32>,
+    /// Disable automatic `/dev/cpu_dma_latency=0` locking under `usb4-busy-poll`.
+    #[arg(long, conflicts_with = "cpu_dma_latency_us", help_heading = "Tuning")]
+    allow_cstates: bool,
+    /// Optional layer-3 TUN interface name (e.g. `usb4-oob0`) multiplexed over `Kind::OobPacket`.
+    #[arg(long, value_name = "IFNAME", help_heading = "Tuning")]
+    oob_iface: Option<String>,
+    /// Three-octet IPv4 subnet prefix for `--oob-iface` (`<prefix>.(node+1)`).
+    #[arg(long, default_value = "10.254.0", help_heading = "Tuning")]
+    oob_subnet: String,
+    /// MTU in bytes for `--oob-iface`.
+    #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u16).range(68..=65535), help_heading = "Tuning")]
+    oob_mtu: u16,
     /// Active probe interval in microseconds (usb4: 100, busy-poll: 50, otherwise: 1000).
     #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000), help_heading = "Tuning")]
     active_probe_us: Option<u64>,
@@ -147,6 +189,12 @@ fn main() -> anyhow::Result<()> {
         max_mr_bytes: cli.max_mr_bytes,
         sqpoll: cli.sqpoll,
         spin_us: cli.spin_us,
+        checksum: cli.checksum,
+        cpu_dma_latency_us: cli.cpu_dma_latency_us,
+        allow_cstates: cli.allow_cstates,
+        oob_iface: cli.oob_iface,
+        oob_subnet: cli.oob_subnet,
+        oob_mtu: cli.oob_mtu,
         active_probe_us: cli.active_probe_us,
         threaded: cli.threaded,
         pin_cores: cli.pin_cores,
@@ -167,6 +215,12 @@ struct ServeOpts<'a> {
     max_mr_bytes: usize,
     sqpoll: bool,
     spin_us: Option<u64>,
+    checksum: ChecksumArg,
+    cpu_dma_latency_us: Option<u32>,
+    allow_cstates: bool,
+    oob_iface: Option<String>,
+    oob_subnet: String,
+    oob_mtu: u16,
     active_probe_us: Option<u64>,
     threaded: Option<bool>,
     pin_cores: Option<bool>,
@@ -311,6 +365,12 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         max_mr_bytes,
         sqpoll,
         spin_us,
+        checksum,
+        cpu_dma_latency_us,
+        allow_cstates,
+        oob_iface,
+        oob_subnet,
+        oob_mtu,
         active_probe_us,
         threaded,
         pin_cores,
@@ -360,8 +420,56 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         rx_cap,
         &ccd_cores,
     )?;
+    let effective_dma_latency = if allow_cstates {
+        None
+    } else {
+        cpu_dma_latency_us.or_else(|| matches!(backend, Backend::Usb4BusyPoll).then_some(0))
+    };
+    let _dma_latency_guard = if let Some(us) = effective_dma_latency {
+        match usb4_stream_hal::power::CpuDmaLatencyGuard::acquire(us) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!(
+                    "usb4-rdma notice: unable to lock /dev/cpu_dma_latency={us}us ({err}); continuing"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let oob_cfg = if let Some(ref iface) = oob_iface {
+        let prefix = usb4_rdma_core::OobConfig::parse_subnet(&oob_subnet)?;
+        let peers = c
+            .nodes
+            .iter()
+            .filter(|n| n.id != node)
+            .map(|n| n.id)
+            .collect();
+        let tun = usb4_rdma_core::TunDevice::open(iface)
+            .with_context(|| format!("open TUN interface {iface} for OOB bootstrap"))?;
+        Some((
+            tun,
+            usb4_rdma_core::OobConfig {
+                prefix,
+                mtu: usize::from(oob_mtu),
+                local_node: node,
+                peers,
+            },
+        ))
+    } else {
+        None
+    };
     let fabric = usb4_rdma_core::Fabric::new(&c, node, links)?
-        .with_active_probe_interval(Duration::from_micros(active_probe_us));
+        .with_active_probe_interval(Duration::from_micros(active_probe_us))
+        .with_checksum_mode(checksum.mode());
+    let max_hops = fabric.routes.max_hops();
+    if max_hops > usb4_rdma_core::USB4_MAX_ROUTERS {
+        eprintln!(
+            "usb4-rdma warning: cluster route depth {max_hops} exceeds USB4 specification limit of {} routers",
+            usb4_rdma_core::USB4_MAX_ROUTERS
+        );
+    }
     let server = usb4_rdma_core::ipc::Server::bind(
         &socket,
         usb4_rdma_core::ipc::Welcome {
@@ -371,14 +479,22 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             client: 0,
         },
     )?;
+    let dma_lat_label = effective_dma_latency
+        .map(|v| format!("{v}us"))
+        .unwrap_or_else(|| "off".into());
+    let oob_label = oob_iface.as_deref().unwrap_or("off");
     eprintln!(
-        "usb4-rdma node {node} IPC={} backend={} epoch={} queue_depth={} spin_us={spin_us} active_probe_us={active_probe_us}",
+        "usb4-rdma node {node} IPC={} backend={} epoch={} queue_depth={} spin_us={spin_us} active_probe_us={active_probe_us} checksum={} cpu_dma_latency={dma_lat_label} oob={oob_label}",
         socket.display(),
         backend.label(),
         c.epoch,
-        c.queue_depth
+        c.queue_depth,
+        checksum.label(),
     );
-    let service = Service::with_max_mr_bytes(fabric, server, c.timeout_ms, max_mr_bytes);
+    let mut service = Service::with_max_mr_bytes(fabric, server, c.timeout_ms, max_mr_bytes);
+    if let Some((tun, cfg)) = oob_cfg {
+        service = service.with_oob(Box::new(tun), cfg);
+    }
     let report = |failure: usb4_rdma_core::LinkFailure| {
         // open_links supplies the backends in local configuration order.
         let link = c
@@ -836,5 +952,40 @@ mod tests {
         assert_eq!(map(Backend::Usb4).unwrap(), device);
         assert!(map(Backend::Usb4BusyPoll).is_err());
         assert_eq!(map(Backend::Uring).unwrap(), device);
+    }
+
+    #[test]
+    fn high_optimization_cli_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "usb4-rdmad",
+            "--checksum",
+            "full",
+            "--spin-us",
+            "50000",
+            "--cpu-dma-latency-us",
+            "0",
+            "--oob-iface",
+            "usb4-oob0",
+            "--oob-subnet",
+            "10.254.1",
+            "--oob-mtu",
+            "1400",
+        ])
+        .unwrap();
+        assert_eq!(cli.checksum, ChecksumArg::Full);
+        assert_eq!(cli.spin_us, Some(50_000));
+        assert_eq!(cli.cpu_dma_latency_us, Some(0));
+        assert!(!cli.allow_cstates);
+        assert_eq!(cli.oob_iface.as_deref(), Some("usb4-oob0"));
+        assert_eq!(cli.oob_subnet, "10.254.1");
+        assert_eq!(cli.oob_mtu, 1400);
+
+        let default_cli = Cli::try_parse_from(["usb4-rdmad"]).unwrap();
+        assert_eq!(default_cli.checksum, ChecksumArg::Header);
+
+        assert!(
+            Cli::try_parse_from(["usb4-rdmad", "--allow-cstates", "--cpu-dma-latency-us", "0"])
+                .is_err()
+        );
     }
 }

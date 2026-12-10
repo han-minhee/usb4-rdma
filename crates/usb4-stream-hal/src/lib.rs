@@ -1,6 +1,7 @@
 pub mod affinity;
 pub mod configfs;
 pub mod memory;
+pub mod power;
 pub mod stream;
 pub mod threaded;
 #[cfg(feature = "uring")]

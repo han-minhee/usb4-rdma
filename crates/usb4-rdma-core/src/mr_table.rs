@@ -104,6 +104,32 @@ impl MrTable {
         let daemon_writable =
             access.contains(AccessFlags::REMOTE_WRITE) || access.contains(AccessFlags::LOCAL_WRITE);
         let region = SharedRegion::map_fd(fd, len, daemon_writable)?;
+        self.register_region(client, region, access)
+    }
+
+    pub fn register_dmabuf(
+        &mut self,
+        client: usize,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> Result<(u64, u64)> {
+        let count = self.client_counts.get(&client).copied().unwrap_or(0);
+        if count >= MAX_CLIENT_MRS {
+            return Err(Error::Exhausted);
+        }
+        let daemon_writable =
+            access.contains(AccessFlags::REMOTE_WRITE) || access.contains(AccessFlags::LOCAL_WRITE);
+        let region = SharedRegion::map_dmabuf(fd, len, daemon_writable)?;
+        self.register_region(client, region, access)
+    }
+
+    fn register_region(
+        &mut self,
+        client: usize,
+        region: SharedRegion,
+        access: AccessFlags,
+    ) -> Result<(u64, u64)> {
         let new_total = self
             .total_mapped_bytes
             .checked_add(region.mapped_len())

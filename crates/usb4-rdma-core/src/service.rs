@@ -3,10 +3,11 @@ mod two_sided;
 use crate::fast_hash::FastMap;
 use crate::ipc::*;
 use crate::mr_table::MrTable;
+use crate::oob::{OobConfig, OobDest, OobDevice, route_ipv4_packet};
 use crate::{
     Error, Result,
     protocol::{
-        CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, Kind,
+        CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind, TRANSPORT_FLAGS,
     },
     rdma::AccessFlags,
     reassembly::mark_window_bitmap,
@@ -139,6 +140,12 @@ struct PipeRecvState {
     windows: [PipeRecvWin; PIPE_WINDOWS],
 }
 
+struct OobState {
+    device: Box<dyn OobDevice>,
+    config: OobConfig,
+    scratch: Vec<u8>,
+}
+
 struct ServiceState {
     node: u32,
     epoch: u64,
@@ -160,11 +167,13 @@ struct ServiceState {
     rdma_errors: VecDeque<FrameHeader>,
     recv_index: FastMap<(u32, u64, u64), (usize, usize)>,
     read_index: FastMap<(u32, u64, u64), (usize, usize)>,
+    write_index: FastMap<(u32, u64, u64), (usize, usize)>,
     inbound_writes: FastMap<(u32, u64, u64), InboundRdmaWrite>,
     failed_inbound_writes: VecDeque<(u32, u64, u64)>,
     imm_notices: VecDeque<ImmNotice>,
     read_responders: VecDeque<ReadResponder>,
     outgoing: VecDeque<FrameHeader>,
+    oob: Option<OobState>,
     timeout: Duration,
 }
 
@@ -205,6 +214,7 @@ impl Service {
                 rdma_errors: VecDeque::with_capacity(LIMIT),
                 recv_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 read_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                write_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 inbound_writes: FastMap::with_capacity_and_hasher(
                     MAX_INBOUND_RDMA_WRITES,
                     Default::default(),
@@ -213,9 +223,21 @@ impl Service {
                 imm_notices: VecDeque::with_capacity(LIMIT),
                 read_responders: VecDeque::with_capacity(MAX_READ_RESPONDERS),
                 outgoing: VecDeque::with_capacity(LIMIT),
+                oob: None,
                 timeout: Duration::from_millis(timeout_ms),
             },
         }
+    }
+
+    /// Attach an out-of-band IPv4 virtual interface (`usb4-oob0`) multiplexed over `Kind::OobPacket`.
+    pub fn with_oob(mut self, device: Box<dyn OobDevice>, config: OobConfig) -> Self {
+        let scratch = vec![0u8; config.mtu.clamp(20, CHUNK)];
+        self.state.oob = Some(OobState {
+            device,
+            config,
+            scratch,
+        });
+        self
     }
 
     pub fn run(self, spin_us: u64, stopping: impl Fn() -> bool) -> Result<()> {
@@ -386,6 +408,14 @@ impl Service {
                             });
                         }
                     }
+                    let ctrl_end = pollfds.len();
+                    if let Some(oob) = self.state.oob.as_ref() {
+                        pollfds.push(libc::pollfd {
+                            fd: oob.device.raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                    }
                     self.fabric.set_consumer_sleeping(true);
                     let client_posted = self.state.active_clients.iter().any(|&ci| {
                         self.state.clients[ci]
@@ -450,7 +480,7 @@ impl Service {
                         last_now = active;
                         spinning = true;
                         if pollfds[0].revents != 0
-                            || pollfds[ctrl_start..].iter().any(|p| p.revents != 0)
+                            || pollfds[ctrl_start..ctrl_end].iter().any(|p| p.revents != 0)
                         {
                             force_fd_check = true;
                         }
@@ -486,11 +516,68 @@ impl Service {
             self.fabric
                 .poll_and_deliver_at(now, |h, payload| state.incoming_raw(h, payload, now))?
         };
-        if !self.state.outgoing.is_empty() {
-            progress |= Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?;
+        if !self.state.outgoing.is_empty()
+            && Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?
+        {
+            self.fabric.flush_tx()?;
+            progress = true;
         }
         if !self.state.read_responders.is_empty() {
             progress |= self.state.advance_read_responders(&mut self.fabric, now)?;
+        }
+        if self.fabric.ready()
+            && let Some(oob) = self.state.oob.as_mut()
+        {
+            for _ in 0..16 {
+                let Ok(Some(n)) = oob.device.try_read_packet(&mut oob.scratch) else {
+                    break;
+                };
+                let Some(dest) =
+                    route_ipv4_packet(&oob.scratch[..n], oob.config.prefix, oob.config.local_node)
+                else {
+                    continue;
+                };
+                let pkt = &oob.scratch[..n];
+                match dest {
+                    OobDest::Node(peer) => {
+                        if !oob.config.peers.contains(&peer) {
+                            continue;
+                        }
+                        let h = FrameHeader::control(
+                            Kind::OobPacket,
+                            self.state.node,
+                            peer,
+                            self.state.epoch,
+                        );
+                        match self.fabric.try_send_direct_at(h, n, now, &mut |out| {
+                            out.copy_from_slice(pkt);
+                            Ok(())
+                        }) {
+                            Ok(true) => progress = true,
+                            Ok(false) | Err(Error::Exhausted) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    OobDest::Broadcast => {
+                        for &peer in &oob.config.peers {
+                            let h = FrameHeader::control(
+                                Kind::OobPacket,
+                                self.state.node,
+                                peer,
+                                self.state.epoch,
+                            );
+                            match self.fabric.try_send_direct_at(h, n, now, &mut |out| {
+                                out.copy_from_slice(pkt);
+                                Ok(())
+                            }) {
+                                Ok(true) => progress = true,
+                                Ok(false) | Err(Error::Exhausted) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if check_accept && let Some(ipc) = self.state.server.accept()? {
@@ -530,23 +617,22 @@ impl Service {
                     }
                     ControlEvent::RegMr { fd, len, access } => {
                         progress = true;
-                        let reply = match self.state.mrs.register(ci, fd, len, access) {
-                            Ok((mr_id, rkey)) => ControlReply {
-                                status: STATUS_OK,
-                                mr_id,
-                                rkey,
-                            },
-                            Err(Error::AccessViolation) => ControlReply {
-                                status: STATUS_REMOTE_ACCESS_ERR,
-                                mr_id: 0,
-                                rkey: 0,
-                            },
-                            Err(_) => ControlReply {
-                                status: STATUS_GENERAL_ERR,
-                                mr_id: 0,
-                                rkey: 0,
-                            },
-                        };
+                        let reply = mr_reg_reply(self.state.mrs.register(ci, fd, len, access));
+                        if self.state.clients[ci]
+                            .as_mut()
+                            .unwrap()
+                            .ipc
+                            .reply_control(reply)
+                            .is_err()
+                        {
+                            self.state.drop_client(ci)?;
+                            continue;
+                        }
+                    }
+                    ControlEvent::RegDmabufMr { fd, len, access } => {
+                        progress = true;
+                        let reply =
+                            mr_reg_reply(self.state.mrs.register_dmabuf(ci, fd, len, access));
                         if self.state.clients[ci]
                             .as_mut()
                             .unwrap()
@@ -815,6 +901,26 @@ impl Service {
     }
 }
 
+fn mr_reg_reply(res: Result<(u64, u64)>) -> ControlReply {
+    match res {
+        Ok((mr_id, rkey)) => ControlReply {
+            status: STATUS_OK,
+            mr_id,
+            rkey,
+        },
+        Err(Error::AccessViolation) => ControlReply {
+            status: STATUS_REMOTE_ACCESS_ERR,
+            mr_id: 0,
+            rkey: 0,
+        },
+        Err(_) => ControlReply {
+            status: STATUS_GENERAL_ERR,
+            mr_id: 0,
+            rkey: 0,
+        },
+    }
+}
+
 impl ServiceState {
     fn header(&self, kind: Kind, d: Descriptor) -> FrameHeader {
         let mut h = FrameHeader::control(kind, self.node, d.peer, self.epoch);
@@ -966,6 +1072,9 @@ impl ServiceState {
             } else if j.d.op == OP_RDMA_READ && j.phase == 1 {
                 self.read_index
                     .remove(&(j.d.peer, j.d.connection, j.d.request));
+            } else if j.d.op == OP_RDMA_WRITE && j.phase == 1 {
+                self.write_index
+                    .remove(&(j.d.peer, j.d.connection, j.d.request));
             }
         }
         d.status = status;
@@ -1002,6 +1111,56 @@ impl ServiceState {
                 self.eager_free.push(buf);
             }
         }
+    }
+
+    fn try_direct_imm_notice(
+        &mut self,
+        ci: usize,
+        peer: u32,
+        connection: u64,
+        byte_len: u64,
+        imm_data: u64,
+    ) -> Result<bool> {
+        if self
+            .imm_notices
+            .iter()
+            .any(|n| n.peer == peer && n.connection == connection)
+        {
+            return Ok(false);
+        }
+        let Some(c) = self.clients[ci].as_ref() else {
+            return Ok(false);
+        };
+        if c.active_jobs == 0 {
+            return Ok(false);
+        }
+        let mut m = c.active_jobs;
+        let mut best: Option<((u64, u64), usize, Job)> = None;
+        while m != 0 {
+            let si = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some(j) = c.jobs[si]
+                && j.d.op == OP_RECV
+                && j.phase == 0
+                && j.d.peer == peer
+                && j.d.connection == connection
+            {
+                let key = (if j.d.request != 0 { j.d.request } else { j.seq }, j.seq);
+                if best.is_none_or(|(best_key, _, _)| key < best_key) {
+                    best = Some((key, si, j));
+                }
+            }
+        }
+        let Some((_, si, j)) = best else {
+            return Ok(false);
+        };
+        let mut reply = j.d;
+        reply.total = byte_len;
+        reply.length = 0;
+        reply.tag_or_imm = imm_data;
+        reply.flags = FLAG_IPC_RECV_IMM;
+        self.complete(ci, si, reply, STATUS_OK)?;
+        Ok(true)
     }
 
     fn try_direct_eager_rts(
@@ -1353,7 +1512,15 @@ impl ServiceState {
                         )?;
                         return Ok(());
                     }
-                    if h.flags & FLAG_WITH_IMM != 0 {
+                    if h.flags & FLAG_WITH_IMM != 0
+                        && !self.try_direct_imm_notice(
+                            conn.client,
+                            h.source,
+                            h.connection,
+                            h.aux,
+                            h.tag_or_imm,
+                        )?
+                    {
                         Self::push(
                             &mut self.imm_notices,
                             ImmNotice {
@@ -1452,7 +1619,15 @@ impl ServiceState {
                     );
                 }
                 if complete {
-                    if h.flags & FLAG_WITH_IMM != 0 {
+                    if h.flags & FLAG_WITH_IMM != 0
+                        && !self.try_direct_imm_notice(
+                            conn.client,
+                            h.source,
+                            h.connection,
+                            h.aux,
+                            h.tag_or_imm,
+                        )?
+                    {
                         Self::push(
                             &mut self.imm_notices,
                             ImmNotice {
@@ -1473,11 +1648,32 @@ impl ServiceState {
             }
             Kind::RdmaWriteAck => {
                 if self.connections.contains_key(&(h.source, h.connection)) {
+                    let key = (h.source, h.connection, h.request);
+                    if let Some((ci, si)) = self.write_index.remove(&key)
+                        && let Some(j) = self.clients[ci].as_ref().and_then(|c| c.jobs[si])
+                        && j.d.op == OP_RDMA_WRITE
+                        && j.phase == 1
+                        && j.d.peer == h.source
+                        && j.d.connection == h.connection
+                        && j.d.request == h.request
+                    {
+                        if h.aux != j.d.length as u64 {
+                            return Err(Error::Protocol("RDMA write ACK size"));
+                        }
+                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        return Ok(());
+                    }
                     if self.rdma_write_acks.len() >= LIMIT {
                         return Err(Error::Exhausted);
                     }
-                    self.rdma_write_acks
-                        .insert((h.source, h.connection, h.request), h);
+                    self.rdma_write_acks.insert(key, h);
+                }
+            }
+            Kind::OobPacket => {
+                if !data.is_empty()
+                    && let Some(oob) = self.oob.as_mut()
+                {
+                    let _ = oob.device.try_write_packet(data);
                 }
             }
             Kind::RdmaReadReq => {
@@ -1598,7 +1794,7 @@ impl ServiceState {
                 self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
             }
             Kind::Error => {
-                let op_tag = h.flags & !FLAG_ROUTING_MASK;
+                let op_tag = h.flags & !TRANSPORT_FLAGS;
                 if matches!(op_tag, ERR_OP_RDMA_WRITE | ERR_OP_RDMA_READ | ERR_OP_SEND) {
                     if self.connections.contains_key(&(h.source, h.connection)) {
                         Self::push(&mut self.rdma_errors, h)?;
@@ -1654,7 +1850,7 @@ impl ServiceState {
             h.source == peer
                 && h.connection == connection
                 && h.request == request
-                && (h.flags & !FLAG_ROUTING_MASK) == op_tag
+                && (h.flags & !TRANSPORT_FLAGS) == op_tag
         })?;
         let h = self.rdma_errors.remove(pos).unwrap();
         Some(h.aux as i64 as i32)
@@ -1770,9 +1966,11 @@ impl ServiceState {
                         h.rkey = d.rkey;
                         h.remote_offset = d.remote_offset;
                         h.tag_or_imm = d.tag_or_imm;
-                        h.aux = d.listener; // carries full multi-window op byte length for WITH_IMM
                         if d.flags & FLAG_IPC_WITH_IMM != 0 {
                             h.flags |= FLAG_WITH_IMM;
+                            h.aux = d.listener; // carries full multi-window op byte length for WITH_IMM
+                        } else {
+                            h.aux = 0;
                         }
                         let sent = if d.local_mr_id != 0 {
                             let read_off = d.local_offset + j.progress as u64;
@@ -1805,6 +2003,8 @@ impl ServiceState {
                         progressed = true;
                         if j.progress == window {
                             j.phase = 1;
+                            self.write_index
+                                .insert((d.peer, d.connection, d.request), (ci, si));
                             break;
                         }
                     }
@@ -1925,6 +2125,8 @@ impl ServiceState {
             .retain(|&(p, c, _), _| p != peer || c != connection);
         self.read_index
             .retain(|&(p, c, _), _| p != peer || c != connection);
+        self.write_index
+            .retain(|&(p, c, _), _| p != peer || c != connection);
         self.inbound_writes
             .retain(|&(p, c, _), _| p != peer || c != connection);
         self.imm_notices
@@ -1958,6 +2160,7 @@ impl ServiceState {
         self.pipe_recvs.retain(|&(c, _), _| c != ci);
         self.recv_index.retain(|_, &mut (c, _)| c != ci);
         self.read_index.retain(|_, &mut (c, _)| c != ci);
+        self.write_index.retain(|_, &mut (c, _)| c != ci);
         self.mrs.drop_client(ci);
         self.clients[ci] = None;
         self.active_clients.retain(|&c| c != ci);

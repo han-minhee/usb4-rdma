@@ -287,6 +287,82 @@ impl Provision {
         }
         map_device_with_busy_poll(&dir, Path::new("/dev"), busy_poll)
     }
+    pub fn teardown(&self, root: &Path) -> Result<bool> {
+        self.validate()?;
+        let dir = root.join(&self.service).join(&self.name);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir(&dir)?;
+        Ok(true)
+    }
+
+    pub fn reset_and_apply_with_busy_poll(&self, root: &Path, busy_poll: bool) -> Result<PathBuf> {
+        self.teardown(root)?;
+        self.apply_with_busy_poll(root, busy_poll)
+    }
+}
+
+/// Linux 7.5+ USB4STREAM ConfigFS hardware-hop coupling between two remote stream services.
+#[derive(Debug, Clone, Serialize)]
+pub struct Coupling {
+    pub name: String,
+    pub left: String,
+    pub right: String,
+}
+
+impl Coupling {
+    pub fn validate(&self) -> Result<()> {
+        if !component(&self.name)
+            || !component(&self.left)
+            || !component(&self.right)
+            || !self.left.contains('.')
+            || !self.right.contains('.')
+            || self.left == self.right
+        {
+            return Err(Error::Config(
+                "invalid USB4STREAM coupling attributes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn teardown(&self, root: &Path) -> Result<bool> {
+        self.validate()?;
+        let dir = root.join("coupling").join(&self.name);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir(&dir)?;
+        Ok(true)
+    }
+
+    pub fn apply(&self, root: &Path, reset: bool) -> Result<PathBuf> {
+        self.validate()?;
+        let coupling_root = root.join("coupling");
+        if !coupling_root.is_dir() {
+            return Err(Error::Config(
+                "USB4STREAM ConfigFS coupling directory not found (requires Linux 7.5+)".into(),
+            ));
+        }
+        if reset {
+            self.teardown(root)?;
+        }
+        let dir = coupling_root.join(&self.name);
+        fs::create_dir_all(&dir)?;
+        let (attr_a, attr_b) = [
+            ("service_a", "service_b"),
+            ("service0", "service1"),
+            ("in_service", "out_service"),
+            ("ep0", "ep1"),
+        ]
+        .into_iter()
+        .find(|(a, b)| dir.join(a).exists() && dir.join(b).exists())
+        .unwrap_or(("service_a", "service_b"));
+        fs::write(dir.join(attr_a), &self.left)?;
+        fs::write(dir.join(attr_b), &self.right)?;
+        Ok(dir)
+    }
 }
 
 pub fn map_device(endpoint: &Path, dev: &Path) -> Result<PathBuf> {
@@ -322,6 +398,7 @@ pub fn map_device_with_busy_poll(endpoint: &Path, dev: &Path, busy_poll: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn path_traversal() {
@@ -334,5 +411,57 @@ mod tests {
             throttling_ns: 8192,
         };
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn provision_teardown_and_coupling_lifecycle() {
+        let root = std::env::temp_dir().join(format!(
+            "u4rd-cfg-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let p = Provision {
+            service: "0-1.0".into(),
+            name: "u4rd".into(),
+            in_hopid: -1,
+            out_hopid: -1,
+            ring_size: 256,
+            throttling_ns: 0,
+        };
+        assert!(!p.teardown(&root).unwrap());
+        let ep_dir = root.join("0-1.0").join("u4rd");
+        fs::create_dir_all(&ep_dir).unwrap();
+        assert!(p.teardown(&root).unwrap());
+        assert!(!ep_dir.exists());
+
+        let c = Coupling {
+            name: "hop0".into(),
+            left: "0-1.0".into(),
+            right: "1-1.0".into(),
+        };
+        assert!(c.apply(&root, false).is_err());
+        fs::create_dir_all(root.join("coupling")).unwrap();
+        let c_dir = c.apply(&root, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(c_dir.join("service_a")).unwrap(),
+            "0-1.0"
+        );
+        assert_eq!(
+            fs::read_to_string(c_dir.join("service_b")).unwrap(),
+            "1-1.0"
+        );
+        assert!(
+            !Coupling {
+                name: "bad".into(),
+                left: "0-1.0".into(),
+                right: "0-1.0".into(),
+            }
+            .validate()
+            .is_ok()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
