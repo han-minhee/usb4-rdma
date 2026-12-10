@@ -98,7 +98,7 @@ The client clears its local buffer before reading back the peer’s bytes. On su
 
 ## Custom topologies and containers
 
-- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node meshes/rings or explicit link tuning (see [examples/two-node.toml](../examples/two-node.toml) and [examples/dual-link.toml](../examples/dual-link.toml)).
+- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node chains, rings, or meshes (see [examples/two-node.toml](../examples/two-node.toml), [examples/chain.toml](../examples/chain.toml), and [examples/ring.toml](../examples/ring.toml)). Generate and inspect topologies with `usb4-rdma-ctl topology generate --kind <chain|ring|mesh> --nodes <N>` and `usb4-rdma-ctl topology inspect -c <file.toml>`.
 - **Containers**: Grant ConfigFS read access, `/dev/tbstream*` read/write access, and access to the daemon socket under the same UID (`SO_PEERCRED`). For `--backend uring`, allow `io_uring_*` syscalls and `RLIMIT_MEMLOCK >= 8 MiB`.
 
 ## Troubleshooting

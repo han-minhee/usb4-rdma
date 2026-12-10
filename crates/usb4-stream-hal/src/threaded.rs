@@ -260,6 +260,11 @@ impl ThreadedLink {
         Self::spawn_stream_pinned(file, caps, spin_us, poll_ready, None)
     }
 
+    pub fn with_receive_capacity(mut self, capacity: usize) -> Self {
+        self.pool = usb4_proto::protocol::PacketPool::new(capacity.max(RING_CAP));
+        self
+    }
+
     /// Spawn a zero-copy stream worker pinned (best-effort) to `pin_core`.
     pub fn spawn_stream_pinned(
         file: std::fs::File,

@@ -17,7 +17,7 @@ Each host runs one `usb4-rdmad` process that owns the USB4STREAM endpoints. Appl
 
 The HAL and simulator share a framer. Core uses the HAL transport interface. Each plugin builds as a separate shared library and keeps vendor types out of the reactor.
 
-Separate bounded queues let control traffic advance when bulk traffic stalls. The fabric reassembles multi-rail frames by offset and reports success after remote commit. Cable failure ends the epoch and retires outstanding work.
+Separate bounded queues and per-virtual-channel credits let direct and control traffic advance when bulk or transit traffic stalls. The router computes bandwidth-aware shortest paths with multi-path ECMP striping and LASH acyclic virtual channels, forwards transit frames cut-through into egress TX rings when ready, reassembles multi-rail frames by offset, and reports success after remote commit. Cable failure ends the epoch and retires outstanding work.
 
 For one-sided SDK memory, core maps a sealed `memfd` owned by the client. OFI can also register ordinary host memory. That path progresses through its OFI endpoint and core host-memory registry, which validates the key and copies before producing an acknowledgement. The core tagged endpoint owns mask matching, eager and rendezvous flow, and the host software RMA envelope over QPs. The OFI library maps libfabric calls and CQ entries to that endpoint.
 

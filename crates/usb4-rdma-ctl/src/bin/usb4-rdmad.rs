@@ -346,6 +346,8 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             )
         })
         .transpose()?;
+    let vc_count = usb4_rdma_core::Routes::new(&c)?.vc_count();
+    let rx_cap = c.queue_depth * vc_count.max(2) + 16;
     let links = open_links(
         &c,
         node,
@@ -355,6 +357,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         sqpoll,
         threaded,
         spin_us,
+        rx_cap,
         &ccd_cores,
     )?;
     let fabric = usb4_rdma_core::Fabric::new(&c, node, links)?
@@ -412,6 +415,7 @@ struct LinkRuntime {
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
+    rx_cap: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,6 +428,7 @@ fn open_links(
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
+    rx_cap: usize,
     ccd_cores: &[usize],
 ) -> anyhow::Result<Vec<Box<dyn StreamTransport>>> {
     c.node(node)?;
@@ -436,6 +441,7 @@ fn open_links(
         sqpoll,
         threaded,
         spin_us,
+        rx_cap,
     };
     let mut out: Vec<Box<dyn StreamTransport>> = Vec::new();
     let mut local_idx = 0usize;
@@ -519,7 +525,7 @@ fn open_emulated_link(
                     caps,
                     rt.sqpoll,
                 )?
-                .with_receive_capacity(c.queue_depth * 2 + 8),
+                .with_receive_capacity(rt.rx_cap),
             )
         }
         #[cfg(not(feature = "uring"))]
@@ -535,13 +541,14 @@ fn open_emulated_link(
             StreamLink::new(io, caps)
                 .with_raw_fd(raw)
                 .with_tx_capacity(64)
-                .with_receive_capacity(c.queue_depth * 2 + 8),
+                .with_receive_capacity(rt.rx_cap),
         )
     };
     let transport = if rt.threaded {
-        Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
-            transport, rt.spin_us,
-        )?) as Box<dyn StreamTransport>
+        Box::new(
+            usb4_stream_hal::threaded::ThreadedLink::spawn(transport, rt.spin_us)?
+                .with_receive_capacity(rt.rx_cap),
+        ) as Box<dyn StreamTransport>
     } else {
         transport
     };
@@ -549,7 +556,7 @@ fn open_emulated_link(
 }
 
 fn open_native_link(
-    c: &Cluster,
+    _c: &Cluster,
     endpoint: &str,
     caps: LinkCapabilities,
     rt: LinkRuntime,
@@ -564,11 +571,12 @@ fn open_native_link(
                     format!("open USB4STREAM device {} with io_uring", device.display())
                 })?;
             let mut transport: Box<dyn StreamTransport> =
-                Box::new(link.with_receive_capacity(c.queue_depth * 2 + 8));
+                Box::new(link.with_receive_capacity(rt.rx_cap));
             if rt.threaded {
-                transport = Box::new(usb4_stream_hal::threaded::ThreadedLink::spawn(
-                    transport, rt.spin_us,
-                )?);
+                transport = Box::new(
+                    usb4_stream_hal::threaded::ThreadedLink::spawn(transport, rt.spin_us)?
+                        .with_receive_capacity(rt.rx_cap),
+                );
             }
             Ok(transport)
         }
@@ -583,7 +591,8 @@ fn open_native_link(
         Ok(Box::new(
             usb4_stream_hal::threaded::ThreadedLink::spawn_stream_pinned(
                 file, caps, rt.spin_us, poll_ready, pin_core,
-            )?,
+            )?
+            .with_receive_capacity(rt.rx_cap),
         ))
     } else {
         let link = if matches!(rt.backend, Backend::Usb4BusyPoll) {
@@ -597,8 +606,7 @@ fn open_native_link(
             StreamLink::new(Box::new(file), caps).with_raw_fd(fd)
         };
         Ok(Box::new(
-            link.with_tx_capacity(64)
-                .with_receive_capacity(c.queue_depth * 2 + 8),
+            link.with_tx_capacity(64).with_receive_capacity(rt.rx_cap),
         ))
     }
 }

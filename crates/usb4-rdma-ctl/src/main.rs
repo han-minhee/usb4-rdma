@@ -4,7 +4,7 @@ mod raw;
 
 pub(crate) use common::{parse_byte_size, parse_byte_size_usize, resolve_socket};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -105,6 +105,50 @@ enum Command {
         #[arg(short = 'l', long)]
         links: bool,
     },
+    /// Generate or inspect cluster topology files.
+    #[command(subcommand)]
+    Topology(TopologyCommand),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TopologyKind {
+    Chain,
+    Ring,
+    Mesh,
+}
+
+#[derive(Subcommand)]
+enum TopologyCommand {
+    /// Generate a cluster topology TOML configuration.
+    Generate {
+        /// Topology family.
+        #[arg(long, value_enum)]
+        kind: TopologyKind,
+        /// Number of nodes (2..=64; >= 3 for ring).
+        #[arg(long, default_value_t = 3)]
+        nodes: usize,
+        /// Parallel links per hop.
+        #[arg(long, default_value_t = 1)]
+        links_per_hop: usize,
+        /// Per-link speed in Mbit/s.
+        #[arg(long, default_value_t = 40000)]
+        speed_mbps: u32,
+        /// Per-VC link queue depth (2..=256).
+        #[arg(long, default_value_t = 64)]
+        queue_depth: usize,
+        /// Handshake and heartbeat timeout in milliseconds.
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
+        /// Immutable cluster session epoch (> 0).
+        #[arg(long, default_value_t = 1)]
+        epoch: u64,
+    },
+    /// Validate a topology TOML and report shortest-path ECMP routes and virtual channels.
+    Inspect {
+        /// Cluster topology TOML file.
+        #[arg(short = 'c', long)]
+        config: PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -139,6 +183,7 @@ fn main() -> anyhow::Result<()> {
             sysfs: &sysfs,
         }),
         Command::Monitor { socket, links } => cmd_monitor(socket, links),
+        Command::Topology(command) => cmd_topology(command),
     }
 }
 
@@ -351,6 +396,106 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn inspect_topology_value(
+    cluster: &usb4_rdma_core::config::Cluster,
+    routes: &usb4_rdma_core::Routes,
+) -> anyhow::Result<serde_json::Value> {
+    routes.verify_acyclic()?;
+    let mut node_ids: Vec<u32> = cluster.nodes.iter().map(|n| n.id).collect();
+    node_ids.sort_unstable();
+    let mut route_entries = Vec::new();
+    for &src in &node_ids {
+        for &dst in &node_ids {
+            if src == dst {
+                continue;
+            }
+            let list = routes.routes(src, dst)?;
+            let paths: Vec<serde_json::Value> = list
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "nodes": r.nodes,
+                        "vc": r.vc,
+                        "bottleneck_mbps": r.bottleneck_mbps,
+                    })
+                })
+                .collect();
+            let hops = list.first().map_or(0, |r| r.nodes.len().saturating_sub(1));
+            route_entries.push(serde_json::json!({
+                "source": src,
+                "destination": dst,
+                "hops": hops,
+                "path_count": paths.len(),
+                "paths": paths,
+            }));
+        }
+    }
+    let digest: String = routes
+        .digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(serde_json::json!({
+        "epoch": routes.epoch,
+        "digest": digest,
+        "node_count": cluster.nodes.len(),
+        "link_count": cluster.links.len(),
+        "max_hops": routes.max_hops(),
+        "transit_vcs": routes.transit_vc_count(),
+        "acyclic": true,
+        "routes": route_entries,
+    }))
+}
+
+fn cmd_topology(command: TopologyCommand) -> anyhow::Result<()> {
+    match command {
+        TopologyCommand::Generate {
+            kind,
+            nodes,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        } => {
+            let cluster = match kind {
+                TopologyKind::Chain => usb4_rdma_core::config::Cluster::chain(
+                    nodes,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::Ring => usb4_rdma_core::config::Cluster::ring(
+                    nodes,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::Mesh => usb4_rdma_core::config::Cluster::mesh(
+                    nodes,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+            };
+            print!("{}", cluster.to_toml()?);
+        }
+        TopologyCommand::Inspect { config } => {
+            let cluster = usb4_rdma_core::config::Cluster::load(&config)?;
+            let routes = usb4_rdma_core::Routes::new(&cluster)?;
+            let value = inspect_topology_value(&cluster, &routes)?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +586,56 @@ mod tests {
         assert!(parse_byte_size("0").is_err());
         assert!(parse_byte_size("").is_err());
         assert!(parse_byte_size("16T").is_err());
+    }
+
+    #[test]
+    fn topology_cli_parses_and_inspects_ring() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "--kind",
+                "ring",
+                "--nodes",
+                "4",
+                "--links-per-hop",
+                "2",
+            ])
+            .unwrap()
+            .command,
+            Command::Topology(TopologyCommand::Generate {
+                kind: TopologyKind::Ring,
+                nodes: 4,
+                links_per_hop: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "usb4-rdma-ctl",
+                "topology",
+                "inspect",
+                "-c",
+                "examples/ring.toml",
+            ])
+            .unwrap()
+            .command,
+            Command::Topology(TopologyCommand::Inspect { .. })
+        ));
+
+        let cluster = usb4_rdma_core::config::Cluster::ring(4, 1, 40000, 16, 5000, 7).unwrap();
+        let routes = usb4_rdma_core::Routes::new(&cluster).unwrap();
+        let report = inspect_topology_value(&cluster, &routes).unwrap();
+        assert_eq!(report["max_hops"], 2);
+        assert_eq!(report["transit_vcs"], 2);
+        assert_eq!(report["acyclic"], true);
+        let pair_02 = report["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source"] == 0 && r["destination"] == 2)
+            .unwrap();
+        assert_eq!(pair_02["path_count"], 2);
     }
 }
