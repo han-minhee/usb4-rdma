@@ -11,9 +11,17 @@ pub const VERSION: u16 = 2;
 pub const MAGIC: [u8; 4] = *b"U4RD";
 
 pub const FLAG_DIRECT: u32 = 1 << 31;
+pub const FLAG_PATH_SHIFT: u32 = 29;
+pub const FLAG_PATH_MASK: u32 = 0b11 << FLAG_PATH_SHIFT;
+pub const FLAG_VC_SHIFT: u32 = 26;
+pub const FLAG_VC_MASK: u32 = 0b111 << FLAG_VC_SHIFT;
+pub const FLAG_ROUTING_MASK: u32 = FLAG_DIRECT | FLAG_PATH_MASK | FLAG_VC_MASK;
 pub const FLAG_WITH_IMM: u32 = 1 << 0;
 pub const FLAG_EAGER: u32 = 1 << 1;
 pub const EAGER_INLINE_MAX: usize = 16 * 1024;
+pub const MAX_ROUTE_PATHS: usize = 4;
+pub const MAX_TRANSIT_VCS: usize = 4;
+pub const MAX_VCS: usize = 1 + MAX_TRANSIT_VCS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -110,6 +118,31 @@ impl FrameHeader {
             || (matches!(self.kind, Kind::Rts) && (self.flags & FLAG_EAGER) != 0)
     }
 
+    pub const fn route_path(&self) -> usize {
+        ((self.flags & FLAG_PATH_MASK) >> FLAG_PATH_SHIFT) as usize
+    }
+
+    pub const fn virtual_channel(&self) -> usize {
+        if (self.flags & FLAG_DIRECT) != 0 {
+            0
+        } else {
+            1 + (((self.flags & FLAG_VC_MASK) >> FLAG_VC_SHIFT) as usize)
+        }
+    }
+
+    pub fn set_routing(&mut self, vc: usize, path_id: usize) {
+        self.flags &= !FLAG_ROUTING_MASK;
+        if vc == 0 {
+            self.flags |= FLAG_DIRECT;
+        } else {
+            debug_assert!(vc <= MAX_TRANSIT_VCS);
+            debug_assert!(path_id < MAX_ROUTE_PATHS);
+            let path_bits = ((path_id as u32) & 0b11) << FLAG_PATH_SHIFT;
+            let vc_bits = (((vc - 1) as u32) & 0b111) << FLAG_VC_SHIFT;
+            self.flags |= path_bits | vc_bits;
+        }
+    }
+
     pub fn control(kind: Kind, source: NodeId, destination: NodeId, epoch: u64) -> Self {
         Self {
             kind,
@@ -133,6 +166,20 @@ impl FrameHeader {
     pub fn validate(&self) -> Result<()> {
         if self.hops == 0 || self.hops > 64 {
             return Err(Error::Protocol("hop limit"));
+        }
+        if self.kind == Kind::Credit {
+            if (self.flags as usize) >= MAX_VCS {
+                return Err(Error::Protocol("invalid virtual channel"));
+            }
+        } else {
+            if (self.flags & FLAG_DIRECT) != 0
+                && (self.flags & (FLAG_PATH_MASK | FLAG_VC_MASK)) != 0
+            {
+                return Err(Error::Protocol("invalid direct routing flags"));
+            }
+            if self.virtual_channel() >= MAX_VCS {
+                return Err(Error::Protocol("invalid virtual channel"));
+            }
         }
         if self.length as usize > CHUNK {
             return Err(Error::Protocol("payload length"));
@@ -540,5 +587,53 @@ mod tests {
         rh.remote_offset = u64::MAX;
         rh.total = 1;
         assert!(rh.validate().is_err());
+    }
+
+    #[test]
+    fn routing_flags_preserve_payload_flags_and_validate() {
+        let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 2, 1);
+        h.flags = FLAG_WITH_IMM | FLAG_EAGER;
+        h.set_routing(0, 0);
+        assert_eq!(h.flags, FLAG_DIRECT | FLAG_WITH_IMM | FLAG_EAGER);
+        assert_eq!(h.virtual_channel(), 0);
+        assert_eq!(h.route_path(), 0);
+        h.validate().unwrap();
+
+        // Single-path transit VC 1 uses zero routing bits, matching v0.1.0 encoding.
+        h.set_routing(1, 0);
+        assert_eq!(h.flags, FLAG_WITH_IMM | FLAG_EAGER);
+        assert_eq!(h.virtual_channel(), 1);
+        assert_eq!(h.route_path(), 0);
+        h.validate().unwrap();
+
+        for vc in 1..=MAX_TRANSIT_VCS {
+            for path in 0..MAX_ROUTE_PATHS {
+                h.set_routing(vc, path);
+                assert_eq!(h.virtual_channel(), vc);
+                assert_eq!(h.route_path(), path);
+                assert_eq!(
+                    h.flags & (FLAG_WITH_IMM | FLAG_EAGER),
+                    FLAG_WITH_IMM | FLAG_EAGER
+                );
+                h.validate().unwrap();
+            }
+        }
+
+        // Direct + transit bits together are rejected.
+        let mut bad_direct = FrameHeader::control(Kind::Data, 0, 1, 1);
+        bad_direct.flags = FLAG_DIRECT | (1 << FLAG_PATH_SHIFT);
+        assert!(bad_direct.validate().is_err());
+
+        // Out-of-range transit VC (>= MAX_VCS) is rejected.
+        let mut bad_vc = FrameHeader::control(Kind::Data, 0, 1, 1);
+        bad_vc.flags = (MAX_TRANSIT_VCS as u32) << FLAG_VC_SHIFT;
+        assert!(bad_vc.validate().is_err());
+
+        // Credit frame VC class validation.
+        let mut credit = FrameHeader::control(Kind::Credit, 0, 1, 1);
+        credit.flags = (MAX_VCS - 1) as u32;
+        credit.validate().unwrap();
+        credit.flags = MAX_VCS as u32;
+        assert!(credit.validate().is_err());
     }
 }

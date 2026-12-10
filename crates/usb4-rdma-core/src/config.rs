@@ -59,6 +59,139 @@ impl Cluster {
         Self::parse(&std::fs::read_to_string(path)?)
     }
 
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    pub fn chain(
+        nodes: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(2..=64).contains(&nodes) {
+            return Err(Error::Config("chain topology requires 2..=64 nodes".into()));
+        }
+        let edges = (0..nodes - 1).map(|i| (i as u32, (i + 1) as u32)).collect();
+        Self::build_topology(
+            nodes,
+            edges,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    pub fn ring(
+        nodes: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(3..=64).contains(&nodes) {
+            return Err(Error::Config("ring topology requires 3..=64 nodes".into()));
+        }
+        let edges = (0..nodes)
+            .map(|i| (i as u32, ((i + 1) % nodes) as u32))
+            .collect();
+        Self::build_topology(
+            nodes,
+            edges,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    pub fn mesh(
+        nodes: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(2..=64).contains(&nodes) {
+            return Err(Error::Config("mesh topology requires 2..=64 nodes".into()));
+        }
+        let mut edges = Vec::with_capacity(nodes * (nodes - 1) / 2);
+        for a in 0..nodes {
+            for b in (a + 1)..nodes {
+                edges.push((a as u32, b as u32));
+            }
+        }
+        Self::build_topology(
+            nodes,
+            edges,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    fn build_topology(
+        nodes: usize,
+        edges: Vec<(NodeId, NodeId)>,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if links_per_hop == 0 {
+            return Err(Error::Config("links_per_hop must be at least 1".into()));
+        }
+        let node_list: Vec<Node> = (0..nodes)
+            .map(|i| Node {
+                id: i as u32,
+                name: format!("node{i}"),
+            })
+            .collect();
+        let mut port_slots = vec![0usize; nodes];
+        let mut links = Vec::with_capacity(edges.len() * links_per_hop);
+        for (a, b) in edges {
+            for lane in 0..links_per_hop {
+                let slot_a = port_slots[a as usize];
+                port_slots[a as usize] += 1;
+                let slot_b = port_slots[b as usize];
+                port_slots[b as usize] += 1;
+                links.push(Link {
+                    id: format!("hop{a}-{b}-l{lane}"),
+                    a,
+                    b,
+                    endpoint_a: format!(
+                        "/sys/kernel/config/thunderbolt/stream/{slot_a}-1.0/u4rd{lane}"
+                    ),
+                    endpoint_b: format!(
+                        "/sys/kernel/config/thunderbolt/stream/{slot_b}-1.0/u4rd{lane}"
+                    ),
+                    controller_a: format!("ctrl{slot_a}"),
+                    controller_b: format!("ctrl{slot_b}"),
+                    speed_mbps,
+                });
+            }
+        }
+        let cluster = Self {
+            epoch,
+            nodes: node_list,
+            links,
+            queue_depth,
+            timeout_ms,
+        };
+        cluster.validate()?;
+        Ok(cluster)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.nodes.len() < 2
             || self.nodes.len() > 64
@@ -158,5 +291,24 @@ controller_a = "c0"
 controller_b = "c1"
 "#;
         assert!(Cluster::parse(t).is_err());
+    }
+
+    #[test]
+    fn topology_builders_validate_and_roundtrip_toml() {
+        let chain = Cluster::chain(4, 2, 40000, 16, 5000, 3).unwrap();
+        assert_eq!(chain.nodes.len(), 4);
+        assert_eq!(chain.links.len(), 6);
+        let parsed = Cluster::parse(&chain.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed.digest(), chain.digest());
+
+        let ring = Cluster::ring(5, 1, 40000, 32, 5000, 4).unwrap();
+        assert_eq!(ring.nodes.len(), 5);
+        assert_eq!(ring.links.len(), 5);
+
+        let mesh = Cluster::mesh(4, 1, 40000, 32, 5000, 5).unwrap();
+        assert_eq!(mesh.links.len(), 6);
+
+        assert!(Cluster::ring(2, 1, 40000, 16, 5000, 1).is_err());
+        assert!(Cluster::chain(3, 0, 40000, 16, 5000, 1).is_err());
     }
 }

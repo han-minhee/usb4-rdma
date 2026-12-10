@@ -6,7 +6,7 @@ use crate::mr_table::MrTable;
 use crate::{
     Error, Result,
     protocol::{
-        CHUNK, EAGER_INLINE_MAX, FLAG_DIRECT, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind,
+        CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, Kind,
     },
     rdma::AccessFlags,
     reassembly::mark_window_bitmap,
@@ -1598,7 +1598,7 @@ impl ServiceState {
                 self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
             }
             Kind::Error => {
-                let op_tag = h.flags & !FLAG_DIRECT;
+                let op_tag = h.flags & !FLAG_ROUTING_MASK;
                 if matches!(op_tag, ERR_OP_RDMA_WRITE | ERR_OP_RDMA_READ | ERR_OP_SEND) {
                     if self.connections.contains_key(&(h.source, h.connection)) {
                         Self::push(&mut self.rdma_errors, h)?;
@@ -1654,7 +1654,7 @@ impl ServiceState {
             h.source == peer
                 && h.connection == connection
                 && h.request == request
-                && (h.flags & !FLAG_DIRECT) == op_tag
+                && (h.flags & !FLAG_ROUTING_MASK) == op_tag
         })?;
         let h = self.rdma_errors.remove(pos).unwrap();
         Some(h.aux as i64 as i32)
