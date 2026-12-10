@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use usb4_stream_hal::configfs;
+use usb4_stream_hal::{configfs, power};
 
 #[derive(Parser)]
 #[command(
@@ -72,6 +72,9 @@ enum Command {
         /// Enable kernel ring polling on this endpoint.
         #[arg(long)]
         busy_poll: bool,
+        /// Tear down any existing ConfigFS endpoint before applying (resets USB4 hop credits).
+        #[arg(long)]
+        reset: bool,
         /// Write the ConfigFS attributes instead of only printing a preview.
         #[arg(long)]
         apply: bool,
@@ -95,6 +98,57 @@ enum Command {
             help_heading = "Advanced"
         )]
         sysfs: PathBuf,
+    },
+    /// Remove a provisioned USB4STREAM ConfigFS endpoint to release and reset hop credits.
+    Teardown {
+        /// Thunderbolt stream service ID (auto-selected when only one exists).
+        #[arg(long)]
+        service: Option<String>,
+        /// ConfigFS endpoint name (max 8 bytes).
+        #[arg(long, default_value = "u4rd")]
+        name: String,
+        /// USB4STREAM ConfigFS root directory.
+        #[arg(
+            long,
+            default_value = "/sys/kernel/config/thunderbolt/stream",
+            help_heading = "Advanced"
+        )]
+        configfs: PathBuf,
+        /// Thunderbolt sysfs root directory for `--service` auto-detection.
+        #[arg(
+            long,
+            default_value = "/sys/bus/thunderbolt/devices",
+            help_heading = "Advanced"
+        )]
+        sysfs: PathBuf,
+    },
+    /// Preview, apply, or tear down Linux 7.5+ USB4STREAM ConfigFS hardware-hop coupling.
+    Couple {
+        /// ConfigFS coupling entry name.
+        #[arg(long)]
+        name: String,
+        /// First remote stream service ID (e.g. `0-1.0`).
+        #[arg(long)]
+        left: String,
+        /// Second remote stream service ID (e.g. `1-1.0`).
+        #[arg(long)]
+        right: String,
+        /// Tear down existing coupling before recreating it (resets hop credits).
+        #[arg(long)]
+        reset: bool,
+        /// Remove the coupling directory instead of creating it.
+        #[arg(long, conflicts_with = "reset")]
+        teardown: bool,
+        /// Write the ConfigFS coupling attributes instead of only printing a preview.
+        #[arg(long)]
+        apply: bool,
+        /// USB4STREAM ConfigFS root directory.
+        #[arg(
+            long,
+            default_value = "/sys/kernel/config/thunderbolt/stream",
+            help_heading = "Advanced"
+        )]
+        configfs: PathBuf,
     },
     /// Query live daemon readiness and frame/payload counters.
     Monitor {
@@ -167,6 +221,7 @@ fn main() -> anyhow::Result<()> {
             ring_size,
             throttling_ns,
             busy_poll,
+            reset,
             apply,
             configfs,
             sysfs,
@@ -178,9 +233,33 @@ fn main() -> anyhow::Result<()> {
             ring_size,
             throttling_ns,
             busy_poll,
+            reset,
             apply,
             configfs: &configfs,
             sysfs: &sysfs,
+        }),
+        Command::Teardown {
+            service,
+            name,
+            configfs,
+            sysfs,
+        } => cmd_teardown(service, name, &configfs, &sysfs),
+        Command::Couple {
+            name,
+            left,
+            right,
+            reset,
+            teardown,
+            apply,
+            configfs,
+        } => cmd_couple(CoupleOpts {
+            name,
+            left,
+            right,
+            reset,
+            teardown,
+            apply,
+            configfs: &configfs,
         }),
         Command::Monitor { socket, links } => cmd_monitor(socket, links),
         Command::Topology(command) => cmd_topology(command),
@@ -195,12 +274,18 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
             && link.rx_gbps_per_lane == Some(20.0)
             && link.tx_gbps_per_lane == Some(20.0)
     });
+    let usb4_v2_80g = report.links.iter().any(|link| {
+        link.rx_gbps.is_some_and(|v| v >= 75.0) && link.tx_gbps.is_some_and(|v| v >= 75.0)
+    });
+    let host_tuning = power::inspect_host_tuning(sysfs, configfs, &report.links, &report.services);
     let mut value = serde_json::to_value(report)?;
     value["two_lane_40g"] = two_lane_40g.into();
+    value["usb4_v2_80g"] = usb4_v2_80g.into();
     value["thunderbolt_net"] = serde_json::json!({
         "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
         "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
     });
+    value["host_tuning"] = serde_json::to_value(host_tuning)?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     anyhow::ensure!(
         !require_40g || two_lane_40g,
@@ -217,9 +302,20 @@ struct InitOpts<'a> {
     ring_size: u32,
     throttling_ns: u32,
     busy_poll: bool,
+    reset: bool,
     apply: bool,
     configfs: &'a Path,
     sysfs: &'a Path,
+}
+
+struct CoupleOpts<'a> {
+    name: String,
+    left: String,
+    right: String,
+    reset: bool,
+    teardown: bool,
+    apply: bool,
+    configfs: &'a Path,
 }
 
 fn resolve_init_service(
@@ -257,6 +353,7 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         ring_size,
         throttling_ns,
         busy_poll,
+        reset,
         apply,
         configfs,
         sysfs,
@@ -280,9 +377,16 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
     if busy_poll {
         report["busy_poll"] = true.into();
     }
+    if reset {
+        report["reset"] = true.into();
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     if apply {
-        let device = p.apply_with_busy_poll(configfs, busy_poll)?;
+        let device = if reset {
+            p.reset_and_apply_with_busy_poll(configfs, busy_poll)?
+        } else {
+            p.apply_with_busy_poll(configfs, busy_poll)?
+        };
         let ep_dir = configfs.join(&p.service).join(&p.name);
         let in_hop = std::fs::read_to_string(ep_dir.join("in_hopid"))
             .ok()
@@ -313,6 +417,68 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         }
     } else {
         println!("preview only; pass --apply to provision host USB4STREAM endpoints");
+    }
+    Ok(())
+}
+
+fn cmd_teardown(
+    service: Option<String>,
+    name: String,
+    configfs: &Path,
+    sysfs: &Path,
+) -> anyhow::Result<()> {
+    let service = if let Some(service) = service {
+        service
+    } else {
+        let services = configfs::discover(sysfs)?;
+        resolve_init_service(None, &services, sysfs)?
+    };
+    let p = configfs::Provision {
+        service,
+        name,
+        in_hopid: -1,
+        out_hopid: -1,
+        ring_size: 256,
+        throttling_ns: 0,
+    };
+    let removed = p.teardown(configfs)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "service": p.service,
+            "name": p.name,
+            "removed": removed,
+        })
+    );
+    Ok(())
+}
+
+fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
+    let CoupleOpts {
+        name,
+        left,
+        right,
+        reset,
+        teardown,
+        apply,
+        configfs,
+    } = opts;
+    let c = configfs::Coupling { name, left, right };
+    c.validate()?;
+    let mut report = serde_json::to_value(&c)?;
+    report["reset"] = reset.into();
+    report["teardown"] = teardown.into();
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if apply {
+        if teardown {
+            let removed = c.teardown(configfs)?;
+            println!("coupling_removed={removed}");
+        } else {
+            let dir = c.apply(configfs, reset)?;
+            println!("coupling={}", dir.display());
+        }
+    } else {
+        println!("preview only; pass --apply to write Linux 7.5+ USB4STREAM coupling");
     }
     Ok(())
 }
@@ -637,5 +803,44 @@ mod tests {
             .find(|r| r["source"] == 0 && r["destination"] == 2)
             .unwrap();
         assert_eq!(pair_02["path_count"], 2);
+    }
+
+    #[test]
+    fn init_reset_teardown_and_couple_cli_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["usb4-rdma-ctl", "init", "--reset", "--busy-poll"])
+                .unwrap()
+                .command,
+            Command::Init {
+                reset: true,
+                busy_poll: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["usb4-rdma-ctl", "teardown", "--service", "0-1.0"])
+                .unwrap()
+                .command,
+            Command::Teardown {
+                service: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "usb4-rdma-ctl",
+                "couple",
+                "--name",
+                "hop0",
+                "--left",
+                "0-1.0",
+                "--right",
+                "1-1.0",
+                "--reset",
+            ])
+            .unwrap()
+            .command,
+            Command::Couple { reset: true, .. }
+        ));
     }
 }

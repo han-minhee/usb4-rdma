@@ -13,10 +13,10 @@ use std::{
 use usb4_proto::{
     Error, Result,
     framer::Framer,
-    protocol::{FrameHeader, HEADER, MAX_FRAME, Packet, PacketPool},
+    protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
 
-const TX_CAP: usize = 32;
+const TX_CAP: usize = 16;
 
 // The pointer is stable and the allocation is never borrowed as a whole while the
 // kernel owns a range. Only the ring owner accesses the data; extra Arcs are leases.
@@ -61,6 +61,7 @@ pub struct UringLink {
     pool: PacketPool,
     ring: Option<IoUring>,
     file: File,
+    registered_fd: bool,
     tx: Option<Arc<RegisteredBuffer>>,
     rx: Option<Arc<RegisteredBuffer>>,
     caps: LinkCapabilities,
@@ -121,7 +122,7 @@ impl UringLink {
             }
         };
         let tx = RegisteredBuffer::new(MAX_FRAME * TX_CAP);
-        let rx = RegisteredBuffer::new(MAX_FRAME * 16);
+        let rx = RegisteredBuffer::new(MAX_FRAME * 8);
         let iov = [
             libc::iovec {
                 iov_base: tx.pointer.as_ptr().cast(),
@@ -135,12 +136,14 @@ impl UringLink {
         // SAFETY: boxed allocations are stable and retained until every I/O is
         // canceled/drained; quarantine in Drop preserves them on shutdown failure.
         unsafe { ring.submitter().register_buffers(&iov) }?;
+        let registered_fd = ring.submitter().register_files(&[file.as_raw_fd()]).is_ok();
         caps.fixed_buffers = true;
         caps.sqpoll = sqpoll;
         Ok(Self {
             pool: PacketPool::new(64),
             ring: Some(ring),
             file,
+            registered_fd,
             tx: Some(tx),
             rx: Some(rx),
             caps,
@@ -199,15 +202,20 @@ impl UringLink {
             return Ok(());
         }
         let mut pushed = false;
-        let fd = types::Fd(self.file.as_raw_fd());
+        let raw_fd = self.file.as_raw_fd();
+        let fixed_fd = self.registered_fd;
         if !self.active[0] && !self.active[2] {
             if self.wait[0] {
-                self.push(
-                    opcode::PollAdd::new(fd, libc::POLLIN as u32)
+                let entry = if fixed_fd {
+                    opcode::PollAdd::new(types::Fixed(0), libc::POLLIN as u32)
                         .build()
-                        .user_data(3),
-                    2,
-                )?;
+                        .user_data(3)
+                } else {
+                    opcode::PollAdd::new(types::Fd(raw_fd), libc::POLLIN as u32)
+                        .build()
+                        .user_data(3)
+                };
+                self.push(entry, 2)?;
                 pushed = true;
             } else {
                 let rx = self.rx.as_ref().unwrap();
@@ -219,37 +227,52 @@ impl UringLink {
                 // SAFETY: end is within this registered buffer and no read is active.
                 let ptr = unsafe { ptr.add(end) };
                 if capacity > end {
-                    self.push(
-                        opcode::ReadFixed::new(fd, ptr, (capacity - end) as u32, 1)
+                    let entry = if fixed_fd {
+                        opcode::ReadFixed::new(types::Fixed(0), ptr, (capacity - end) as u32, 1)
                             .offset(u64::MAX)
                             .build()
-                            .user_data(1),
-                        0,
-                    )?;
+                            .user_data(1)
+                    } else {
+                        opcode::ReadFixed::new(types::Fd(raw_fd), ptr, (capacity - end) as u32, 1)
+                            .offset(u64::MAX)
+                            .build()
+                            .user_data(1)
+                    };
+                    self.push(entry, 0)?;
                     pushed = true;
                 }
             }
         }
         if self.tx_pos < self.tx_len && !self.active[1] && !self.active[3] {
             if self.wait[1] {
-                self.push(
-                    opcode::PollAdd::new(fd, libc::POLLOUT as u32)
+                let entry = if fixed_fd {
+                    opcode::PollAdd::new(types::Fixed(0), libc::POLLOUT as u32)
                         .build()
-                        .user_data(4),
-                    3,
-                )?;
+                        .user_data(4)
+                } else {
+                    opcode::PollAdd::new(types::Fd(raw_fd), libc::POLLOUT as u32)
+                        .build()
+                        .user_data(4)
+                };
+                self.push(entry, 3)?;
                 pushed = true;
             } else {
                 let ptr = self.tx.as_ref().unwrap().pointer.as_ptr();
                 // SAFETY: valid initialized TX range is retained until write completion.
                 let ptr = unsafe { ptr.add(self.tx_pos) };
-                self.push(
-                    opcode::WriteFixed::new(fd, ptr, (self.tx_len - self.tx_pos) as u32, 0)
+                let len = (self.tx_len - self.tx_pos) as u32;
+                let entry = if fixed_fd {
+                    opcode::WriteFixed::new(types::Fixed(0), ptr, len, 0)
                         .offset(u64::MAX)
                         .build()
-                        .user_data(2),
-                    1,
-                )?;
+                        .user_data(2)
+                } else {
+                    opcode::WriteFixed::new(types::Fd(raw_fd), ptr, len, 0)
+                        .offset(u64::MAX)
+                        .build()
+                        .user_data(2)
+                };
+                self.push(entry, 1)?;
                 pushed = true;
             }
         }
@@ -368,7 +391,7 @@ impl StreamTransport for UringLink {
         if self.closing || self.closed {
             return Err(Error::Disconnected);
         }
-        let needed = HEADER + p.header.length as usize;
+        let needed = p.header.wire_len();
         if (p.header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed)
         {
             return Ok(None);
@@ -391,7 +414,7 @@ impl StreamTransport for UringLink {
         if self.closing || self.closed {
             return Err(Error::Disconnected);
         }
-        let needed = HEADER + header.length as usize;
+        let needed = header.wire_len();
         if (header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed) {
             return Ok(None);
         }
@@ -455,17 +478,22 @@ impl StreamTransport for UringLink {
             return Ok(());
         }
         if self.tx_pos < self.tx_len && !self.active[1] && !self.active[3] && !self.wait[1] {
-            let fd = types::Fd(self.file.as_raw_fd());
             let ptr = self.tx.as_ref().unwrap().pointer.as_ptr();
             // SAFETY: valid initialized TX range is retained until write completion.
             let ptr = unsafe { ptr.add(self.tx_pos) };
-            self.push(
-                opcode::WriteFixed::new(fd, ptr, (self.tx_len - self.tx_pos) as u32, 0)
+            let len = (self.tx_len - self.tx_pos) as u32;
+            let entry = if self.registered_fd {
+                opcode::WriteFixed::new(types::Fixed(0), ptr, len, 0)
                     .offset(u64::MAX)
                     .build()
-                    .user_data(2),
-                1,
-            )?;
+                    .user_data(2)
+            } else {
+                opcode::WriteFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, 0)
+                    .offset(u64::MAX)
+                    .build()
+                    .user_data(2)
+            };
+            self.push(entry, 1)?;
             self.ring.as_ref().unwrap().submit()?;
         }
         Ok(())
@@ -499,6 +527,9 @@ impl StreamTransport for UringLink {
                 return Err(Error::Timeout);
             }
             std::thread::yield_now();
+        }
+        if self.registered_fd {
+            let _ = self.ring.as_ref().unwrap().submitter().unregister_files();
         }
         self.ring
             .as_ref()
@@ -563,7 +594,7 @@ mod tests {
         while !sent || !received {
             assert!(Instant::now() < deadline, "io_uring completion deadline");
             if let Some(Event::Sent(id, bytes)) = tx.poll().unwrap() {
-                assert_eq!((id, bytes), (1, HEADER + 8192));
+                assert_eq!((id, bytes), (1, packet.header.wire_len()));
                 sent = true;
             }
             if let Some(Event::Received(packet)) = rx.poll().unwrap() {

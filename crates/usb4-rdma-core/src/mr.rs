@@ -45,7 +45,7 @@ impl OwnedMr {
         access: AccessFlags,
     ) -> Result<Self> {
         let region = SharedRegion::allocate(len)?;
-        Self::register_region(ctx, region, access)
+        Self::register_region(ctx, region, access, false)
     }
 
     pub(crate) fn from_fd(
@@ -57,19 +57,38 @@ impl OwnedMr {
         let writable =
             access.contains(AccessFlags::LOCAL_WRITE) || access.contains(AccessFlags::REMOTE_WRITE);
         let region = SharedRegion::map_fd(fd, len, writable)?;
-        Self::register_region(ctx, region, access)
+        Self::register_region(ctx, region, access, false)
+    }
+
+    pub(crate) fn from_dmabuf_fd(
+        ctx: Arc<Mutex<ContextInner>>,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> Result<Self> {
+        let writable =
+            access.contains(AccessFlags::LOCAL_WRITE) || access.contains(AccessFlags::REMOTE_WRITE);
+        let region = SharedRegion::map_dmabuf(fd, len, writable)?;
+        Self::register_region(ctx, region, access, true)
     }
 
     fn register_region(
         ctx: Arc<Mutex<ContextInner>>,
         region: SharedRegion,
         access: AccessFlags,
+        dmabuf: bool,
     ) -> Result<Self> {
         let (mr_id, rkey) = {
             let mut inner = ctx.lock().map_err(|_| Error::Disconnected)?;
-            inner
-                .client
-                .register_mr(region.raw_fd(), region.len(), access)?
+            if dmabuf {
+                inner
+                    .client
+                    .register_dmabuf_mr(region.raw_fd(), region.len(), access)?
+            } else {
+                inner
+                    .client
+                    .register_mr(region.raw_fd(), region.len(), access)?
+            }
         };
         Ok(Self {
             ctx,
@@ -106,6 +125,11 @@ impl OwnedMr {
 
     pub fn as_mut_ptr(&self) -> Option<*mut u8> {
         self.region.as_mut_ptr()
+    }
+
+    /// True when the backing file descriptor supports Linux `DMA_BUF_IOCTL_SYNC`.
+    pub fn is_dmabuf_synced(&self) -> bool {
+        self.region.is_dmabuf_synced()
     }
 
     /// Bounds-checked copy out of the shared memory region.

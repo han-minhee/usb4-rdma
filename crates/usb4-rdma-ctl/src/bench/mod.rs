@@ -2060,22 +2060,44 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
         r.qp.post_recv(126_200, &r.dummy_mr, 0..16, 0)?;
         let (tx0, rx0) = rdma_stats(Some(r))?;
         let mut imm_crc = 0u32;
+        let mut wc_imm = None;
         for (idx, &imm) in VERIFY_IMM_SEQ.iter().enumerate() {
             let mut p = vec![0u8; imm_sz];
             fill_pattern(&mut p, 0xE0u8.wrapping_add(idx as u8));
             imm_crc = crc32fast::hash(&p);
             r.mr.write_bytes(0, &p)?;
-            r.qp.post_rdma_write_imm(
-                126_100 + idx as u64,
-                &r.mr,
-                0..imm_sz,
-                r.remote_rkey,
-                0,
-                imm,
-            )?;
-            poll_exact(&r.cq, 126_100 + idx as u64)?;
+            let send_wr_id = 126_100 + idx as u64;
+            r.qp.post_rdma_write_imm(send_wr_id, &r.mr, 0..imm_sz, r.remote_rkey, 0, imm)?;
+            if idx + 1 == VERIFY_IMM_SEQ.len() {
+                // On a shared send/recv CQ, the server's immediate echo (126_200)
+                // can arrive before the final write ACK (126_102).
+                let mut got_send = false;
+                for _ in 0..2 {
+                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                    ensure!(
+                        wc.status == WcStatus::Success,
+                        "RDMA work completion failed: wr_id={} status={:?} opcode={:?}",
+                        wc.wr_id,
+                        wc.status,
+                        wc.opcode
+                    );
+                    if wc.wr_id == send_wr_id && !got_send {
+                        got_send = true;
+                    } else if wc.wr_id == 126_200 && wc_imm.is_none() {
+                        wc_imm = Some(wc);
+                    } else {
+                        anyhow::bail!(
+                            "unexpected wr_id: got {} expected {} or 126200",
+                            wc.wr_id,
+                            send_wr_id
+                        );
+                    }
+                }
+            } else {
+                poll_exact(&r.cq, send_wr_id)?;
+            }
         }
-        let wc_imm = poll_exact(&r.cq, 126_200)?;
+        let wc_imm = wc_imm.context("missing Phase 3 echo completion 126200")?;
         ensure!(
             wc_imm.opcode == WcOpcode::RecvRdmaWithImm
                 && wc_imm.has_imm

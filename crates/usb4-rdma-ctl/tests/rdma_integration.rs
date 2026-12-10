@@ -701,3 +701,101 @@ fn bonded_three_node_chain_balances_all_links() {
 
     assert!(ctx1.stats().unwrap().forwarded_frames > 0);
 }
+
+#[test]
+fn checksum_modes_fast_paths_and_dmabuf_registration() {
+    use std::os::fd::FromRawFd;
+
+    for checksum_mode in ["header", "full"] {
+        let cluster =
+            TestCluster::spawn_with_extra(TWO_NODE_CFG, &[0, 1], &["--checksum", checksum_mode]);
+        let ctx0 = Context::open(cluster.socket(0)).unwrap();
+        let ctx1 = Context::open(cluster.socket(1)).unwrap();
+        let pd0 = ctx0.alloc_pd();
+        let pd1 = ctx1.alloc_pd();
+        let cq0 = ctx0.create_cq().unwrap();
+        let cq1 = ctx1.create_cq().unwrap();
+
+        let listener1 = pd1.listen().unwrap();
+        let handle1 = listener1.handle();
+        let t = std::thread::spawn(move || {
+            let qp = listener1
+                .accept(&cq1, &cq1, Duration::from_secs(5))
+                .unwrap();
+            (qp, cq1)
+        });
+        let qp0 = pd0.connect(&handle1, &cq0, &cq0).unwrap();
+        let (qp1, cq1) = t.join().unwrap();
+
+        let all = AccessFlags::LOCAL_READ
+            | AccessFlags::LOCAL_WRITE
+            | AccessFlags::REMOTE_READ
+            | AccessFlags::REMOTE_WRITE;
+
+        // Register a memfd via reg_mr_dmabuf (exercises ENOTTY fallback cleanly in emulation).
+        // SAFETY: static C string and valid memfd flags; FD checked below.
+        let raw_fd = unsafe {
+            libc::memfd_create(
+                c"u4rd-dmabuf-it".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw_fd >= 0);
+        // SAFETY: raw_fd is a newly created owned FD.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+        let len = 128 * 1024;
+        // SAFETY: fd is live and len is positive.
+        let rc =
+            unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&fd), len as libc::off_t) };
+        assert_eq!(rc, 0);
+        let dmabuf_mr1 = pd1.reg_mr_dmabuf(fd, len, all).unwrap();
+        assert!(!dmabuf_mr1.is_dmabuf_synced());
+
+        let mr0 = pd0.alloc_mr(len, all).unwrap();
+        let data: Vec<u8> = (0..len).map(|i| ((i * 13) ^ 0x5A) as u8).collect();
+        mr0.write_bytes(0, &data).unwrap();
+
+        // Pre-post standing recv to hit direct ImmNotice fast path on RDMA_WRITE_WITH_IMM.
+        qp1.post_recv(900, &dmabuf_mr1, 0..0, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        qp0.post_rdma_write_imm(10, &mr0, 0..len, dmabuf_mr1.rkey(), 0, 0xCAFE_1234)
+            .unwrap();
+        let wcs = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+        assert_eq!((wcs.wr_id, wcs.status), (10, WcStatus::Success));
+        let wcr = cq1.poll_blocking(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            (wcr.wr_id, wcr.status, wcr.has_imm, wcr.tag_or_imm),
+            (900, WcStatus::Success, true, 0xCAFE_1234)
+        );
+
+        let mut got = vec![0u8; len];
+        dmabuf_mr1.read_bytes(0, &mut got).unwrap();
+        assert_eq!(got, data);
+
+        // Verify RDMA_READ back and two-sided SEND/RECV + RemoteAccessErr.
+        mr0.write_bytes(0, &vec![0u8; len]).unwrap();
+        qp0.post_rdma_read(11, &mr0, 0..len, dmabuf_mr1.rkey(), 0)
+            .unwrap();
+        let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+        assert_eq!((wc.wr_id, wc.status), (11, WcStatus::Success));
+        mr0.read_bytes(0, &mut got).unwrap();
+        assert_eq!(got, data);
+
+        qp1.post_recv(20, &dmabuf_mr1, 0..1024, 55).unwrap();
+        qp0.post_send(21, &mr0, 0..1024, 55).unwrap();
+        let ws = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+        let wr = cq1.poll_blocking(Duration::from_secs(5)).unwrap();
+        assert_eq!((ws.wr_id, ws.status), (21, WcStatus::Success));
+        assert_eq!(
+            (wr.wr_id, wr.status, wr.byte_len),
+            (20, WcStatus::Success, 1024)
+        );
+
+        // Out-of-bounds remote write must still fail with RemoteAccessErr.
+        qp0.post_rdma_write(22, &mr0, 0..64, dmabuf_mr1.rkey(), len as u64)
+            .unwrap();
+        let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+        assert_eq!((wc.wr_id, wc.status), (22, WcStatus::RemoteAccessErr));
+    }
+}

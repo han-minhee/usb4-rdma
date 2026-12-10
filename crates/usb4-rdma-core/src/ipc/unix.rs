@@ -24,6 +24,7 @@ const IPC_VERSION: u32 = 2;
 
 const CTRL_REG_MR: u32 = 1;
 const CTRL_DEREG_MR: u32 = 2;
+const CTRL_REG_DMABUF_MR: u32 = 3;
 const CTRL_MSG_BYTES: usize = 24;
 
 /// Cache-aligned IPC wakeup header: `doorbell` notifies `READY -> CONSUMED` client updates;
@@ -195,6 +196,11 @@ pub enum ControlEvent {
         len: usize,
         access: AccessFlags,
     },
+    RegDmabufMr {
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    },
     DeregMr {
         mr_id: u64,
     },
@@ -282,8 +288,28 @@ impl Client {
         len: usize,
         access: AccessFlags,
     ) -> Result<(u64, u64)> {
+        self.send_reg_mr_cmd(CTRL_REG_MR, fd, len, access)
+    }
+
+    /// Register a `dma-buf` FD with the daemon for direct RDMA access with CPU sync bracketing.
+    pub fn register_dmabuf_mr(
+        &mut self,
+        fd: RawFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> Result<(u64, u64)> {
+        self.send_reg_mr_cmd(CTRL_REG_DMABUF_MR, fd, len, access)
+    }
+
+    fn send_reg_mr_cmd(
+        &mut self,
+        cmd: u32,
+        fd: RawFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> Result<(u64, u64)> {
         let mut req = [0u8; CTRL_MSG_BYTES];
-        req[0..4].copy_from_slice(&CTRL_REG_MR.to_le_bytes());
+        req[0..4].copy_from_slice(&cmd.to_le_bytes());
         req[4..8].copy_from_slice(&access.bits().to_le_bytes());
         req[8..16].copy_from_slice(&(len as u64).to_le_bytes());
 
@@ -610,7 +636,7 @@ impl ServerClient {
         let arg1 = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         let arg2 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
         match cmd {
-            CTRL_REG_MR => {
+            CTRL_REG_MR | CTRL_REG_DMABUF_MR => {
                 let Some(fd) = received_fd else {
                     return Ok(ControlEvent::Disconnected);
                 };
@@ -620,7 +646,11 @@ impl ServerClient {
                 let Ok(len) = usize::try_from(arg2) else {
                     return Ok(ControlEvent::Disconnected);
                 };
-                Ok(ControlEvent::RegMr { fd, len, access })
+                if cmd == CTRL_REG_DMABUF_MR {
+                    Ok(ControlEvent::RegDmabufMr { fd, len, access })
+                } else {
+                    Ok(ControlEvent::RegMr { fd, len, access })
+                }
             }
             CTRL_DEREG_MR => Ok(ControlEvent::DeregMr { mr_id: arg2 }),
             _ => Ok(ControlEvent::Disconnected),
@@ -1159,6 +1189,9 @@ mod tests {
                             rkey: 0,
                         })
                         .unwrap();
+                    }
+                    ControlEvent::RegDmabufMr { .. } => {
+                        panic!("unexpected dmabuf mr event in test")
                     }
                     ControlEvent::Disconnected => break,
                     ControlEvent::None => {}
