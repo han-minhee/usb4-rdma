@@ -14,16 +14,20 @@ mod context;
 mod fabric;
 pub mod host_memory;
 pub mod ipc;
-mod mr;
+pub mod mr;
 mod mr_table;
+pub mod oob;
 mod qp;
 mod service;
 pub mod tagged;
 
 pub use context::{CompletionQueue, Context, FabricStats, ProtectionDomain, default_socket_path};
-pub use fabric::{Fabric, LinkFailure, LinkFailureCause, Route, Routes};
+pub use fabric::{
+    ChecksumMode, Fabric, LinkFailure, LinkFailureCause, Route, Routes, USB4_MAX_ROUTERS,
+};
 pub use mr::{BorrowedMr, MrRef, OwnedMr};
 pub use mr_table::DEFAULT_MAX_MR_BYTES;
+pub use oob::{OobConfig, OobDevice, TunDevice};
 pub use qp::{ConnectionRequest, Listener, QueuePair};
 pub use rdma::{AccessFlags, DeviceAttr, EndpointHandle, WcOpcode, WcStatus, WorkCompletion};
 pub use service::Service;

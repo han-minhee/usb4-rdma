@@ -5,11 +5,11 @@ use crate::{
     config::Cluster,
     fast_hash::FastMap,
     protocol::{
-        CHUNK, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, HEADER, Kind, MAX_ROUTE_PATHS,
-        MAX_VCS, Packet, PacketPool,
+        CHUNK, FLAG_EAGER, FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, HEADER,
+        Kind, MAX_ROUTE_PATHS, MAX_VCS, Packet, PacketPool, TRANSPORT_FLAGS,
     },
 };
-pub use routes::{Route, Routes};
+pub use routes::{Route, Routes, USB4_MAX_ROUTERS};
 use std::{
     collections::{BTreeMap, VecDeque},
     os::fd::RawFd,
@@ -18,6 +18,16 @@ use std::{
 use usb4_stream_hal::{Event, StreamTransport};
 
 type LocalRxCallback<'a> = &'a mut dyn FnMut(FrameHeader, &[u8]) -> Result<()>;
+
+/// Wire CRC32 coverage mode for data-plane and inline payload frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChecksumMode {
+    /// Validate header fields only; rely on USB4 RS-FEC, Transport HEC, and PCIe LCRC for bulk payloads.
+    #[default]
+    HeaderOnly,
+    /// Compute software CRC32 over both header and payload bytes.
+    FullPayload,
+}
 
 /// The event observed on a link when a fabric epoch failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +435,7 @@ pub struct Fabric {
     assignments: FastMap<(u32, u32, u64, u64), (usize, u8)>,
     pending_events: Vec<Event>,
     forwarded_ports: Vec<usize>,
+    checksum_mode: ChecksumMode,
     pub transmitted: u64,
     pub received: u64,
     pub forwarded: u64,
@@ -662,6 +673,7 @@ impl Fabric {
             assignments: FastMap::with_capacity_and_hasher(2048, Default::default()),
             pending_events: Vec::with_capacity(64),
             forwarded_ports: Vec::with_capacity(port_count),
+            checksum_mode: ChecksumMode::FullPayload,
             transmitted: 0,
             received: 0,
             forwarded: 0,
@@ -676,6 +688,23 @@ impl Fabric {
         self.active_probe_interval =
             interval.clamp(Duration::from_micros(50), Duration::from_millis(1));
         self
+    }
+
+    /// Select whether bulk data-plane and inline frames use header-only or full-payload CRC32.
+    pub fn with_checksum_mode(mut self, mode: ChecksumMode) -> Self {
+        self.checksum_mode = mode;
+        self
+    }
+
+    #[inline]
+    fn apply_checksum_flag(&self, header: &mut FrameHeader) {
+        if self.checksum_mode == ChecksumMode::HeaderOnly
+            && (header.kind.is_data_plane()
+                || (header.kind == Kind::Rts && (header.flags & FLAG_EAGER) != 0)
+                || header.kind == Kind::OobPacket)
+        {
+            header.flags |= FLAG_HEADER_CRC;
+        }
     }
 
     pub fn packet_with(
@@ -782,6 +811,7 @@ impl Fabric {
             return Ok(false);
         };
         header.set_routing(vc, path_id);
+        self.apply_checksum_flag(&mut header);
         let data = header.kind.is_data_plane();
         let num_vcs = self.route_table.num_vcs;
         let p = &mut self.ports[i];
@@ -818,7 +848,7 @@ impl Fabric {
                 ) {
                     p.last_transfer = Some(now);
                 }
-                p.inflight_bytes += header.length as u64 + HEADER as u64;
+                p.inflight_bytes += header.wire_len() as u64;
                 if data {
                     p.credits[vc] -= 1;
                     p.vc_turn = (vc + 1) % num_vcs;
@@ -902,6 +932,7 @@ impl Fabric {
         if packet.header.source == self.node {
             packet.header.set_routing(vc, path_id);
         }
+        self.apply_checksum_flag(&mut packet.header);
         let data = packet.header.kind.is_data_plane();
         let key = (
             packet.header.source,
@@ -958,7 +989,7 @@ impl Fabric {
             .ok_or(Error::Protocol("receive credit overflow"))?;
         if let Some(last) = p.control.back_mut()
             && last.header.kind == Kind::Credit
-            && last.header.flags == class as u32
+            && (last.header.flags & !TRANSPORT_FLAGS) == class as u32
             && last.header.aux + count as u64 <= self.depth as u64
         {
             last.header.aux += count as u64;
@@ -1516,14 +1547,15 @@ impl Fabric {
                                 if self.ports[i].peer_nonce.is_none() {
                                     return Err(Error::Protocol("credit before hello"));
                                 }
+                                let credit_class = h.flags & !TRANSPORT_FLAGS;
                                 if h.source != self.ports[i].peer
                                     || h.destination != self.node
-                                    || (h.flags as usize) >= num_vcs
+                                    || (credit_class as usize) >= num_vcs
                                     || h.aux == 0
                                 {
                                     return Err(Error::Protocol("credit identity"));
                                 }
-                                let credit = &mut self.ports[i].credits[h.flags as usize];
+                                let credit = &mut self.ports[i].credits[credit_class as usize];
                                 *credit = credit
                                     .checked_add(h.aux as usize)
                                     .filter(|&n| n <= self.depth)
@@ -1847,7 +1879,7 @@ impl Fabric {
                     ) {
                         p.last_transfer = Some(now);
                     }
-                    p.inflight_bytes += header.length as u64 + HEADER as u64;
+                    p.inflight_bytes += header.wire_len() as u64;
                     if class == num_vcs {
                         p.control.pop_front();
                         p.control_burst += 1;

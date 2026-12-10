@@ -915,6 +915,11 @@ impl ProtectionDomain {
         OwnedMr::from_fd(self.inner.clone(), fd, len, access)
     }
 
+    /// Register a Linux `dma-buf` FD (e.g. GPU/UMA export) with `DMA_BUF_IOCTL_SYNC` coherency.
+    pub fn reg_mr_dmabuf(&self, fd: OwnedFd, len: usize, access: AccessFlags) -> Result<OwnedMr> {
+        OwnedMr::from_dmabuf_fd(self.inner.clone(), fd, len, access)
+    }
+
     /// Borrow an arbitrary host buffer for local operations (`LOCAL_READ | LOCAL_WRITE` only).
     ///
     /// # Safety

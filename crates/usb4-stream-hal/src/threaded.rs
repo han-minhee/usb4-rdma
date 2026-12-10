@@ -19,7 +19,7 @@ use usb4_proto::{
 const RING_CAP: usize = 128;
 const TX_WRITEV_IOVS: usize = 16;
 const RX_SLAB_COUNT: usize = 8;
-const RX_SLAB_BYTES: usize = MAX_FRAME * 16;
+const RX_SLAB_BYTES: usize = MAX_FRAME * 8;
 
 #[repr(C, align(64))]
 struct AlignedIndex {
@@ -132,6 +132,8 @@ enum RingKind {
 struct DirectTxSlot {
     header: FrameHeader,
     payload_len: usize,
+    start: usize,
+    wire_len: usize,
     written: usize,
     frame: Box<[u8]>,
 }
@@ -141,6 +143,8 @@ impl DirectTxSlot {
         Self {
             header: FrameHeader::control(Kind::Ping, 0, 0, 0),
             payload_len: 0,
+            start: 0,
+            wire_len: 0,
             written: 0,
             frame: vec![0u8; MAX_FRAME].into_boxed_slice(),
         }
@@ -612,7 +616,10 @@ fn stream_worker_loop(
                 // tx_slots[idx] between encoded_t and tx_tail published by Service.
                 let slot = unsafe { &mut *r.tx_slots[idx].get() };
                 let h = slot.header;
-                Packet::encode_header_and_crc(&mut slot.frame, &h)?;
+                let (start, wire_len) =
+                    Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
+                slot.start = start;
+                slot.wire_len = wire_len;
                 slot.written = 0;
                 encoded_t = encoded_t.wrapping_add(1);
             }
@@ -620,10 +627,16 @@ fn stream_worker_loop(
                 let idx = tx_h & (RING_CAP - 1);
                 // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
                 let slot = unsafe { &*r.tx_slots[idx].get() };
-                let total = HEADER + slot.payload_len;
+                let total = slot.wire_len;
                 let rem = total - slot.written;
                 // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
-                unsafe { libc::write(fd, slot.frame.as_ptr().add(slot.written).cast(), rem) }
+                unsafe {
+                    libc::write(
+                        fd,
+                        slot.frame.as_ptr().add(slot.start + slot.written).cast(),
+                        rem,
+                    )
+                }
             } else {
                 let mut iovs: [libc::iovec; TX_WRITEV_IOVS] = [libc::iovec {
                     iov_base: std::ptr::null_mut(),
@@ -633,10 +646,10 @@ fn stream_worker_loop(
                     let idx = tx_h.wrapping_add(k) & (RING_CAP - 1);
                     // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
                     let slot = unsafe { &*r.tx_slots[idx].get() };
-                    let total = HEADER + slot.payload_len;
+                    let total = slot.wire_len;
                     let rem = total - slot.written;
                     // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
-                    iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.written) }
+                    iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
                         .cast_mut()
                         .cast();
                     iov.iov_len = rem;
@@ -662,7 +675,7 @@ fn stream_worker_loop(
                 let idx = tx_h & (RING_CAP - 1);
                 // SAFETY: Worker exclusively updates slot.written until advancing tx_head.
                 let slot = unsafe { &mut *r.tx_slots[idx].get() };
-                let total = HEADER + slot.payload_len;
+                let total = slot.wire_len;
                 let need = total - slot.written;
                 if rem_written >= need {
                     rem_written -= need;

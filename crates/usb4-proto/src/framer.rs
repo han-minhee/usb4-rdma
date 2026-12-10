@@ -2,14 +2,17 @@
 
 use crate::{
     Error, Result,
-    protocol::{FrameHeader, HEADER, decode_header, verify_crc},
+    protocol::{
+        FLAG_HEADER_CRC, FrameHeader, decode_header_with_len, header_len_from_prefix,
+        verify_crc_with,
+    },
 };
 
 #[derive(Default)]
 pub struct Framer {
     start: usize,
     end: usize,
-    header: Option<FrameHeader>,
+    header: Option<(FrameHeader, usize, usize)>,
     crc_verified: bool,
 }
 
@@ -36,27 +39,35 @@ impl Framer {
         let bytes = buffer
             .get(self.start..self.end)
             .ok_or(Error::Protocol("receive buffer range"))?;
-        if self.header.is_none() && bytes.len() >= HEADER {
-            self.header = Some(decode_header(bytes)?);
-            self.crc_verified = false;
+        if self.header.is_none() && bytes.len() >= 4 {
+            let needed_hdr = header_len_from_prefix(bytes)?;
+            if bytes.len() >= needed_hdr {
+                self.header = Some(decode_header_with_len(bytes)?);
+                self.crc_verified = false;
+            }
         }
-        let Some(header) = self.header else {
+        let Some((header, hdr_len, crc_offset)) = self.header else {
             return Ok(None);
         };
-        let Some(frame) = bytes.get(..HEADER + header.length as usize) else {
+        let Some(frame) = bytes.get(..hdr_len + header.length as usize) else {
             return Ok(None);
         };
         if !self.crc_verified {
-            verify_crc(frame)?;
+            verify_crc_with(
+                frame,
+                hdr_len,
+                crc_offset,
+                (header.flags & FLAG_HEADER_CRC) != 0,
+            )?;
             self.crc_verified = true;
         }
-        Ok(Some((header, &frame[HEADER..])))
+        Ok(Some((header, &frame[hdr_len..])))
     }
 
     pub fn consume(&mut self) {
-        let header = self.header.take().expect("consume an accepted frame");
+        let (header, hdr_len, _) = self.header.take().expect("consume an accepted frame");
         self.crc_verified = false;
-        self.start += HEADER + header.length as usize;
+        self.start += hdr_len + header.length as usize;
     }
 
     /// Make room for the next read after parsing all complete buffered frames.
@@ -108,7 +119,7 @@ mod tests {
         framer.filled(n1 + n2, buf.len()).unwrap();
         assert_eq!(framer.frame(&buf).unwrap().unwrap().1, b"abcd");
         // Cache verification until consume(), then check the next frame independently.
-        buf[96] ^= 0xff;
+        buf[p1.header.wire_header_len() - 4] ^= 0xff;
         assert_eq!(framer.frame(&buf).unwrap().unwrap().1, b"abcd");
         framer.consume();
         assert_eq!(framer.frame(&buf).unwrap().unwrap().1, b"wxyz");

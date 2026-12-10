@@ -5,7 +5,7 @@
 Add the SDK with `cargo add usb4-rdma`. Install the CLI and daemon with `cargo install usb4-rdma-ctl --version 0.1.0 --locked`. Connect with `usb4_rdma::Context::open_default()`. [SDK API](https://docs.rs/usb4-rdma/0.1.0/usb4_rdma/)
 
 - [Documentation site](https://han-minhee.github.io/usb4-rdma/) · [Two-host setup](docs/QUICKSTART.md) · [Local emulation](docs/QUICKSTART.md#local-emulation)
-- [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md) · [OOB TUN](crates/usb4-rdma-core/src/oob.rs) · [Host power & coupling](crates/usb4-stream-hal/src/power.rs)
 - [SDK exports](crates/usb4-rdma/src/lib.rs) · [One-sided round trip](crates/usb4-rdma/examples/round_trip.rs)
 - [Daemon and backends](crates/usb4-rdma-ctl/src/bin/usb4-rdmad.rs) · [Control CLI](crates/usb4-rdma-ctl/src/main.rs) · [Framework launchers](adapters/launch_common.py)
 - [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md)

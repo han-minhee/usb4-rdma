@@ -7,7 +7,7 @@ use std::{
 use usb4_proto::{
     Error, Result,
     framer::Framer,
-    protocol::{FrameHeader, HEADER, MAX_FRAME, Packet, PacketPool},
+    protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
 
 type RxCallback<'a> = &'a mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>;
@@ -43,7 +43,7 @@ impl StreamLink {
             pool: PacketPool::new(128),
             caps,
             tx: vec![0; MAX_FRAME * tx_cap].into_boxed_slice(),
-            rx: vec![0; MAX_FRAME * 32].into_boxed_slice(),
+            rx: vec![0; MAX_FRAME * 16].into_boxed_slice(),
             tx_cap,
             tx_len: 0,
             tx_pos: 0,
@@ -211,7 +211,7 @@ impl StreamTransport for StreamLink {
         if self.closed {
             return Err(Error::Disconnected);
         }
-        let needed = HEADER + p.header.length as usize;
+        let needed = p.header.wire_len();
         if (p.header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed)
         {
             return Ok(None);
@@ -232,7 +232,7 @@ impl StreamTransport for StreamLink {
         if self.closed {
             return Err(Error::Disconnected);
         }
-        let needed = HEADER + header.length as usize;
+        let needed = header.wire_len();
         if (header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed) {
             return Ok(None);
         }
