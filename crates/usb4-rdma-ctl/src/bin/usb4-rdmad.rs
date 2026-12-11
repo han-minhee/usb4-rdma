@@ -158,6 +158,9 @@ struct Cli {
     /// MTU in bytes for `--oob-iface`.
     #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u16).range(68..=65535), help_heading = "Tuning")]
     oob_mtu: u16,
+    /// Skip automatic IPv4/MTU/UP netlink configuration on `--oob-iface`.
+    #[arg(long, help_heading = "Tuning")]
+    oob_no_configure: bool,
     /// Active probe interval in microseconds (usb4: 100, busy-poll: 50, otherwise: 1000).
     #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000), help_heading = "Tuning")]
     active_probe_us: Option<u64>,
@@ -195,6 +198,7 @@ fn main() -> anyhow::Result<()> {
         oob_iface: cli.oob_iface,
         oob_subnet: cli.oob_subnet,
         oob_mtu: cli.oob_mtu,
+        oob_no_configure: cli.oob_no_configure,
         active_probe_us: cli.active_probe_us,
         threaded: cli.threaded,
         pin_cores: cli.pin_cores,
@@ -221,6 +225,7 @@ struct ServeOpts<'a> {
     oob_iface: Option<String>,
     oob_subnet: String,
     oob_mtu: u16,
+    oob_no_configure: bool,
     active_probe_us: Option<u64>,
     threaded: Option<bool>,
     pin_cores: Option<bool>,
@@ -371,6 +376,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         oob_iface,
         oob_subnet,
         oob_mtu,
+        oob_no_configure,
         active_probe_us,
         threaded,
         pin_cores,
@@ -438,7 +444,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     } else {
         None
     };
-    let oob_cfg = if let Some(ref iface) = oob_iface {
+    let (oob_cfg, oob_label) = if let Some(ref iface) = oob_iface {
         let prefix = usb4_rdma_core::OobConfig::parse_subnet(&oob_subnet)?;
         let peers = c
             .nodes
@@ -448,17 +454,42 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             .collect();
         let tun = usb4_rdma_core::TunDevice::open(iface)
             .with_context(|| format!("open TUN interface {iface} for OOB bootstrap"))?;
-        Some((
-            tun,
-            usb4_rdma_core::OobConfig {
-                prefix,
-                mtu: usize::from(oob_mtu),
-                local_node: node,
-                peers,
-            },
-        ))
+        let label = if oob_no_configure {
+            iface.clone()
+        } else {
+            match tun.configure_ipv4(prefix, node, oob_mtu) {
+                Ok([a, b, c, d]) => format!("{iface}({a}.{b}.{c}.{d}/24,mtu={oob_mtu})"),
+                Err(usb4_rdma_core::Error::Io(err))
+                    if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) =>
+                {
+                    let ip = usb4_rdma_core::oob::node_ipv4(prefix, node)?;
+                    eprintln!(
+                        "usb4-rdma warning: insufficient privileges to configure {iface} ({err}); configure manually:\n  sudo ip addr add {}.{}.{}.{}/24 dev {iface} && sudo ip link set dev {iface} mtu {oob_mtu} up",
+                        ip[0], ip[1], ip[2], ip[3]
+                    );
+                    format!("{iface}(unconfigured)")
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("configure IPv4 address and MTU on OOB TUN interface {iface}")
+                    });
+                }
+            }
+        };
+        (
+            Some((
+                tun,
+                usb4_rdma_core::OobConfig {
+                    prefix,
+                    mtu: usize::from(oob_mtu),
+                    local_node: node,
+                    peers,
+                },
+            )),
+            label,
+        )
     } else {
-        None
+        (None, "off".into())
     };
     let fabric = usb4_rdma_core::Fabric::new(&c, node, links)?
         .with_active_probe_interval(Duration::from_micros(active_probe_us))
@@ -482,7 +513,6 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     let dma_lat_label = effective_dma_latency
         .map(|v| format!("{v}us"))
         .unwrap_or_else(|| "off".into());
-    let oob_label = oob_iface.as_deref().unwrap_or("off");
     eprintln!(
         "usb4-rdma node {node} IPC={} backend={} epoch={} queue_depth={} spin_us={spin_us} active_probe_us={active_probe_us} checksum={} cpu_dma_latency={dma_lat_label} oob={oob_label}",
         socket.display(),

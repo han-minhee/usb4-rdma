@@ -30,4 +30,4 @@ python3 adapters/vllm/launch.py \
   --check-env -- --port 8000
 ```
 
-Use `--dry-run --check-env` to check the socket, plugin, and command before loading weights.
+Use `--dry-run --check-env` to check the socket, plugin, and command before loading weights. When running `usb4-rdmad --oob-iface usb4-oob0` without an external control-plane NIC, pass `--oob-iface usb4-oob0` to `launch.py` to auto-bind `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, `VLLM_HOST_IP`, and `--master-addr` onto `10.254.0.0/24`.

@@ -93,6 +93,10 @@ def check_env(args, env, plugin, hint):
         dirs.insert(0, args.lib_dir)
     if not any(Path(d, plugin).exists() for d in dirs if d):
         errors.append(f"{plugin} not found in LD_LIBRARY_PATH ({hint})")
+    if args.oob_iface and not Path(f"/sys/class/net/{args.oob_iface}").exists():
+        errors.append(
+            f"OOB interface '{args.oob_iface}' not found (start usb4-rdmad with --oob-iface {args.oob_iface})"
+        )
     for error in errors:
         print(f"[check-env] FAIL: {error}", file=sys.stderr)
     return not errors
@@ -127,6 +131,8 @@ def net_main(description, build_command, *, vllm=False):
     if vllm:
         parser.add_argument("--host-ip", default="")
     parser.add_argument("--ifname", default="")
+    parser.add_argument("--oob-iface", default="")
+    parser.add_argument("--oob-subnet", default="10.254.0")
     add_socket_args(parser)
     parser.add_argument("--speed-mbps", type=int, default=80000)
     parser.add_argument("--buffsize", type=int, default=16 * 1024 * 1024)
@@ -143,11 +149,17 @@ def net_main(description, build_command, *, vllm=False):
     }
     env = base_env(args)
     env.update(options)
+    if args.oob_iface:
+        if args.nnodes > 1 and args.master_addr == "127.0.0.1":
+            args.master_addr = f"{args.oob_subnet}.1"
+        if vllm and not args.host_ip:
+            args.host_ip = f"{args.oob_subnet}.{args.node_rank + 1}"
     if vllm and args.host_ip:
         env["VLLM_HOST_IP"] = args.host_ip
-    if args.ifname:
-        env["GLOO_SOCKET_IFNAME"] = args.ifname
-        env.setdefault("NCCL_SOCKET_IFNAME", args.ifname)
+    effective_ifname = args.ifname or args.oob_iface
+    if effective_ifname:
+        env["GLOO_SOCKET_IFNAME"] = effective_ifname
+        env.setdefault("NCCL_SOCKET_IFNAME", effective_ifname)
     if args.check_env:
         plugin = "librccl-net-usb4.so" if args.backend == "rocm" else "libnccl-net-usb4.so"
         if not check_env(args, env, plugin, f"copy target/release/libusb4_net.so to {plugin}"):
@@ -156,6 +168,10 @@ def net_main(description, build_command, *, vllm=False):
 
     framework = "vllm serve" if vllm else "sglang.launch_server"
     return launch(
-        args, env, build_command(args), (*options, "USB4_RDMA_SOCKET"),
-        model_error=f"error: --model is required when launching {framework}", per_link=True,
+        args,
+        env,
+        build_command(args),
+        (*options, "USB4_RDMA_SOCKET", "GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "VLLM_HOST_IP"),
+        model_error=f"error: --model is required when launching {framework}",
+        per_link=True,
     )
