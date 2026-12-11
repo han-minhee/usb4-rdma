@@ -3,8 +3,8 @@
 use crate::fast_hash::FastMap;
 use crate::ipc::*;
 use crate::{
-    Error, Result,
-    protocol::CHUNK,
+    ChecksumMode, Error, Result,
+    protocol::{CHUNK, EAGER_INLINE_MAX},
     rdma::{AccessFlags, DeviceAttr, EndpointHandle, WcOpcode, WcStatus, WorkCompletion},
 };
 use crate::{
@@ -25,6 +25,7 @@ pub(crate) const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPELINE_WINDOWS: usize = 8;
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FabricStats {
     pub node: u32,
     pub epoch: u64,
@@ -34,6 +35,13 @@ pub struct FabricStats {
     pub forwarded_frames: u64,
     pub tx_payload_bytes: u64,
     pub rx_payload_bytes: u64,
+    pub checksum_mode: ChecksumMode,
+    pub oob_enabled: bool,
+    pub oob_tx_packets: u64,
+    pub oob_rx_packets: u64,
+    pub max_hops: u32,
+    pub transit_vcs: u32,
+    pub link_count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -840,8 +848,10 @@ impl Context {
             topology_digest: w.digest,
             max_window_bytes: WINDOW as u32,
             max_chunk_bytes: CHUNK as u32,
+            max_eager_bytes: EAGER_INLINE_MAX as u32,
             max_mr_count: MAX_CLIENT_MRS as u32,
             supports_one_sided_rdma: true,
+            supports_dmabuf: true,
             zero_copy_dma: false,
         })
     }
@@ -867,6 +877,7 @@ impl Context {
             std::thread::yield_now();
         }
         let d = inner.client.finish(slot)?;
+        let meta = unpack_stats_meta(d.rkey);
         Ok(FabricStats {
             node: inner.client.welcome.node,
             epoch: inner.client.welcome.epoch,
@@ -876,6 +887,17 @@ impl Context {
             forwarded_frames: d.listener,
             tx_payload_bytes: d.total,
             rx_payload_bytes: d.offset,
+            checksum_mode: if meta.checksum_full {
+                ChecksumMode::FullPayload
+            } else {
+                ChecksumMode::HeaderOnly
+            },
+            oob_enabled: meta.oob_enabled,
+            oob_tx_packets: d.remote_offset,
+            oob_rx_packets: d.tag_or_imm,
+            max_hops: u32::from(meta.max_hops),
+            transit_vcs: u32::from(meta.transit_vcs),
+            link_count: u32::from(meta.link_count),
         })
     }
 

@@ -1,10 +1,13 @@
 //! Client SDK for tagged messaging and one-sided RDMA over USB4.
 //!
 //! Start `usb4-rdmad` on each host (`-n 1` on the peer), then connect
-//! with [`Context::open_default`]. See the [two-host setup guide] for link
-//! provisioning. Use a [`ProtectionDomain`] to register memory and establish
-//! [`QueuePair`]s, and poll the [`CompletionQueue`] before reusing memory for
-//! posted work.
+//! with [`Context::open_default`]. Query capabilities and live telemetry with
+//! [`Context::query_device`] and [`Context::stats`]. See the
+//! [two-host setup guide] for link provisioning. Use a [`ProtectionDomain`]
+//! to allocate or register memory (including Linux `dma-buf` descriptors via
+//! [`ProtectionDomain::reg_mr_dmabuf`] and [`OwnedMr::is_dmabuf_synced`]),
+//! establish [`QueuePair`]s, and poll the [`CompletionQueue`] before reusing
+//! memory for posted work.
 //!
 //! ```no_run
 //! use usb4_rdma::{AccessFlags, Context, Result};
@@ -25,7 +28,7 @@
 
 #[doc(inline)]
 pub use usb4_rdma_core::{
-    AccessFlags, BorrowedMr, CompletionQueue, ConnectionRequest, Context, DeviceAttr,
+    AccessFlags, BorrowedMr, ChecksumMode, CompletionQueue, ConnectionRequest, Context, DeviceAttr,
     EndpointHandle, Error, FabricStats, Listener, MrRef, NodeId, OwnedMr, ProtectionDomain,
     QueuePair, Result, WcOpcode, WcStatus, WorkCompletion, default_socket_path,
 };

@@ -21,6 +21,7 @@ type LocalRxCallback<'a> = &'a mut dyn FnMut(FrameHeader, &[u8]) -> Result<()>;
 
 /// Wire CRC32 coverage mode for data-plane and inline payload frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ChecksumMode {
     /// Validate header fields only; rely on USB4 RS-FEC, Transport HEC, and PCIe LCRC for bulk payloads.
     #[default]
@@ -694,6 +695,14 @@ impl Fabric {
     pub fn with_checksum_mode(mut self, mode: ChecksumMode) -> Self {
         self.checksum_mode = mode;
         self
+    }
+
+    pub fn checksum_mode(&self) -> ChecksumMode {
+        self.checksum_mode
+    }
+
+    pub fn link_count(&self) -> usize {
+        self.ports.len()
     }
 
     #[inline]

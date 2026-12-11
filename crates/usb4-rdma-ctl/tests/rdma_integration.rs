@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{TWO_NODE_CFG, TestCluster};
-use usb4_rdma_core::{AccessFlags, Context, Error, WcOpcode, WcStatus};
+use usb4_rdma_core::{AccessFlags, ChecksumMode, Context, Error, WcOpcode, WcStatus};
 
 #[test]
 fn coordinated_bond_stop_keeps_the_second_peer_alive_until_released() {
@@ -119,7 +119,9 @@ fn one_sided_rdma_write_read_and_write_with_imm() {
 
     let attr0 = ctx0.query_device().unwrap();
     assert_eq!(attr0.node_id, 0);
+    assert_eq!(attr0.max_eager_bytes, 32 * 1024);
     assert!(attr0.supports_one_sided_rdma);
+    assert!(attr0.supports_dmabuf);
     assert!(!attr0.zero_copy_dma);
 
     let pd0 = ctx0.alloc_pd();
@@ -797,5 +799,35 @@ fn checksum_modes_fast_paths_and_dmabuf_registration() {
             .unwrap();
         let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
         assert_eq!((wc.wr_id, wc.status), (22, WcStatus::RemoteAccessErr));
+
+        let stats0 = ctx0.stats().unwrap();
+        let expected_mode = if checksum_mode == "full" {
+            ChecksumMode::FullPayload
+        } else {
+            ChecksumMode::HeaderOnly
+        };
+        assert_eq!(stats0.checksum_mode, expected_mode);
+        assert!(!stats0.oob_enabled);
+        assert_eq!((stats0.oob_tx_packets, stats0.oob_rx_packets), (0, 0));
+        assert_eq!(stats0.max_hops, 1);
+        assert_eq!(stats0.link_count, 1);
+
+        let monitor_out = std::process::Command::new(env!("CARGO_BIN_EXE_usb4-rdma-ctl"))
+            .args([
+                "monitor",
+                "--socket",
+                &cluster.socket(0).to_string_lossy(),
+                "--links",
+            ])
+            .output()
+            .unwrap();
+        assert!(monitor_out.status.success());
+        let monitor_json: serde_json::Value = serde_json::from_slice(&monitor_out.stdout).unwrap();
+        assert_eq!(monitor_json["checksum_mode"], checksum_mode);
+        assert_eq!(monitor_json["oob_enabled"], false);
+        assert_eq!(monitor_json["oob_tx_packets"], 0);
+        assert_eq!(monitor_json["oob_rx_packets"], 0);
+        assert_eq!(monitor_json["max_hops"], 1);
+        assert_eq!(monitor_json["link_count"], 1);
     }
 }

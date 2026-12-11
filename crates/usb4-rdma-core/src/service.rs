@@ -144,6 +144,8 @@ struct OobState {
     device: Box<dyn OobDevice>,
     config: OobConfig,
     scratch: Vec<u8>,
+    tx_packets: u64,
+    rx_packets: u64,
 }
 
 struct ServiceState {
@@ -236,6 +238,8 @@ impl Service {
             device,
             config,
             scratch,
+            tx_packets: 0,
+            rx_packets: 0,
         });
         self
     }
@@ -553,7 +557,10 @@ impl Service {
                             out.copy_from_slice(pkt);
                             Ok(())
                         }) {
-                            Ok(true) => progress = true,
+                            Ok(true) => {
+                                oob.tx_packets = oob.tx_packets.saturating_add(1);
+                                progress = true;
+                            }
                             Ok(false) | Err(Error::Exhausted) => {}
                             Err(err) => return Err(err),
                         }
@@ -570,7 +577,10 @@ impl Service {
                                 out.copy_from_slice(pkt);
                                 Ok(())
                             }) {
-                                Ok(true) => progress = true,
+                                Ok(true) => {
+                                    oob.tx_packets = oob.tx_packets.saturating_add(1);
+                                    progress = true;
+                                }
                                 Ok(false) | Err(Error::Exhausted) => {}
                                 Err(err) => return Err(err),
                             }
@@ -717,6 +727,21 @@ impl Service {
                                 payload.extend_from_slice(&rx.to_le_bytes());
                             }
                         }
+                        let (oob_enabled, oob_tx_packets, oob_rx_packets) =
+                            match self.state.oob.as_ref() {
+                                Some(oob) => (true, oob.tx_packets, oob.rx_packets),
+                                None => (false, 0, 0),
+                            };
+                        let meta = StatsMeta {
+                            max_hops: u16::try_from(self.fabric.routes.max_hops())
+                                .unwrap_or(u16::MAX),
+                            transit_vcs: u16::try_from(self.fabric.routes.transit_vc_count())
+                                .unwrap_or(u16::MAX),
+                            link_count: u16::try_from(self.fabric.link_count()).unwrap_or(u16::MAX),
+                            checksum_full: self.fabric.checksum_mode()
+                                == crate::ChecksumMode::FullPayload,
+                            oob_enabled,
+                        };
                         d.length = payload.len() as u32;
                         d.peer = self.fabric.node;
                         d.connection = self.fabric.transmitted;
@@ -725,6 +750,9 @@ impl Service {
                         d.flags = u32::from(self.fabric.ready());
                         d.total = self.fabric.data_tx_bytes;
                         d.offset = self.fabric.data_rx_bytes;
+                        d.rkey = pack_stats_meta(meta);
+                        d.remote_offset = oob_tx_packets;
+                        d.tag_or_imm = oob_rx_packets;
                         self.state.clients[ci]
                             .as_mut()
                             .unwrap()
@@ -1672,8 +1700,9 @@ impl ServiceState {
             Kind::OobPacket => {
                 if !data.is_empty()
                     && let Some(oob) = self.oob.as_mut()
+                    && matches!(oob.device.try_write_packet(data), Ok(true))
                 {
-                    let _ = oob.device.try_write_packet(data);
+                    oob.rx_packets = oob.rx_packets.saturating_add(1);
                 }
             }
             Kind::RdmaReadReq => {
