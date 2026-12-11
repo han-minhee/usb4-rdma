@@ -285,6 +285,24 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
         "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
         "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
     });
+    let memlock_limit_bytes = {
+        // SAFETY: zero-initialized `libc::rlimit` is valid writable storage for `getrlimit`.
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `rl` is a valid mutable `rlimit` struct for `RLIMIT_MEMLOCK`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0 {
+            let to_opt = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v as u64);
+            let sufficient = rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur >= 8 * 1024 * 1024;
+            serde_json::json!({
+                "soft": to_opt(rl.rlim_cur),
+                "hard": to_opt(rl.rlim_max),
+                "sufficient_for_uring": sufficient,
+            })
+        } else {
+            serde_json::Value::Null
+        }
+    };
+    value["oob_tun_available"] = Path::new("/dev/net/tun").exists().into();
+    value["memlock_limit_bytes"] = memlock_limit_bytes;
     value["host_tuning"] = serde_json::to_value(host_tuning)?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     anyhow::ensure!(
@@ -536,6 +554,7 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
         }
     }
     let d = c.finish(slot)?;
+    let meta = usb4_rdma_core::ipc::unpack_stats_meta(d.rkey);
     let mut report = serde_json::json!({
         "node": c.welcome.node,
         "epoch": c.welcome.epoch,
@@ -545,6 +564,13 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
         "forwarded_frames": d.listener,
         "submitted_payload_bytes": d.total,
         "received_payload_bytes": d.offset,
+        "checksum_mode": if meta.checksum_full { "full" } else { "header" },
+        "oob_enabled": meta.oob_enabled,
+        "oob_tx_packets": d.remote_offset,
+        "oob_rx_packets": d.tag_or_imm,
+        "max_hops": meta.max_hops,
+        "transit_vcs": meta.transit_vcs,
+        "link_count": meta.link_count,
         "hardware_acceptance": false,
     });
     if links {

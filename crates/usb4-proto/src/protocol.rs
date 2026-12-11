@@ -42,6 +42,7 @@ const COMPACT_FLAG_AUX_EQ_TOTAL: u8 = 1 << 4;
 const COMPACT_FLAG_DIRECT: u8 = 1 << 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u16)]
 pub enum Kind {
     Hello = 1,

@@ -188,6 +188,7 @@ fn write_descriptor(slot: &Slot, d: Descriptor) {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ControlEvent {
     None,
     Disconnected,
