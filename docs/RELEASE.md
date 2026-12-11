@@ -1,10 +1,10 @@
 # Release
 
-Version `0.1.0` uses wire protocol and daemon IPC v2 ([crate list](../crates/README.md)).
+Version `0.1.1` keeps wire protocol and daemon IPC version `2` ([crate list](../crates/README.md)); upgrade daemons and clients together for compact headers, 64 KiB chunks, `--checksum header` defaults, and `dma-buf` registration.
 
 ## Install the Linux bundle
 
-Download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [v0.1.0 GitHub release](https://github.com/han-minhee/usb4-rdma/releases/tag/v0.1.0). The bundle needs glibc 2.34+. Physical links also need the kernel options in the [quickstart](QUICKSTART.md#2-provision-usb4stream).
+Download `usb4-rdma-linux-x86_64.tar.gz` and its `.sha256` from the [v0.1.1 GitHub release](https://github.com/han-minhee/usb4-rdma/releases/tag/v0.1.1). The bundle needs glibc 2.34+. Physical links also need the kernel options in the [quickstart](QUICKSTART.md#2-provision-usb4stream).
 
 ```sh
 sha256sum -c usb4-rdma-linux-x86_64.tar.gz.sha256
@@ -44,13 +44,13 @@ Smoke-test the published CLI and SDK in a temporary directory:
     install_dir=$(mktemp -d)
     trap 'rm -rf -- "$install_dir"' EXIT
     cd "$install_dir"
-    cargo install --registry crates-io --version '=0.1.0' --locked --root "$install_dir" usb4-rdma-ctl
-    test "$("$install_dir/bin/usb4-rdmad" --version)" = 'usb4-rdmad 0.1.0'
-    test "$("$install_dir/bin/usb4-rdma-ctl" --version)" = 'usb4-rdma-ctl 0.1.0'
+    cargo install --registry crates-io --version '=0.1.1' --locked --root "$install_dir" usb4-rdma-ctl
+    test "$("$install_dir/bin/usb4-rdmad" --version)" = 'usb4-rdmad 0.1.1'
+    test "$("$install_dir/bin/usb4-rdma-ctl" --version)" = 'usb4-rdma-ctl 0.1.1'
 
     cargo new --vcs none sdk-smoke
     cd sdk-smoke
-    cargo add 'usb4-rdma@=0.1.0' --registry crates-io
+    cargo add 'usb4-rdma@=0.1.1' --registry crates-io
     cat > src/main.rs <<'RS'
 use usb4_rdma::{AccessFlags, Context, Result};
 

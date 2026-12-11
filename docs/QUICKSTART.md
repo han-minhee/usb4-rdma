@@ -2,16 +2,16 @@
 
 ## 1. Install
 
-Install the daemon and CLI from [crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.0) with Rust 1.100 or later and a C toolchain.
+Install the daemon and CLI from [crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.1) with Rust 1.100 or later and a C toolchain.
 
 ```sh
-cargo install usb4-rdma-ctl --version 0.1.0 --locked
+cargo install usb4-rdma-ctl --version 0.1.1 --locked
 ```
 
 For physical links, install on both hosts. You can also use the [x86-64 Linux bundle](RELEASE.md#install-the-linux-bundle) or build from the release tag.
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/han-minhee/usb4-rdma.git
+git clone --branch v0.1.1 --depth 1 https://github.com/han-minhee/usb4-rdma.git
 cd usb4-rdma
 cargo build --locked --release -p usb4-rdma-ctl
 export PATH="$PWD/target/release:$PATH"
@@ -83,8 +83,8 @@ Wait for `"fabric_ready":true`, then run the [SDK example](../crates/usb4-rdma/e
 ```sh
 cargo new --vcs none usb4-demo
 cd usb4-demo
-curl -fsSLo src/main.rs https://raw.githubusercontent.com/han-minhee/usb4-rdma/v0.1.0/crates/usb4-rdma/examples/round_trip.rs
-cargo add usb4-rdma@=0.1.0
+curl -fsSLo src/main.rs https://raw.githubusercontent.com/han-minhee/usb4-rdma/v0.1.1/crates/usb4-rdma/examples/round_trip.rs
+cargo add usb4-rdma@=0.1.1
 cargo run --locked -- "$peer_socket"
 ```
 
