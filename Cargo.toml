@@ -14,7 +14,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -25,11 +25,11 @@ keywords = ["usb4", "thunderbolt", "rdma", "nccl", "ofi"]
 categories = ["network-programming", "hardware-support"]
 
 [workspace.dependencies]
-usb4-gpu-staging = { path = "crates/usb4-gpu-staging", version = "0.1.0" }
-usb4-sim = { path = "crates/usb4-sim", version = "0.1.0" }
-usb4-proto = { path = "crates/usb4-proto", version = "0.1.0" }
-usb4-rdma-core = { path = "crates/usb4-rdma-core", version = "0.1.0" }
-usb4-stream-hal = { path = "crates/usb4-stream-hal", version = "0.1.0" }
+usb4-gpu-staging = { path = "crates/usb4-gpu-staging", version = "0.1.1" }
+usb4-sim = { path = "crates/usb4-sim", version = "0.1.1" }
+usb4-proto = { path = "crates/usb4-proto", version = "0.1.1" }
+usb4-rdma-core = { path = "crates/usb4-rdma-core", version = "0.1.1" }
+usb4-stream-hal = { path = "crates/usb4-stream-hal", version = "0.1.1" }
 thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

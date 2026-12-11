@@ -6,14 +6,14 @@ Add the SDK from your Rust project and install the CLI and daemon on each host.
 
 ```sh
 cargo add usb4-rdma
-cargo install usb4-rdma-ctl --version 0.1.0 --locked
+cargo install usb4-rdma-ctl --version 0.1.1 --locked
 ```
 
 On one host, [start two emulated daemons](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md#local-emulation). The [SDK example](https://github.com/han-minhee/usb4-rdma/blob/main/crates/usb4-rdma/examples/round_trip.rs) writes to the peer and reads the bytes back.
 
 For physical links, follow the [two-host setup](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md). Connect to the local daemon with `usb4_rdma::Context::open_default()`.
 
-[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.0) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.0/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.0) · [Emulation examples](https://github.com/han-minhee/usb4-rdma/tree/main/crates/usb4-rdma-core/examples)
+[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.1) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.1/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.1) · [Emulation examples](https://github.com/han-minhee/usb4-rdma/tree/main/crates/usb4-rdma-core/examples)
 
 | Crate | Role |
 | --- | --- |
