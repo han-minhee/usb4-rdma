@@ -7,6 +7,7 @@ pub mod reassembly;
 pub type NodeId = u32;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid protocol: {0}")]
     Protocol(&'static str),

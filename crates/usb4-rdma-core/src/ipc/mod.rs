@@ -113,6 +113,33 @@ pub struct Welcome {
     pub client: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsMeta {
+    pub max_hops: u16,
+    pub transit_vcs: u16,
+    pub link_count: u16,
+    pub checksum_full: bool,
+    pub oob_enabled: bool,
+}
+
+pub fn pack_stats_meta(meta: StatsMeta) -> u64 {
+    u64::from(meta.max_hops)
+        | (u64::from(meta.transit_vcs) << 16)
+        | (u64::from(meta.link_count) << 32)
+        | (u64::from(meta.checksum_full) << 48)
+        | (u64::from(meta.oob_enabled) << 49)
+}
+
+pub fn unpack_stats_meta(packed: u64) -> StatsMeta {
+    StatsMeta {
+        max_hops: (packed & 0xFFFF) as u16,
+        transit_vcs: ((packed >> 16) & 0xFFFF) as u16,
+        link_count: ((packed >> 32) & 0xFFFF) as u16,
+        checksum_full: ((packed >> 48) & 1) != 0,
+        oob_enabled: ((packed >> 49) & 1) != 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

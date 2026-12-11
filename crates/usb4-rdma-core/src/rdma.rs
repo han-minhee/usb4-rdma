@@ -50,6 +50,7 @@ impl BitAnd for AccessFlags {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u32)]
 pub enum WcOpcode {
     Send = 1,
@@ -60,6 +61,7 @@ pub enum WcOpcode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u32)]
 pub enum WcStatus {
     Success = 0,
@@ -97,16 +99,19 @@ pub struct WorkCompletion {
     pub qp_id: u64,
 }
 
-/// Capabilities reported by a local `usb4-rdma-daemon` endpoint.
+/// Capabilities reported by a local `usb4-rdmad` endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeviceAttr {
     pub node_id: NodeId,
     pub epoch: u64,
     pub topology_digest: [u8; 32],
     pub max_window_bytes: u32,
     pub max_chunk_bytes: u32,
+    pub max_eager_bytes: u32,
     pub max_mr_count: u32,
     pub supports_one_sided_rdma: bool,
+    pub supports_dmabuf: bool,
     pub zero_copy_dma: bool,
 }
 
