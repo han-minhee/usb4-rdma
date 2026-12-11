@@ -14,6 +14,7 @@ pub struct CacheStats {
 
 /// Bounded LRU cache retaining pinned/registered buffers across repeated collective steps.
 /// Entries stay pinned until displaced by capacity pressure, explicitly invalidated, or dropped.
+/// Capacity is clamped to at least 1.
 pub struct RegistrationCache<K, V> {
     capacity: usize,
     entries: HashMap<K, V>,
@@ -23,6 +24,7 @@ pub struct RegistrationCache<K, V> {
 
 impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             capacity,
             entries: HashMap::with_capacity(capacity),
@@ -76,20 +78,31 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
         }
         self.stats.misses += 1;
         let value = create()?;
-        if self.capacity > 0 {
-            if self.entries.len() >= self.capacity
-                && let Some(oldest) = self.lru.pop_front()
-                && self.entries.remove(&oldest).is_some()
-            {
-                self.stats.evictions += 1;
-            }
-            self.lru.push_back(key.clone());
-            self.entries.insert(key.clone(), value);
-            Ok(self.entries.get(&key).expect("inserted"))
-        } else {
-            // Zero-capacity cache cannot retain entries; return after creation is unsupported.
-            unreachable!("capacity checked by caller or use capacity >= 1")
+        if self.entries.len() >= self.capacity
+            && let Some(oldest) = self.lru.pop_front()
+            && self.entries.remove(&oldest).is_some()
+        {
+            self.stats.evictions += 1;
         }
+        self.lru.push_back(key.clone());
+        self.entries.insert(key.clone(), value);
+        Ok(self.entries.get(&key).expect("inserted"))
+    }
+
+    /// Insert or replace an entry, returning any replaced value or LRU-evicted `(key, value)`.
+    pub fn put(&mut self, key: K, value: V) -> Option<(K, V)> {
+        self.touch(&key);
+        if let Some(previous) = self.entries.insert(key.clone(), value) {
+            return Some((key, previous));
+        }
+        if self.entries.len() > self.capacity
+            && let Some(oldest) = self.lru.pop_front()
+            && let Some(evicted) = self.entries.remove(&oldest)
+        {
+            self.stats.evictions += 1;
+            return Some((oldest, evicted));
+        }
+        None
     }
 
     pub fn invalidate(&mut self, key: &K) -> Option<V> {
@@ -97,6 +110,11 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
             self.lru.remove(pos);
         }
         self.entries.remove(key)
+    }
+
+    pub fn take_all(&mut self) -> Vec<(K, V)> {
+        self.lru.clear();
+        self.entries.drain().collect()
     }
 
     pub fn clear(&mut self) {
@@ -154,5 +172,18 @@ mod tests {
         assert_eq!(live.load(Ordering::Relaxed), 1);
         drop(cache);
         assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn zero_capacity_clamps_to_one_and_put_evicts_cleanly() {
+        let mut cache = RegistrationCache::new(0);
+        assert_eq!(cache.capacity(), 1);
+        assert!(cache.put(1u64, 10u64).is_none());
+        assert_eq!(cache.put(1u64, 11u64), Some((1u64, 10u64)));
+        assert_eq!(cache.stats().evictions, 0);
+        assert_eq!(cache.put(2u64, 20u64), Some((1u64, 11u64)));
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.take_all(), vec![(2u64, 20u64)]);
+        assert!(cache.is_empty());
     }
 }

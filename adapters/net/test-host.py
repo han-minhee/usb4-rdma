@@ -64,8 +64,39 @@ def worker(artifact, receiver):
         wait_for(connect)
     data = c.create_string_buffer(COUNT) if receiver else c.create_string_buffer(payload(), COUNT)
     net.call("regMr", (VOID, VOID, c.c_size_t, INT, OUT), comm, data, COUNT, 1, c.byref(mr))
+    run_xfer(net, comm, receiver, c.addressof(data), data, mr)
+    net.call("deregMr", (VOID, VOID), comm, mr)
+
+    # Exercise regMrDmaBuf with a non-zero page-aligned offset and lazy registration cache reuse.
+    page = 4096
+    fd = os.memfd_create("u4rd-net-dmabuf")
+    try:
+        os.ftruncate(fd, page + COUNT)
+        for round_idx in range(2):
+            dmabuf_mr = VOID()
+            net.call("regMrDmaBuf", (VOID, VOID, c.c_size_t, INT, c.c_uint64, INT, OUT),
+                     comm, c.c_void_p(0x1000_0000), COUNT, 4, page, fd, c.byref(dmabuf_mr))
+            if not receiver:
+                os.pwrite(fd, payload(), page)
+            else:
+                os.pwrite(fd, b"\x00" * COUNT, page)
+            run_xfer(net, comm, receiver, 0x1000_0000, None, dmabuf_mr, fd=fd, offset=page)
+            net.call("deregMr", (VOID, VOID), comm, dmabuf_mr)
+            if round_idx == 0 and receiver:
+                os.pwrite(fd, b"\x00" * COUNT, page)
+    finally:
+        os.close(fd)
+
+    net.call("closeRecv" if receiver else "closeSend", (VOID,), comm)
     if receiver:
-        arrays = ((VOID * 1)(c.addressof(data)), (c.c_size_t * 1)(COUNT), (INT * 1)(TAG), (VOID * 1)(mr.value))
+        net.call("closeListen", (VOID,), listener)
+    net.call("finalize", (VOID,), ctx)
+
+
+def run_xfer(net, comm, receiver, addr, data_buf, mr, *, fd=None, offset=0):
+    request = VOID()
+    if receiver:
+        arrays = ((VOID * 1)(addr), (c.c_size_t * 1)(COUNT), (INT * 1)(TAG), (VOID * 1)(mr.value))
         def post():
             net.call("irecv", (VOID, INT, OUT, c.POINTER(c.c_size_t), c.POINTER(INT), OUT, OUT, OUT),
                      comm, 1, *arrays, None, c.byref(request))
@@ -73,7 +104,7 @@ def worker(artifact, receiver):
     else:
         def post():
             net.call("isend", (VOID, VOID, c.c_size_t, INT, VOID, VOID, OUT),
-                     comm, data, COUNT, TAG, mr, None, c.byref(request))
+                     comm, addr, COUNT, TAG, mr, None, c.byref(request))
             return request.value
     wait_for(post)
     done, size = INT(), INT()
@@ -83,12 +114,8 @@ def worker(artifact, receiver):
     wait_for(test)
     assert size.value == COUNT
     if receiver:
-        assert data.raw == payload()
-    net.call("deregMr", (VOID, VOID), comm, mr)
-    net.call("closeRecv" if receiver else "closeSend", (VOID,), comm)
-    if receiver:
-        net.call("closeListen", (VOID,), listener)
-    net.call("finalize", (VOID,), ctx)
+        actual = data_buf.raw if data_buf is not None else os.pread(fd, COUNT, offset)
+        assert actual == payload()
 
 
 def run():
@@ -123,7 +150,7 @@ def run():
             env["USB4_RDMA_SOCKET"] = str(sockets[0])
             subprocess.run([*command, "send"], env=env, input=token, text=True, timeout=20, check=True)
             assert receiver.wait(20) == 0
-            print(f"Net v12 verified a {COUNT}-byte host transfer")
+            print(f"Net v12 verified {COUNT}-byte host and regMrDmaBuf transfers")
         finally:
             for child in reversed(children):
                 if child.poll() is None:
