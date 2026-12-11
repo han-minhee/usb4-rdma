@@ -290,7 +290,7 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
         let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
         // SAFETY: `rl` is a valid mutable `rlimit` struct for `RLIMIT_MEMLOCK`.
         if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0 {
-            let to_opt = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v as u64);
+            let to_opt = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v);
             let sufficient = rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur >= 8 * 1024 * 1024;
             serde_json::json!({
                 "soft": to_opt(rl.rlim_cur),
