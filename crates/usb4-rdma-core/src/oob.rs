@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     mem::size_of,
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::OpenOptionsExt, net::UnixDatagram},
     },
 };
@@ -23,6 +23,23 @@ struct IfReq {
 }
 
 const _: () = assert!(size_of::<IfReq>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union Ifru {
+    addr: libc::sockaddr_in,
+    mtu: libc::c_int,
+    flags: libc::c_short,
+    _pad: [u8; 24],
+}
+
+#[repr(C)]
+struct IfReqConfig {
+    ifr_name: [u8; 16],
+    ifr_ifru: Ifru,
+}
+
+const _: () = assert!(size_of::<IfReqConfig>() == 40);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OobConfig {
@@ -66,6 +83,16 @@ impl OobConfig {
 pub enum OobDest {
     Node(NodeId),
     Broadcast,
+}
+
+/// Compute the `<prefix>.(node + 1)` IPv4 address for a cluster node on a `/24` OOB subnet.
+pub fn node_ipv4(prefix: [u8; 3], node: NodeId) -> Result<[u8; 4]> {
+    if node >= 254 {
+        return Err(Error::Config(
+            "OOB node ID must be < 254 for /24 addressing".into(),
+        ));
+    }
+    Ok([prefix[0], prefix[1], prefix[2], (node + 1) as u8])
 }
 
 /// Inspect an IPv4 packet's destination (`prefix.(node + 1)`, `.255` broadcast) and return
@@ -131,6 +158,97 @@ impl TunDevice {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Assign `<prefix>.(local_node + 1)/24`, set the MTU, and bring the TUN interface up.
+    pub fn configure_ipv4(&self, prefix: [u8; 3], local_node: NodeId, mtu: u16) -> Result<[u8; 4]> {
+        let ip = node_ipv4(prefix, local_node)?;
+        // SAFETY: AF_INET/SOCK_DGRAM socket creation takes no pointers; fd is checked below.
+        let sock_raw =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if sock_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `sock_raw` is a newly created owned socket descriptor.
+        let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+
+        let make_addr = |octets: [u8; 4]| -> libc::sockaddr_in {
+            // SAFETY: zero-initializing `libc::sockaddr_in` is valid for all padding fields.
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(octets),
+            };
+            sin
+        };
+
+        let mut base_name = [0u8; 16];
+        base_name[..self.name.len()].copy_from_slice(self.name.as_bytes());
+
+        let mut req = IfReqConfig {
+            ifr_name: base_name,
+            ifr_ifru: Ifru {
+                addr: make_addr(ip),
+            },
+        };
+        // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCSIFADDR`.
+        if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFADDR as libc::Ioctl, &mut req) } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        req.ifr_ifru = Ifru {
+            addr: make_addr([255, 255, 255, 0]),
+        };
+        // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCSIFNETMASK`.
+        if unsafe {
+            libc::ioctl(
+                sock.as_raw_fd(),
+                libc::SIOCSIFNETMASK as libc::Ioctl,
+                &mut req,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        req.ifr_ifru = Ifru {
+            mtu: libc::c_int::from(mtu),
+        };
+        // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCSIFMTU`.
+        if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFMTU as libc::Ioctl, &mut req) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCGIFFLAGS`.
+        if unsafe {
+            libc::ioctl(
+                sock.as_raw_fd(),
+                libc::SIOCGIFFLAGS as libc::Ioctl,
+                &mut req,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `SIOCGIFFLAGS` populated the `ifr_flags` union member.
+        let flags = unsafe { req.ifr_ifru.flags };
+        req.ifr_ifru = Ifru {
+            flags: flags | (libc::IFF_UP as libc::c_short) | (libc::IFF_RUNNING as libc::c_short),
+        };
+        // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCSIFFLAGS`.
+        if unsafe {
+            libc::ioctl(
+                sock.as_raw_fd(),
+                libc::SIOCSIFFLAGS as libc::Ioctl,
+                &mut req,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        Ok(ip)
     }
 }
 
@@ -262,8 +380,15 @@ mod tests {
         assert!(OobConfig::parse_subnet("10.254.0.1").is_err());
         assert!(OobConfig::parse_subnet("10.256.0").is_err());
 
+        assert_eq!(node_ipv4(prefix, 0).unwrap(), [10, 254, 0, 1]);
+        assert_eq!(node_ipv4(prefix, 1).unwrap(), [10, 254, 0, 2]);
+        assert_eq!(node_ipv4(prefix, 253).unwrap(), [10, 254, 0, 254]);
+        assert!(node_ipv4(prefix, 254).is_err());
+        assert!(node_ipv4(prefix, 255).is_err());
+
+        let node1_ip = node_ipv4(prefix, 1).unwrap();
         assert_eq!(
-            route_ipv4_packet(&ipv4_packet([10, 254, 0, 2], b"hi"), prefix, 0),
+            route_ipv4_packet(&ipv4_packet(node1_ip, b"hi"), prefix, 0),
             Some(OobDest::Node(1))
         );
         assert_eq!(
@@ -415,6 +540,38 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(got.as_deref(), Some(valid_pkt.as_slice()));
+
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let sock0 = tmp.join("n0.sock");
+        let sock1 = tmp.join("n1.sock");
+        let stats_handle = std::thread::spawn(move || {
+            let ctx0 = crate::Context::open(&sock0).unwrap();
+            let ctx1 = crate::Context::open(&sock1).unwrap();
+            let st0 = ctx0.stats().unwrap();
+            let st1 = ctx1.stats().unwrap();
+            done_bg.store(true, Ordering::Release);
+            (st0, st1)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            let now = Instant::now();
+            s0.tick(now, true, 0, false).unwrap();
+            s1.tick(now, true, 0, false).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(done.load(Ordering::Acquire), "OOB stats check timed out");
+        let (st0, st1) = stats_handle.join().unwrap();
+        assert!(st0.oob_enabled && st1.oob_enabled);
+        assert_eq!(st0.oob_tx_packets, 1);
+        assert_eq!(st1.oob_rx_packets, 1);
+        assert_eq!(st0.checksum_mode, ChecksumMode::HeaderOnly);
+        assert_eq!(st0.link_count, 1);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
