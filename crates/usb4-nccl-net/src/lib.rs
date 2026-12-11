@@ -16,7 +16,7 @@ pub static mut ncclNetPlugin_v12: ncclNet_v12_t = ncclNet_v12_t {
     connect: Some(connect),
     accept: Some(accept),
     regMr: Some(reg_mr),
-    regMrDmaBuf: None,
+    regMrDmaBuf: Some(reg_mr_dmabuf),
     deregMr: Some(dereg),
     isend: Some(isend),
     irecv: Some(irecv),

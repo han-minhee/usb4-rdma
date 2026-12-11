@@ -13,7 +13,7 @@ fn net_v12_layout_and_callbacks() {
     assert_eq!(name.to_bytes(), b"Usb4Rdma");
     assert!(vtable.init.is_some() && vtable.finalize.is_some());
     assert!(vtable.irecv.is_some() && vtable.isend.is_some() && vtable.iflush.is_some());
-    assert!(vtable.getDeviceMr.is_none() && vtable.regMrDmaBuf.is_none());
+    assert!(vtable.getDeviceMr.is_none() && vtable.regMrDmaBuf.is_some());
     assert_eq!(size_of::<ncclNet_v12_t>(), 22 * size_of::<usize>());
     assert_eq!(offset_of!(ncclNetProperties_v12_t, maxP2pBytes), 104);
     assert_eq!(size_of::<ncclNetProperties_v12_t>(), 128);

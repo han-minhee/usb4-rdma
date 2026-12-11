@@ -1,10 +1,12 @@
 use crate::bindings::*;
 use std::{
     ffi::{c_int, c_void},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
+use usb4_gpu_staging::cache::RegistrationCache;
 use usb4_rdma_core::ipc::mr::SharedRegion;
 use usb4_rdma_core::ipc::*;
 use usb4_rdma_core::{AccessFlags, Error, pool::Pool};
@@ -13,6 +15,10 @@ const OK: c_int = 0;
 const SYSTEM: c_int = 2;
 const INTERNAL: c_int = 3;
 const USAGE: c_int = 5;
+const NCCL_PTR_HOST: c_int = 1;
+const NCCL_PTR_CUDA: c_int = 2;
+const NCCL_PTR_DMABUF: c_int = 4;
+const DMABUF_CACHE_CAP: usize = 32;
 const MAX_RECVS: usize = 8;
 const STAGE_SLOTS: usize = 2;
 const STAGE_SLOT_BYTES: usize = 16 * 1024 * 1024;
@@ -39,12 +45,22 @@ struct Comm {
 }
 
 #[derive(Clone, Copy)]
+struct DmabufMr {
+    mr_id: u64,
+    dev: u64,
+    ino: u64,
+    mapped_len: usize,
+    offset: u64,
+}
+
+#[derive(Clone, Copy)]
 struct Mr {
     comm: u64,
     base: usize,
     length: usize,
     kind: c_int,
     refs: usize,
+    dmabuf: Option<DmabufMr>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,6 +74,7 @@ struct Buffer {
     slot: Option<usize>,
     stage_slot: Option<usize>,
     stage_d2h_pending: bool,
+    dmabuf_direct: bool,
     done: bool,
     h2d_flushing: bool,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -128,6 +145,7 @@ struct State {
     tx_stage: Option<StagePool>,
     rx_stage: Option<StagePool>,
     stage_disabled: bool,
+    dmabuf_cache: RegistrationCache<(u64, u64, usize), u64>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     hip: Option<usb4_gpu_staging::Staging>,
 }
@@ -137,6 +155,18 @@ impl Drop for State {
         #[cfg(any(feature = "rocm", feature = "cuda"))]
         if let Some(hip) = self.hip.as_mut() {
             let _ = hip.drain();
+        }
+        let mut active_mrs = vec![0u64; self.mrs.capacity()];
+        let count = self.mrs.active_ids(&mut active_mrs);
+        for &mid in &active_mrs[..count] {
+            if let Ok(mr) = self.mrs.get(mid)
+                && let Some(dmabuf) = mr.dmabuf
+            {
+                let _ = self.client.deregister_mr(dmabuf.mr_id);
+            }
+        }
+        for (_, mr_id) in self.dmabuf_cache.take_all() {
+            let _ = self.client.deregister_mr(mr_id);
         }
         if let Some(pool) = self.tx_stage.take() {
             #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -319,6 +349,7 @@ pub unsafe extern "C" fn init(
                 tx_stage: None,
                 rx_stage: None,
                 stage_disabled: false,
+                dmabuf_cache: RegistrationCache::new(DMABUF_CACHE_CAP),
                 #[cfg(any(feature = "rocm", feature = "cuda"))]
                 hip,
             });
@@ -381,9 +412,13 @@ pub unsafe extern "C" fn devices(out: *mut c_int) -> c_int {
 
 fn properties(s: &State) -> ncclNetProperties_v12_t {
     #[cfg(any(feature = "rocm", feature = "cuda"))]
-    let ptr_support = if s.hip.is_some() { 3 } else { 1 };
+    let ptr_support = if s.hip.is_some() {
+        NCCL_PTR_HOST | NCCL_PTR_CUDA | NCCL_PTR_DMABUF
+    } else {
+        NCCL_PTR_HOST | NCCL_PTR_DMABUF
+    };
     #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-    let ptr_support = 1;
+    let ptr_support = NCCL_PTR_HOST | NCCL_PTR_DMABUF;
     ncclNetProperties_v12_t {
         name: c"Usb4Rdma".as_ptr().cast_mut(),
         pciPath: std::ptr::null_mut(),
@@ -663,6 +698,7 @@ fn register(
                 length: size,
                 kind,
                 refs: 0,
+                dmabuf: None,
             })
             .map_err(map_error)?;
         s.comms.get_mut(cid).map_err(map_error)?.registrations += 1;
@@ -684,6 +720,119 @@ pub unsafe extern "C" fn reg_mr(
     register(c, d, n, t, o)
 }
 
+pub unsafe extern "C" fn reg_mr_dmabuf(
+    comm: *mut c_void,
+    data: *mut c_void,
+    size: usize,
+    kind: c_int,
+    offset: u64,
+    fd: c_int,
+    out: *mut *mut c_void,
+) -> c_int {
+    ffi(|| {
+        if out.is_null() || fd < 0 || size > isize::MAX as usize {
+            return Err(USAGE);
+        }
+        // SAFETY: `out` is non-null writable output.
+        unsafe {
+            *out = std::ptr::null_mut();
+        }
+        let allowed_kinds = NCCL_PTR_HOST | NCCL_PTR_CUDA | NCCL_PTR_DMABUF;
+        if kind == 0
+            || (kind & !allowed_kinds) != 0
+            || (data as usize).checked_add(size).is_none()
+            || offset.checked_add(size as u64).is_none()
+        {
+            return Err(USAGE);
+        }
+        let mut s = required()?;
+        let cid = id(comm);
+        let c = *s.comms.get(cid).map_err(map_error)?;
+        if c.kind == CommKind::Listen || c.pending.is_some() {
+            return Err(USAGE);
+        }
+        let dmabuf = if size == 0 {
+            None
+        } else {
+            // SAFETY: `fd >= 0` was validated above; F_DUPFD_CLOEXEC duplicates without consuming caller ownership.
+            let dup_raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_raw < 0 {
+                return Err(SYSTEM);
+            }
+            // SAFETY: `dup_raw` is a newly duplicated owned descriptor.
+            let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+            let end = offset.checked_add(size as u64).ok_or(USAGE)?;
+            let mapped_len = usize::try_from(end).map_err(|_| USAGE)?;
+            let backing_size =
+                usb4_gpu_staging::dmabuf::dmabuf_size(dup_fd.as_raw_fd()).map_err(|_| SYSTEM)?;
+            if end > backing_size {
+                return Err(USAGE);
+            }
+            // SAFETY: zeroed `libc::stat` is valid writable storage for `fstat`.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dup_fd` is a live descriptor and `st` is valid writable stat storage.
+            if unsafe { libc::fstat(dup_fd.as_raw_fd(), &mut st) } != 0 {
+                return Err(SYSTEM);
+            }
+            let dev = st.st_dev as u64;
+            let ino = st.st_ino as u64;
+            let key = (dev, ino, mapped_len);
+            let mr_id = if ino != 0
+                && let Some(cached_id) = s.dmabuf_cache.invalidate(&key)
+            {
+                cached_id
+            } else {
+                let access = AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE;
+                match s
+                    .client
+                    .register_dmabuf_mr(dup_fd.as_raw_fd(), mapped_len, access)
+                {
+                    Ok((id, _)) => id,
+                    Err(Error::Exhausted) if !s.dmabuf_cache.is_empty() => {
+                        for (_, evicted_id) in s.dmabuf_cache.take_all() {
+                            let _ = s.client.deregister_mr(evicted_id);
+                        }
+                        s.client
+                            .register_dmabuf_mr(dup_fd.as_raw_fd(), mapped_len, access)
+                            .map_err(map_error)?
+                            .0
+                    }
+                    Err(err) => return Err(map_error(err)),
+                }
+            };
+            Some(DmabufMr {
+                mr_id,
+                dev,
+                ino,
+                mapped_len,
+                offset,
+            })
+        };
+        let mid = s
+            .mrs
+            .insert(Mr {
+                comm: cid,
+                base: data as usize,
+                length: size,
+                kind,
+                refs: 0,
+                dmabuf,
+            })
+            .map_err(|err| {
+                if let Some(d) = dmabuf {
+                    let _ = s.client.deregister_mr(d.mr_id);
+                }
+                map_error(err)
+            })?;
+        s.comms.get_mut(cid).map_err(map_error)?.registrations += 1;
+        // SAFETY: `out` receives an opaque registration handle.
+        unsafe {
+            *out = pointer(mid);
+        }
+        Ok(())
+    })
+}
+
 pub unsafe extern "C" fn dereg(comm: *mut c_void, mr: *mut c_void) -> c_int {
     ffi(|| {
         let mut s = required()?;
@@ -694,6 +843,18 @@ pub unsafe extern "C" fn dereg(comm: *mut c_void, mr: *mut c_void) -> c_int {
         }
         s.mrs.remove(mid).map_err(map_error)?;
         s.comms.get_mut(m.comm).map_err(map_error)?.registrations -= 1;
+        if let Some(dmabuf) = m.dmabuf {
+            if dmabuf.ino != 0 {
+                if let Some((_, evicted_id)) = s
+                    .dmabuf_cache
+                    .put((dmabuf.dev, dmabuf.ino, dmabuf.mapped_len), dmabuf.mr_id)
+                {
+                    let _ = s.client.deregister_mr(evicted_id);
+                }
+            } else {
+                let _ = s.client.deregister_mr(dmabuf.mr_id);
+            }
+        }
         Ok(())
     })
 }
@@ -755,6 +916,27 @@ impl State {
         };
         let mr = *self.mrs.get(b.mr).map_err(map_error)?;
         let window = WINDOW;
+        if let Some(dmabuf) = mr.dmabuf
+            && b.offset == 0
+        {
+            let xfer_len = if send { b.total } else { b.capacity };
+            if xfer_len > 0 {
+                d.length = 0;
+                d.total = xfer_len as u64;
+                d.local_mr_id = dmabuf.mr_id;
+                d.local_offset = dmabuf.offset + (b.address - mr.base) as u64;
+                d.flags = if send {
+                    FLAG_IPC_SEND_REGISTERED | (window as u32)
+                } else {
+                    window as u32
+                };
+                if let Some(slot) = self.client.post(d, &[]).map_err(map_error)? {
+                    b.dmabuf_direct = true;
+                    b.slot = Some(slot);
+                }
+                return Ok(());
+            }
+        }
         if send && let Some(idx) = b.stage_slot {
             let Some(pool) = self.tx_stage.as_mut() else {
                 return Err(INTERNAL);
@@ -1094,6 +1276,29 @@ impl State {
                 COMPLETE => {
                     r.started = now;
                     mutated = true;
+                    if b.dmabuf_direct {
+                        let d = self.client.finish(slot).map_err(map_error)?;
+                        b.slot = None;
+                        b.dmabuf_direct = false;
+                        if d.status != STATUS_OK {
+                            self.failed = true;
+                            return Err(SYSTEM);
+                        }
+                        if r.send {
+                            b.offset = b.total;
+                            b.done = true;
+                        } else {
+                            let actual = d.total as usize;
+                            if actual > b.capacity {
+                                self.failed = true;
+                                return Err(SYSTEM);
+                            }
+                            b.offset = actual;
+                            b.total = actual;
+                            b.done = true;
+                        }
+                        continue;
+                    }
                     if let Some(stage_idx) = b.stage_slot {
                         let d = self.client.finish(slot).map_err(map_error)?;
                         b.slot = None;
