@@ -216,12 +216,243 @@ const VERIFY_BOUNDARY_SIZES: &[usize] = &[
 
 const VERIFY_IMM_SEQ: &[u64] = &[0xDEAD_0001, 0xDEAD_0002, 0xDEAD_FFFF];
 
-fn rdma_stats(rdma: Option<&RdmaPeer>) -> Result<(u64, u64)> {
-    if let Some(r) = rdma {
-        let s = r.ctx.stats()?;
-        Ok((s.tx_payload_bytes, s.rx_payload_bytes))
-    } else {
-        Ok((0, 0))
+fn rdma_counters(r: &RdmaPeer) -> Result<(u64, u64)> {
+    let s = r.ctx.stats()?;
+    Ok((s.tx_payload_bytes, s.rx_payload_bytes))
+}
+
+fn rdma_delta(r: &RdmaPeer, start: (u64, u64)) -> Result<(u64, u64)> {
+    let end = rdma_counters(r)?;
+    Ok((end.0 - start.0, end.1 - start.1))
+}
+
+fn write_pattern_mr(mr: &OwnedMr, off: usize, size: usize, seed: u8) -> Result<u32> {
+    let mut buf = vec![0u8; size];
+    fill_pattern(&mut buf, seed);
+    mr.write_bytes(off, &buf)?;
+    Ok(crc32fast::hash(&buf))
+}
+
+fn read_crc_mr(mr: &OwnedMr, off: usize, size: usize) -> Result<u32> {
+    let mut buf = vec![0u8; size];
+    mr.read_bytes(off, &mut buf)?;
+    Ok(crc32fast::hash(&buf))
+}
+
+fn send_done(writer: &mut TcpStream, crc32: u32, bytes: u64) -> Result<()> {
+    send_json(writer, &ControlResp::Done { crc32, bytes })
+}
+
+fn drive_pipelined_cq(
+    cq: &CompletionQueue,
+    iters: usize,
+    depth: usize,
+    mut post: impl FnMut(usize) -> Result<()>,
+    mut check: impl FnMut(&usb4_rdma_core::WorkCompletion) -> Result<()>,
+) -> Result<()> {
+    let depth = depth.max(1);
+    let mut posted = 0usize;
+    let mut completed = 0usize;
+    while completed < iters {
+        while posted < iters && posted - completed < depth {
+            post(posted)?;
+            posted += 1;
+        }
+        let wc = cq.poll_blocking(Duration::from_secs(30))?;
+        check(&wc)?;
+        completed += 1;
+    }
+    Ok(())
+}
+
+fn tcp_allreduce_round(
+    data: &mut TcpStream,
+    send_bytes: &[u8],
+    recv_bytes: &mut [u8],
+    local_vals: &[f32],
+    out_vals: &mut [f32],
+) -> Result<()> {
+    let mut tx = data.try_clone()?;
+    std::thread::scope(|s| -> Result<()> {
+        let t = s.spawn(|| -> Result<()> {
+            tx.write_all(send_bytes)?;
+            Ok(())
+        });
+        data.read_exact(recv_bytes)?;
+        t.join().expect("allreduce tcp tx")?;
+        Ok(())
+    })?;
+    sum_f32_le_slice(local_vals, recv_bytes, out_vals);
+    Ok(())
+}
+
+fn rdma_allreduce_round(
+    r: &RdmaPeer,
+    base_wr: u64,
+    bytes: usize,
+    imm: u64,
+    local_vals: &[f32],
+    out_vals: &mut [f32],
+) -> Result<()> {
+    r.qp.post_recv(base_wr, &r.dummy_mr, 0..16, 0)?;
+    r.qp.post_rdma_write_imm(
+        base_wr + 1,
+        &r.mr,
+        0..bytes,
+        r.remote_rkey,
+        bytes as u64,
+        imm,
+    )?;
+    let mut got_send = false;
+    let mut got_recv = false;
+    while !(got_send && got_recv) {
+        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+        ensure!(
+            wc.status == WcStatus::Success,
+            "RDMA AllReduce error: {wc:?}"
+        );
+        match wc.opcode {
+            WcOpcode::RdmaWrite => got_send = true,
+            WcOpcode::RecvRdmaWithImm => got_recv = true,
+            other => anyhow::bail!("unexpected opcode {other:?}"),
+        }
+    }
+    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
+    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
+    // has been written to the shared MR before this read; range checked above.
+    let recv_slice = unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
+    sum_f32_le_slice(local_vals, recv_slice, out_vals);
+    Ok(())
+}
+
+fn alloc_rdma_base(
+    sock: &std::path::Path,
+    mr_bytes: usize,
+) -> Result<(Context, ProtectionDomain, CompletionQueue, OwnedMr, OwnedMr)> {
+    let ctx = Context::open(sock).with_context(|| format!("open RDMA {}", sock.display()))?;
+    let pd = ctx.alloc_pd();
+    let cq = ctx.create_cq()?;
+    let all = AccessFlags::LOCAL_READ
+        | AccessFlags::LOCAL_WRITE
+        | AccessFlags::REMOTE_READ
+        | AccessFlags::REMOTE_WRITE;
+    let mr = pd.alloc_mr(mr_bytes, all)?;
+    let dummy_mr = pd.alloc_mr(64, all)?;
+    Ok((ctx, pd, cq, mr, dummy_mr))
+}
+
+fn poll_send_recv(
+    cq: &CompletionQueue,
+    send_wr: u64,
+    recv_wr: u64,
+    idle: bool,
+    label: &str,
+) -> Result<usb4_rdma_core::WorkCompletion> {
+    let mut got_send = false;
+    let mut recv_wc = None;
+    while !(got_send && recv_wc.is_some()) {
+        let wc = if idle {
+            cq.poll_blocking_idle(Duration::ZERO, Some(Duration::from_secs(30)))?
+        } else {
+            cq.poll_blocking(Duration::from_secs(30))?
+        };
+        ensure!(
+            wc.status == WcStatus::Success,
+            "{label} completion failed: {wc:?}"
+        );
+        if wc.wr_id == send_wr && wc.opcode == WcOpcode::Send {
+            got_send = true;
+        } else if wc.wr_id == recv_wr && wc.opcode == WcOpcode::Recv {
+            recv_wc = Some(wc);
+        } else {
+            anyhow::bail!("unexpected {label} completion: {wc:?}");
+        }
+    }
+    Ok(recv_wc.expect("recv completion"))
+}
+
+impl AllReduceResult {
+    fn from_samples(
+        transport: &str,
+        elems: usize,
+        bytes: usize,
+        iters: usize,
+        samples: &mut [f64],
+        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
+    ) -> Self {
+        let (_, p50_us, _, p99_us, mean_us) = summarize_latency(samples);
+        Self {
+            transport: transport.into(),
+            elems,
+            bytes,
+            iters,
+            mean_us,
+            p50_us,
+            p99_us,
+            algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6) / 1e9,
+            rdma_tx_bytes_delta,
+            rdma_rx_bytes_delta,
+        }
+    }
+}
+
+impl LatencyResult {
+    fn from_samples(
+        transport: &str,
+        op: &str,
+        size_bytes: usize,
+        iters: usize,
+        samples: &mut [f64],
+        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
+    ) -> Self {
+        let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(samples);
+        Self {
+            transport: transport.into(),
+            op: op.into(),
+            size_bytes,
+            iters,
+            min_us,
+            p50_us,
+            p95_us,
+            p99_us,
+            mean_us,
+            rdma_tx_bytes_delta,
+            rdma_rx_bytes_delta,
+        }
+    }
+}
+
+impl BandwidthResult {
+    #[allow(clippy::too_many_arguments)]
+    fn from_transfer(
+        transport: &str,
+        op: &str,
+        size_bytes: usize,
+        iters: usize,
+        total_bytes: u64,
+        elapsed_secs: f64,
+        verified_crc32: u32,
+        duplex_timing: Option<DuplexTiming>,
+        inflight: Option<usize>,
+        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
+    ) -> Self {
+        Self {
+            transport: transport.into(),
+            op: op.into(),
+            size_bytes,
+            iters,
+            total_bytes,
+            elapsed_secs,
+            gbytes_per_sec: (total_bytes as f64) / elapsed_secs / 1e9,
+            gib_per_sec: (total_bytes as f64) / elapsed_secs / (1024.0 * 1024.0 * 1024.0),
+            gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed_secs / 1e9,
+            verified_crc32,
+            duplex_timing,
+            inflight,
+            ops_per_sec: Some((iters as f64) / elapsed_secs),
+            rdma_tx_bytes_delta,
+            rdma_rx_bytes_delta,
+        }
     }
 }
 
@@ -304,15 +535,7 @@ fn handle_client(
     let mut scratch = vec![0u8; 16 * 1024 * 1024];
 
     if want_rdma && let Some(sock) = rdma_socket {
-        let ctx = Context::open(sock).with_context(|| format!("open RDMA {}", sock.display()))?;
-        let pd = ctx.alloc_pd();
-        let cq = ctx.create_cq()?;
-        let all = AccessFlags::LOCAL_READ
-            | AccessFlags::LOCAL_WRITE
-            | AccessFlags::REMOTE_READ
-            | AccessFlags::REMOTE_WRITE;
-        let mr = pd.alloc_mr(mr_bytes, all)?;
-        let dummy_mr = pd.alloc_mr(64, all)?;
+        let (ctx, pd, cq, mr, dummy_mr) = alloc_rdma_base(sock, mr_bytes)?;
         let r_listener = pd.listen()?;
         let handle = r_listener.handle().to_bytes();
         let server_rkey = mr.rkey();
@@ -358,7 +581,7 @@ fn handle_client(
         let req: ControlReq = recv_json(&mut reader)?;
         match req {
             ControlReq::Quit => {
-                send_json(&mut writer, &ControlResp::Done { crc32: 0, bytes: 0 })?;
+                send_done(&mut writer, 0, 0)?;
                 break;
             }
             ControlReq::TcpPingPong {
@@ -377,13 +600,10 @@ fn handle_client(
                     data.read_exact(buf)?;
                     data.write_all(buf)?;
                 }
-                let crc = crc32fast::hash(buf);
-                send_json(
+                send_done(
                     &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc,
-                        bytes: (size as u64) * ((warmup + iters) as u64),
-                    },
+                    crc32fast::hash(buf),
+                    (size as u64) * ((warmup + iters) as u64),
                 )?;
             }
             ControlReq::TcpUniRecv { size, iters } => {
@@ -400,13 +620,7 @@ fn handle_client(
                     last_crc = crc32fast::hash(buf);
                 }
                 data.write_all(&[1u8])?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: last_crc,
-                        bytes: (size as u64) * (iters as u64),
-                    },
-                )?;
+                send_done(&mut writer, last_crc, (size as u64) * (iters as u64))?;
             }
             ControlReq::TcpDuplex { size, iters } => {
                 if scratch.len() < size {
@@ -432,45 +646,22 @@ fn handle_client(
                     sender.join().expect("tcp duplex sender thread")?;
                     Ok((crc32fast::hash(&recv_buf), (size as u64) * (iters as u64)))
                 })?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc,
-                        bytes: total,
-                    },
-                )?;
+                send_done(&mut writer, crc, total)?;
             }
             ControlReq::RdmaPreparePattern { size, seed } => {
                 let r = rdma_state
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 ensure!(size <= r.mr.len(), "size exceeds server MR");
-                let mut tmp = vec![0u8; size];
-                fill_pattern(&mut tmp, seed);
-                r.mr.write_bytes(0, &tmp)?;
-                let crc = crc32fast::hash(&tmp);
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc,
-                        bytes: size as u64,
-                    },
-                )?;
+                let crc = write_pattern_mr(&r.mr, 0, size, seed)?;
+                send_done(&mut writer, crc, size as u64)?;
             }
             ControlReq::RdmaVerifyCrc { offset, size } => {
                 let r = rdma_state
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
-                let mut tmp = vec![0u8; size];
-                r.mr.read_bytes(offset, &mut tmp)?;
-                let crc = crc32fast::hash(&tmp);
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc,
-                        bytes: size as u64,
-                    },
-                )?;
+                let crc = read_crc_mr(&r.mr, offset, size)?;
+                send_done(&mut writer, crc, size as u64)?;
             }
             ControlReq::RdmaSendPingPong {
                 size,
@@ -489,15 +680,8 @@ fn handle_client(
                     r.qp.post_send(wr + 1, &r.mr, 0..size, 2)?;
                     poll_exact(&r.cq, wr + 1)?;
                 }
-                let mut tmp = vec![0u8; size];
-                r.mr.read_bytes(0, &mut tmp)?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc32fast::hash(&tmp),
-                        bytes: (size as u64) * ((warmup + iters) as u64),
-                    },
-                )?;
+                let crc = read_crc_mr(&r.mr, 0, size)?;
+                send_done(&mut writer, crc, (size as u64) * ((warmup + iters) as u64))?;
             }
             ControlReq::RdmaDuplexWrite {
                 size,
@@ -511,31 +695,35 @@ fn handle_client(
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 r.remote_rkey = peer_rkey;
                 ensure!(size * 2 <= r.mr.len(), "MR must hold send + recv halves");
-                let mut src = vec![0u8; size];
-                fill_pattern(&mut src, 0x3C);
-                r.mr.write_bytes(0, &src)?;
+                write_pattern_mr(&r.mr, 0, size, 0x3C)?;
                 send_json(&mut writer, &ControlResp::Ready)?;
                 // Wait for the initiator's starting counters before sending any payload.
                 ensure!(
                     matches!(recv_json(&mut reader)?, ControlReq::RdmaDuplexStart),
                     "expected RDMA duplex start"
                 );
-                let depth = inflight.max(1);
-                let mut posted = 0usize;
-                let mut completed = 0usize;
-                while completed < iters {
-                    while posted < iters && posted - completed < depth {
-                        let wr = 10_000 + posted as u64;
-                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
-                        posted += 1;
-                    }
-                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                    ensure!(
-                        wc.status == WcStatus::Success,
-                        "RDMA duplex server error: {wc:?}"
-                    );
-                    completed += 1;
-                }
+                drive_pipelined_cq(
+                    &r.cq,
+                    iters,
+                    inflight,
+                    |posted| {
+                        r.qp.post_rdma_write(
+                            10_000 + posted as u64,
+                            &r.mr,
+                            0..size,
+                            r.remote_rkey,
+                            size as u64,
+                        )?;
+                        Ok(())
+                    },
+                    |wc| {
+                        ensure!(
+                            wc.status == WcStatus::Success,
+                            "RDMA duplex server error: {wc:?}"
+                        );
+                        Ok(())
+                    },
+                )?;
                 ensure!(
                     matches!(recv_json(&mut reader)?, ControlReq::RdmaDuplexFinish),
                     "expected RDMA duplex finish"
@@ -545,15 +733,8 @@ fn handle_client(
                     send_json(&mut writer, &ControlResp::RdmaDuplexTransferred { bytes })?;
                     continue;
                 }
-                let mut dst = vec![0u8; size];
-                r.mr.read_bytes(size, &mut dst)?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc32fast::hash(&dst),
-                        bytes,
-                    },
-                )?;
+                let crc = read_crc_mr(&r.mr, size, size)?;
+                send_done(&mut writer, crc, bytes)?;
             }
             ControlReq::AllReduceTcp {
                 elems,
@@ -569,31 +750,19 @@ fn handle_client(
                 let (mut data, _) = data_listener.accept()?;
                 setup_tcp_stream(&data)?;
                 for _ in 0..(warmup + iters) {
-                    let mut tx = data.try_clone()?;
-                    std::thread::scope(|s| -> Result<()> {
-                        let t = s.spawn(|| -> Result<()> {
-                            tx.write_all(&send_bytes)?;
-                            Ok(())
-                        });
-                        data.read_exact(&mut recv_bytes)?;
-                        t.join().expect("allreduce tcp tx")?;
-                        Ok(())
-                    })?;
-                    for (i, chunk) in recv_bytes.as_chunks::<4>().0.iter().enumerate() {
-                        out_vals[i] = local_vals[i] + f32::from_le_bytes(*chunk);
-                    }
+                    tcp_allreduce_round(
+                        &mut data,
+                        &send_bytes,
+                        &mut recv_bytes,
+                        &local_vals,
+                        &mut out_vals,
+                    )?;
                 }
                 ensure!(
                     out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
                     "TCP AllReduce numerical mismatch"
                 );
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: 0,
-                        bytes: bytes as u64,
-                    },
-                )?;
+                send_done(&mut writer, 0, bytes as u64)?;
             }
             ControlReq::AllReduceRdma {
                 elems,
@@ -613,48 +782,20 @@ fn handle_client(
                 let mut out_vals = vec![0.0f32; elems];
                 send_json(&mut writer, &ControlResp::Ready)?;
                 for i in 0..(warmup + iters) {
-                    let base_wr = 50_000 + (i as u64) * 2;
-                    r.qp.post_recv(base_wr, &r.dummy_mr, 0..16, 0)?;
-                    r.qp.post_rdma_write_imm(
-                        base_wr + 1,
-                        &r.mr,
-                        0..bytes,
-                        r.remote_rkey,
-                        bytes as u64,
+                    rdma_allreduce_round(
+                        r,
+                        50_000 + (i as u64) * 2,
+                        bytes,
                         i as u64,
+                        &local_vals,
+                        &mut out_vals,
                     )?;
-                    let mut got_send = false;
-                    let mut got_recv = false;
-                    while !(got_send && got_recv) {
-                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                        ensure!(
-                            wc.status == WcStatus::Success,
-                            "RDMA AllReduce error: {wc:?}"
-                        );
-                        match wc.opcode {
-                            WcOpcode::RdmaWrite => got_send = true,
-                            WcOpcode::RecvRdmaWithImm => got_recv = true,
-                            other => anyhow::bail!("unexpected opcode {other:?}"),
-                        }
-                    }
-                    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
-                    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
-                    // has been written to the shared MR before this read; range checked above.
-                    let recv_slice =
-                        unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
-                    sum_f32_le_slice(&local_vals, recv_slice, &mut out_vals);
                 }
                 ensure!(
                     out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
                     "RDMA AllReduce numerical mismatch"
                 );
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: 0,
-                        bytes: bytes as u64,
-                    },
-                )?;
+                send_done(&mut writer, 0, bytes as u64)?;
             }
             ControlReq::RdmaSendUni {
                 size,
@@ -700,19 +841,11 @@ fn handle_client(
                 }
                 let crc32 = if verify && iters > 0 {
                     let last_off = ((iters - 1) % slots) * size;
-                    let mut tmp = vec![0u8; size];
-                    r.mr.read_bytes(last_off, &mut tmp)?;
-                    crc32fast::hash(&tmp)
+                    read_crc_mr(&r.mr, last_off, size)?
                 } else {
                     0
                 };
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32,
-                        bytes: (size as u64) * (iters as u64),
-                    },
-                )?;
+                send_done(&mut writer, crc32, (size as u64) * (iters as u64))?;
             }
             ControlReq::RdmaMixed {
                 bulk_size,
@@ -744,15 +877,8 @@ fn handle_client(
                     lat_qp.post_send(wr + 1, &r.mr, lat_off..(lat_off + lat_size), 2)?;
                     poll_exact(&lat_cq, wr + 1)?;
                 }
-                let mut tmp = vec![0u8; bulk_size];
-                r.mr.read_bytes(0, &mut tmp)?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc32fast::hash(&tmp),
-                        bytes: bulk_size as u64,
-                    },
-                )?;
+                let crc = read_crc_mr(&r.mr, 0, bulk_size)?;
+                send_done(&mut writer, crc, bulk_size as u64)?;
             }
             ControlReq::RdmaIdleWake { size, iters, .. } => {
                 let r = rdma_state
@@ -776,15 +902,8 @@ fn handle_client(
                     r.qp.post_send(wr + 1, &r.mr, 0..size, 2)?;
                     poll_exact(&r.cq, wr + 1)?;
                 }
-                let mut tmp = vec![0u8; size];
-                r.mr.read_bytes(0, &mut tmp)?;
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: crc32fast::hash(&tmp),
-                        bytes: (size as u64) * (iters as u64),
-                    },
-                )?;
+                let crc = read_crc_mr(&r.mr, 0, size)?;
+                send_done(&mut writer, crc, (size as u64) * (iters as u64))?;
             }
             ControlReq::RdmaVerify {
                 max_size,
@@ -840,9 +959,7 @@ fn handle_client(
                 }
 
                 // Verify payload written by last immediate write and echo back imm response.
-                let mut imm_buf = vec![0u8; imm_sz];
-                r.mr.read_bytes(0, &mut imm_buf)?;
-                let imm_crc = crc32fast::hash(&imm_buf);
+                let imm_crc = read_crc_mr(&r.mr, 0, imm_sz)?;
                 r.qp.post_rdma_write_imm(
                     121_100,
                     &r.mr,
@@ -854,13 +971,7 @@ fn handle_client(
                 poll_exact(&r.cq, 121_100)?;
                 total_bytes += (imm_sz as u64) * (VERIFY_IMM_SEQ.len() as u64);
 
-                send_json(
-                    &mut writer,
-                    &ControlResp::Done {
-                        crc32: imm_crc,
-                        bytes: total_bytes,
-                    },
-                )?;
+                send_done(&mut writer, imm_crc, total_bytes)?;
             }
             ControlReq::Hello { .. } => {
                 send_json(
@@ -897,85 +1008,1038 @@ struct ClientOpts<'a> {
     json_out: Option<&'a PathBuf>,
 }
 
+struct ClientSession<'a> {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+    data_addr: String,
+    rdma: Option<RdmaPeer>,
+    want_tcp: bool,
+    report: BenchReport,
+    opts: &'a ClientOpts<'a>,
+}
+
+impl ClientSession<'_> {
+    fn req_ready(&mut self, req: &ControlReq) -> Result<()> {
+        send_json(&mut self.writer, req)?;
+        ensure!(matches!(recv_json(&mut self.reader)?, ControlResp::Ready));
+        Ok(())
+    }
+
+    fn recv_done(&mut self) -> Result<(u32, u64)> {
+        match recv_json(&mut self.reader)? {
+            ControlResp::Done { crc32, bytes } => Ok((crc32, bytes)),
+            other => anyhow::bail!("expected Done, got {other:?}"),
+        }
+    }
+
+    fn req_done(&mut self, req: &ControlReq) -> Result<(u32, u64)> {
+        send_json(&mut self.writer, req)?;
+        self.recv_done()
+    }
+
+    fn connect_data(&self) -> Result<TcpStream> {
+        let stream = TcpStream::connect(&self.data_addr)?;
+        setup_tcp_stream(&stream)?;
+        Ok(stream)
+    }
+
+    fn rdma(&self) -> Result<&RdmaPeer> {
+        self.rdma
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))
+    }
+
+    fn run_latency_suite(&mut self) -> Result<()> {
+        let warmup = self.opts.warmup;
+        let lat_iters = self.opts.lat_iters;
+        for &size in self.opts.lat_sizes {
+            if self.want_tcp {
+                self.req_ready(&ControlReq::TcpPingPong {
+                    size,
+                    warmup,
+                    iters: lat_iters,
+                })?;
+                let mut data = self.connect_data()?;
+                let mut tx = vec![0u8; size];
+                fill_pattern(&mut tx, 0x11);
+                let mut rx = vec![0u8; size];
+                let mut samples = Vec::with_capacity(lat_iters);
+                for i in 0..(warmup + lat_iters) {
+                    let t0 = Instant::now();
+                    data.write_all(&tx)?;
+                    data.read_exact(&mut rx)?;
+                    let half_us = t0.elapsed().as_secs_f64() * 1e6 / 2.0;
+                    if i >= warmup {
+                        samples.push(half_us);
+                    }
+                }
+                ensure!(rx == tx, "TCP ping-pong payload mismatch");
+                let _ = self.recv_done()?;
+                self.report.latency.push(LatencyResult::from_samples(
+                    "ethernet",
+                    "tcp_pingpong",
+                    size,
+                    lat_iters,
+                    &mut samples,
+                    (0, 0),
+                ));
+            }
+
+            if self.rdma.is_some() {
+                // One-sided RDMA_WRITE latency (full hardware completion RTT, zero server involvement)
+                let expected_crc = {
+                    let r = self.rdma()?;
+                    write_pattern_mr(&r.mr, 0, size, 0x22)?
+                };
+                let (mut samples, delta) = {
+                    let r = self.rdma()?;
+                    let start = rdma_counters(r)?;
+                    let mut samples = Vec::with_capacity(lat_iters);
+                    for i in 0..(warmup + lat_iters) {
+                        let wr = 1000 + i as u64;
+                        let t0 = Instant::now();
+                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
+                        poll_exact(&r.cq, wr)?;
+                        if i >= warmup {
+                            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                    (samples, rdma_delta(r, start)?)
+                };
+                let (crc32, _) = self.req_done(&ControlReq::RdmaVerifyCrc { offset: 0, size })?;
+                ensure!(crc32 == expected_crc, "RDMA_WRITE CRC mismatch");
+                self.report.latency.push(LatencyResult::from_samples(
+                    "usb4-rdma",
+                    "rdma_write",
+                    size,
+                    lat_iters,
+                    &mut samples,
+                    delta,
+                ));
+
+                // One-sided RDMA_READ latency (zero server involvement)
+                let (expected_read_crc, _) =
+                    self.req_done(&ControlReq::RdmaPreparePattern { size, seed: 0x44 })?;
+                let (mut samples, delta) = {
+                    let r = self.rdma()?;
+                    let start = rdma_counters(r)?;
+                    let mut samples = Vec::with_capacity(lat_iters);
+                    for i in 0..(warmup + lat_iters) {
+                        let wr = 2000 + i as u64;
+                        let t0 = Instant::now();
+                        r.qp.post_rdma_read(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
+                        poll_exact(&r.cq, wr)?;
+                        if i >= warmup {
+                            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                    let delta = rdma_delta(r, start)?;
+                    ensure!(
+                        read_crc_mr(&r.mr, 0, size)? == expected_read_crc,
+                        "RDMA_READ CRC mismatch"
+                    );
+                    (samples, delta)
+                };
+                self.report.latency.push(LatencyResult::from_samples(
+                    "usb4-rdma",
+                    "rdma_read",
+                    size,
+                    lat_iters,
+                    &mut samples,
+                    delta,
+                ));
+
+                // Two-sided SEND/RECV ping-pong (half-RTT)
+                self.req_ready(&ControlReq::RdmaSendPingPong {
+                    size,
+                    warmup,
+                    iters: lat_iters,
+                })?;
+                let (mut samples, delta) = {
+                    let r = self.rdma()?;
+                    let start = rdma_counters(r)?;
+                    let mut samples = Vec::with_capacity(lat_iters);
+                    for i in 0..(warmup + lat_iters) {
+                        let wr = 3000 + (i as u64) * 2;
+                        let t0 = Instant::now();
+                        r.qp.post_send(wr, &r.mr, 0..size, 1)?;
+                        poll_exact(&r.cq, wr)?;
+                        r.qp.post_recv(wr + 1, &r.mr, 0..size, 2)?;
+                        poll_exact(&r.cq, wr + 1)?;
+                        if i >= warmup {
+                            samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
+                        }
+                    }
+                    (samples, rdma_delta(r, start)?)
+                };
+                let _ = self.recv_done()?;
+                self.report.latency.push(LatencyResult::from_samples(
+                    "usb4-rdma",
+                    "rdma_send_recv",
+                    size,
+                    lat_iters,
+                    &mut samples,
+                    delta,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_bandwidth_suite(&mut self) -> Result<()> {
+        let bw_total_bytes = self.opts.bw_total_bytes;
+        let inflight = self.opts.inflight;
+        for &size in self.opts.bw_sizes {
+            let iters = (bw_total_bytes / (size as u64)).clamp(4, 2048) as usize;
+            let total_bytes = (size as u64) * (iters as u64);
+
+            if self.want_tcp {
+                // Unidirectional TCP
+                self.req_ready(&ControlReq::TcpUniRecv { size, iters })?;
+                let mut data = self.connect_data()?;
+                let mut buf = vec![0u8; size];
+                fill_pattern(&mut buf, 0x77);
+                let expected_crc = crc32fast::hash(&buf);
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    data.write_all(&buf)?;
+                }
+                let mut ack = [0u8; 1];
+                data.read_exact(&mut ack)?;
+                let elapsed = t0.elapsed().as_secs_f64();
+                let (verified_crc32, _) = self.recv_done()?;
+                ensure!(verified_crc32 == expected_crc, "TCP uni CRC mismatch");
+                self.report.bandwidth.push(BandwidthResult::from_transfer(
+                    "ethernet",
+                    "tcp_uni",
+                    size,
+                    iters,
+                    total_bytes,
+                    elapsed,
+                    verified_crc32,
+                    None,
+                    None,
+                    (0, 0),
+                ));
+
+                // Full-duplex TCP
+                self.req_ready(&ControlReq::TcpDuplex { size, iters })?;
+                let mut rx = self.connect_data()?;
+                let mut tx = rx.try_clone()?;
+                let mut recv_buf = vec![0u8; size];
+                let t0 = Instant::now();
+                std::thread::scope(|s| -> Result<()> {
+                    let sender = s.spawn(move || -> Result<()> {
+                        for _ in 0..iters {
+                            tx.write_all(&buf)?;
+                        }
+                        Ok(())
+                    });
+                    for _ in 0..iters {
+                        rx.read_exact(&mut recv_buf)?;
+                    }
+                    sender.join().expect("tcp duplex sender")?;
+                    Ok(())
+                })?;
+                let elapsed = t0.elapsed().as_secs_f64();
+                let _ = self.recv_done()?;
+                self.report.bandwidth.push(BandwidthResult::from_transfer(
+                    "ethernet",
+                    "tcp_duplex",
+                    size,
+                    iters,
+                    total_bytes * 2,
+                    elapsed,
+                    crc32fast::hash(&recv_buf),
+                    None,
+                    None,
+                    (0, 0),
+                ));
+            }
+
+            if self.rdma.is_some() {
+                let depth = inflight.max(1);
+                // Unidirectional one-sided RDMA_WRITE
+                let (expected_crc, elapsed, delta) = {
+                    let r = self.rdma()?;
+                    let expected_crc = write_pattern_mr(&r.mr, 0, size, 0x88)?;
+                    let start = rdma_counters(r)?;
+                    let t0 = Instant::now();
+                    drive_pipelined_cq(
+                        &r.cq,
+                        iters,
+                        depth,
+                        |posted| {
+                            r.qp.post_rdma_write(
+                                4000 + posted as u64,
+                                &r.mr,
+                                0..size,
+                                r.remote_rkey,
+                                0,
+                            )?;
+                            Ok(())
+                        },
+                        |wc| {
+                            ensure!(wc.status == WcStatus::Success, "RDMA_WRITE error: {wc:?}");
+                            Ok(())
+                        },
+                    )?;
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    (expected_crc, elapsed, rdma_delta(r, start)?)
+                };
+                let (verified_crc32, _) =
+                    self.req_done(&ControlReq::RdmaVerifyCrc { offset: 0, size })?;
+                ensure!(verified_crc32 == expected_crc, "RDMA_WRITE bw CRC mismatch");
+                ensure!(
+                    delta.0 >= total_bytes,
+                    "USB4 RDMA tx_payload_bytes did not account for transfer: delta={} expected>={}",
+                    delta.0,
+                    total_bytes
+                );
+                self.report.bandwidth.push(BandwidthResult::from_transfer(
+                    "usb4-rdma",
+                    "rdma_write_uni",
+                    size,
+                    iters,
+                    total_bytes,
+                    elapsed,
+                    verified_crc32,
+                    None,
+                    Some(inflight),
+                    delta,
+                ));
+
+                // Unidirectional one-sided RDMA_READ
+                let (elapsed, verified_crc32, delta) = {
+                    let r = self.rdma()?;
+                    let read_slots = depth.min(r.mr.len() / size.max(1)).max(1);
+                    let start = rdma_counters(r)?;
+                    let t0 = Instant::now();
+                    drive_pipelined_cq(
+                        &r.cq,
+                        iters,
+                        depth,
+                        |posted| {
+                            let off = (posted % read_slots) * size;
+                            r.qp.post_rdma_read(
+                                5000 + posted as u64,
+                                &r.mr,
+                                off..(off + size),
+                                r.remote_rkey,
+                                0,
+                            )?;
+                            Ok(())
+                        },
+                        |wc| {
+                            ensure!(wc.status == WcStatus::Success, "RDMA_READ error: {wc:?}");
+                            Ok(())
+                        },
+                    )?;
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    let delta = rdma_delta(r, start)?;
+                    let verified_crc32 = read_crc_mr(&r.mr, 0, size)?;
+                    ensure!(verified_crc32 == expected_crc, "RDMA_READ bw CRC mismatch");
+                    ensure!(
+                        delta.1 >= total_bytes,
+                        "USB4 RDMA rx_payload_bytes did not account for transfer"
+                    );
+                    (elapsed, verified_crc32, delta)
+                };
+                self.report.bandwidth.push(BandwidthResult::from_transfer(
+                    "usb4-rdma",
+                    "rdma_read_uni",
+                    size,
+                    iters,
+                    total_bytes,
+                    elapsed,
+                    verified_crc32,
+                    None,
+                    Some(inflight),
+                    delta,
+                ));
+
+                // Simultaneous full-duplex RDMA_WRITE (both nodes write to peer's upper half)
+                let (mr_len, mr_rkey) = {
+                    let r = self.rdma()?;
+                    (r.mr.len(), r.mr.rkey())
+                };
+                if size * 2 <= mr_len {
+                    self.req_ready(&ControlReq::RdmaDuplexWrite {
+                        size,
+                        iters,
+                        peer_rkey: mr_rkey,
+                        report_transfer_completion: true,
+                        inflight: depth,
+                    })?;
+                    let start = rdma_counters(self.rdma()?)?;
+                    let t0 = Instant::now();
+                    send_json(&mut self.writer, &ControlReq::RdmaDuplexStart)?;
+                    {
+                        let r = self.rdma()?;
+                        drive_pipelined_cq(
+                            &r.cq,
+                            iters,
+                            depth,
+                            |posted| {
+                                r.qp.post_rdma_write(
+                                    6000 + posted as u64,
+                                    &r.mr,
+                                    0..size,
+                                    r.remote_rkey,
+                                    size as u64,
+                                )?;
+                                Ok(())
+                            },
+                            |wc| {
+                                ensure!(
+                                    wc.status == WcStatus::Success,
+                                    "RDMA duplex error: {wc:?}"
+                                );
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    send_json(&mut self.writer, &ControlReq::RdmaDuplexFinish)?;
+                    let completion: ControlResp = recv_json(&mut self.reader)?;
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    let delta = rdma_delta(self.rdma()?, start)?;
+                    let (server_crc, server_bytes, duplex_timing) = match completion {
+                        ControlResp::RdmaDuplexTransferred { bytes } => {
+                            let (crc32, done_bytes) =
+                                self.req_done(&ControlReq::RdmaVerifyCrc { offset: size, size })?;
+                            ensure!(
+                                done_bytes == size as u64,
+                                "unexpected duplex CRC byte count: {done_bytes}"
+                            );
+                            (crc32, bytes, DuplexTiming::TransferCompletion)
+                        }
+                        ControlResp::Done { crc32, bytes } => {
+                            (crc32, bytes, DuplexTiming::TransferAndRemoteCrc)
+                        }
+                        other => anyhow::bail!("expected duplex completion, got {other:?}"),
+                    };
+                    ensure!(
+                        server_crc == expected_crc,
+                        "RDMA duplex responder CRC mismatch"
+                    );
+                    let mut check = vec![0u8; size];
+                    fill_pattern(&mut check, 0x3C);
+                    let expected_peer_crc = crc32fast::hash(&check);
+                    ensure!(
+                        read_crc_mr(&self.rdma()?.mr, size, size)? == expected_peer_crc,
+                        "RDMA duplex initiator CRC mismatch"
+                    );
+                    ensure!(
+                        server_bytes == total_bytes
+                            && delta.0 == total_bytes
+                            && delta.1 == total_bytes,
+                        "RDMA duplex byte mismatch: responder={server_bytes} tx={} rx={} expected={total_bytes}",
+                        delta.0,
+                        delta.1,
+                    );
+                    self.report.bandwidth.push(BandwidthResult::from_transfer(
+                        "usb4-rdma",
+                        "rdma_duplex",
+                        size,
+                        iters,
+                        total_bytes * 2,
+                        elapsed,
+                        server_crc,
+                        Some(duplex_timing),
+                        Some(inflight),
+                        delta,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_allreduce_suite(&mut self) -> Result<()> {
+        let ar_iters = 20usize;
+        let ar_warmup = 4usize;
+        for &elems in self.opts.allreduce_elems {
+            let bytes = elems * 4;
+            let local_vals = vec![1.0f32; elems];
+            let send_bytes: Vec<u8> = local_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut recv_bytes = vec![0u8; bytes];
+            let mut out_vals = vec![0.0f32; elems];
+
+            if self.want_tcp {
+                self.req_ready(&ControlReq::AllReduceTcp {
+                    elems,
+                    warmup: ar_warmup,
+                    iters: ar_iters,
+                })?;
+                let mut data = self.connect_data()?;
+                let mut samples = Vec::with_capacity(ar_iters);
+                for i in 0..(ar_warmup + ar_iters) {
+                    let t0 = Instant::now();
+                    tcp_allreduce_round(
+                        &mut data,
+                        &send_bytes,
+                        &mut recv_bytes,
+                        &local_vals,
+                        &mut out_vals,
+                    )?;
+                    if i >= ar_warmup {
+                        samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                    }
+                }
+                ensure!(
+                    out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
+                    "TCP AllReduce client mismatch"
+                );
+                let _ = self.recv_done()?;
+                self.report.allreduce.push(AllReduceResult::from_samples(
+                    "ethernet",
+                    elems,
+                    bytes,
+                    ar_iters,
+                    &mut samples,
+                    (0, 0),
+                ));
+            }
+
+            if self.rdma.is_some() {
+                let peer_rkey = {
+                    let r = self.rdma()?;
+                    r.mr.write_bytes(0, &send_bytes)?;
+                    r.mr.rkey()
+                };
+                self.req_ready(&ControlReq::AllReduceRdma {
+                    elems,
+                    warmup: ar_warmup,
+                    iters: ar_iters,
+                    peer_rkey,
+                })?;
+                let (mut samples, delta) = {
+                    let r = self.rdma()?;
+                    let start = rdma_counters(r)?;
+                    let mut samples = Vec::with_capacity(ar_iters);
+                    for i in 0..(ar_warmup + ar_iters) {
+                        let t0 = Instant::now();
+                        rdma_allreduce_round(
+                            r,
+                            60_000 + (i as u64) * 2,
+                            bytes,
+                            i as u64,
+                            &local_vals,
+                            &mut out_vals,
+                        )?;
+                        if i >= ar_warmup {
+                            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                    ensure!(
+                        out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
+                        "RDMA AllReduce client mismatch"
+                    );
+                    (samples, rdma_delta(r, start)?)
+                };
+                let _ = self.recv_done()?;
+                self.report.allreduce.push(AllReduceResult::from_samples(
+                    "usb4-rdma",
+                    elems,
+                    bytes,
+                    ar_iters,
+                    &mut samples,
+                    delta,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_send_bw_suite(&mut self) -> Result<()> {
+        let bw_total_bytes = self.opts.bw_total_bytes;
+        let inflight = self.opts.inflight;
+        for &size in self.opts.bw_sizes {
+            let expected_crc = {
+                let r = self.rdma()?;
+                ensure!(
+                    size <= r.mr.len().min(r.remote_mr_len),
+                    "send-bw size {size} exceeds MR bounds"
+                );
+                write_pattern_mr(&r.mr, 0, size, 0x93)?
+            };
+            let iters = (bw_total_bytes / (size as u64)).clamp(4, 2048) as usize;
+            let total_bytes = (size as u64) * (iters as u64);
+            self.req_ready(&ControlReq::RdmaSendUni {
+                size,
+                iters,
+                verify: true,
+            })?;
+            let depth = inflight.min(16).min(iters.max(1));
+            let (elapsed, delta) = {
+                let r = self.rdma()?;
+                let start = rdma_counters(r)?;
+                let t0 = Instant::now();
+                drive_pipelined_cq(
+                    &r.cq,
+                    iters,
+                    depth,
+                    |posted| {
+                        r.qp.post_send(85_000 + posted as u64, &r.mr, 0..size, posted as u64 + 1)?;
+                        Ok(())
+                    },
+                    |wc| {
+                        ensure!(
+                            wc.status == WcStatus::Success
+                                && wc.opcode == WcOpcode::Send
+                                && wc.wr_id >= 85_000
+                                && wc.wr_id < 85_000 + iters as u64,
+                            "unexpected send-bw completion: {wc:?}"
+                        );
+                        Ok(())
+                    },
+                )?;
+                (t0.elapsed().as_secs_f64(), rdma_delta(r, start)?)
+            };
+            let (verified_crc32, bytes) = self.recv_done()?;
+            ensure!(
+                bytes == total_bytes,
+                "RDMA send-bw byte mismatch: server={bytes} expected={total_bytes}"
+            );
+            ensure!(verified_crc32 == expected_crc, "RDMA_SEND bw CRC mismatch");
+            self.report.bandwidth.push(BandwidthResult::from_transfer(
+                "usb4-rdma",
+                "rdma_send_uni",
+                size,
+                iters,
+                total_bytes,
+                elapsed,
+                verified_crc32,
+                None,
+                Some(depth),
+                delta,
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_mixed_suite(&mut self) -> Result<()> {
+        let mixed_bulk_size = self.opts.mixed_bulk_size;
+        let warmup = self.opts.warmup;
+        let lat_iters = self.opts.lat_iters;
+        let inflight = self.opts.inflight;
+        for &lat_size in self.opts.mixed_lat_sizes {
+            let (expected_bulk_crc, peer_rkey) = {
+                let r = self.rdma()?;
+                ensure!(
+                    mixed_bulk_size + lat_size <= r.mr.len().min(r.remote_mr_len),
+                    "mixed bulk+lat size ({}+{}) exceeds MR",
+                    mixed_bulk_size,
+                    lat_size
+                );
+                let expected_bulk_crc = write_pattern_mr(&r.mr, 0, mixed_bulk_size, 0x6D)?;
+                write_pattern_mr(&r.mr, mixed_bulk_size, lat_size, 0x22)?;
+                (expected_bulk_crc, r.mr.rkey())
+            };
+
+            let min_bulk_iters = 8usize;
+            let total_lat_iters = warmup + lat_iters;
+            self.req_ready(&ControlReq::RdmaMixed {
+                bulk_size: mixed_bulk_size,
+                bulk_iters: min_bulk_iters,
+                lat_size,
+                lat_iters: total_lat_iters,
+                peer_rkey,
+            })?;
+
+            let ((bulk_done, bulk_secs), mut samples, delta) = {
+                let r = self.rdma()?;
+                let server_handle = r
+                    .server_handle
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing server handle"))?;
+                let lat_cq = r.ctx.create_cq()?;
+                let lat_qp = r.pd.connect(server_handle, &lat_cq, &lat_cq)?;
+                let start = rdma_counters(r)?;
+                let stop_bulk = AtomicBool::new(false);
+                let bulk_started = AtomicBool::new(false);
+                let bulk_depth = inflight.clamp(1, 32);
+                let lat_off = mixed_bulk_size;
+
+                let ((bulk_done, bulk_secs), samples) = std::thread::scope(|s| -> Result<_> {
+                    let bulk_handle = s.spawn(|| -> Result<(usize, f64)> {
+                        let bt0 = Instant::now();
+                        let mut next_post = 0usize;
+                        let mut completed = 0usize;
+                        while !stop_bulk.load(Ordering::Acquire) || completed < min_bulk_iters {
+                            while (!stop_bulk.load(Ordering::Acquire) || next_post < min_bulk_iters)
+                                && (next_post - completed) < bulk_depth
+                            {
+                                let wr = 105_000 + next_post as u64;
+                                r.qp.post_rdma_write(
+                                    wr,
+                                    &r.mr,
+                                    0..mixed_bulk_size,
+                                    r.remote_rkey,
+                                    0,
+                                )?;
+                                bulk_started.store(true, Ordering::Release);
+                                next_post += 1;
+                            }
+                            if completed == next_post {
+                                break;
+                            }
+                            let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                            ensure!(
+                                wc.status == WcStatus::Success && wc.opcode == WcOpcode::RdmaWrite,
+                                "mixed bulk RDMA_WRITE failed: {wc:?}"
+                            );
+                            completed += 1;
+                        }
+                        Ok((completed, bt0.elapsed().as_secs_f64()))
+                    });
+
+                    let lat_res = (|| -> Result<Vec<f64>> {
+                        while !bulk_started.load(Ordering::Acquire) {
+                            if bulk_handle.is_finished() {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        let mut samples = Vec::with_capacity(lat_iters);
+                        for i in 0..total_lat_iters {
+                            let wr = 108_000 + (i as u64) * 2;
+                            lat_qp.post_recv(wr, &r.mr, lat_off..(lat_off + lat_size), 2)?;
+                            let t0 = Instant::now();
+                            lat_qp.post_send(wr + 1, &r.mr, lat_off..(lat_off + lat_size), 1)?;
+                            poll_send_recv(&lat_cq, wr + 1, wr, false, "mixed latency")?;
+                            if i >= warmup {
+                                samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
+                            }
+                        }
+                        Ok(samples)
+                    })();
+
+                    stop_bulk.store(true, Ordering::Release);
+                    let bulk_res = bulk_handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("mixed bulk thread panicked"))??;
+                    Ok((bulk_res, lat_res?))
+                })?;
+                ((bulk_done, bulk_secs), samples, rdma_delta(r, start)?)
+            };
+
+            let (crc32, _) = self.recv_done()?;
+            ensure!(crc32 == expected_bulk_crc, "mixed bulk CRC mismatch");
+            let (_, lat_p50_us, _, lat_p99_us, _) = summarize_latency(&mut samples);
+            let lat_max_us = samples.iter().copied().fold(0.0f64, f64::max);
+            let bulk_total_bytes = (bulk_done as u64) * (mixed_bulk_size as u64);
+            self.report.mixed.push(MixedResult {
+                transport: "usb4-rdma".into(),
+                bulk_size_bytes: mixed_bulk_size,
+                bulk_iters: bulk_done,
+                bulk_total_bytes,
+                bulk_gbytes_per_sec: (bulk_total_bytes as f64) / bulk_secs.max(1e-9) / 1e9,
+                lat_size_bytes: lat_size,
+                lat_iters,
+                lat_p50_us,
+                lat_p99_us,
+                lat_max_us,
+                rdma_tx_bytes_delta: delta.0,
+                rdma_rx_bytes_delta: delta.1,
+            });
+        }
+        Ok(())
+    }
+
+    fn run_idle_wake_suite(&mut self) -> Result<()> {
+        let idle_ms = self.opts.idle_ms;
+        let idle_dur = Duration::from_millis(idle_ms);
+        let warmup = self.opts.warmup;
+        let idle_iters = self.opts.lat_iters.clamp(1, 50);
+        for &size in self.opts.lat_sizes {
+            let expected_crc = {
+                let r = self.rdma()?;
+                ensure!(
+                    size <= r.mr.len().min(r.remote_mr_len),
+                    "idle-wake size {size} exceeds MR"
+                );
+                write_pattern_mr(&r.mr, 0, size, 0x4E)?
+            };
+            self.req_ready(&ControlReq::RdmaIdleWake {
+                size,
+                idle_ms,
+                iters: warmup + idle_iters,
+            })?;
+            let (mut samples, delta) = {
+                let r = self.rdma()?;
+                let start = rdma_counters(r)?;
+                let mut samples = Vec::with_capacity(idle_iters);
+                for i in 0..(warmup + idle_iters) {
+                    std::thread::sleep(idle_dur);
+                    let wr = 115_000 + (i as u64) * 2;
+                    r.qp.post_recv(wr, &r.mr, 0..size, 2)?;
+                    let t0 = Instant::now();
+                    r.qp.post_send(wr + 1, &r.mr, 0..size, 1)?;
+                    poll_send_recv(&r.cq, wr + 1, wr, true, "idle-wake")?;
+                    if i >= warmup {
+                        samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
+                    }
+                }
+                (samples, rdma_delta(r, start)?)
+            };
+            let (crc32, _) = self.recv_done()?;
+            ensure!(crc32 == expected_crc, "idle-wake payload CRC mismatch");
+            let (min_us, p50_us, _, p99_us, mean_us) = summarize_latency(&mut samples);
+            self.report.idle_wake.push(IdleWakeResult {
+                transport: "usb4-rdma".into(),
+                size_bytes: size,
+                idle_ms,
+                iters: idle_iters,
+                min_us,
+                p50_us,
+                p99_us,
+                mean_us,
+                rdma_tx_bytes_delta: delta.0,
+                rdma_rx_bytes_delta: delta.1,
+            });
+        }
+        Ok(())
+    }
+
+    fn run_verify_suite(&mut self) -> Result<()> {
+        let (cap, peer_rkey) = {
+            let r = self.rdma()?;
+            (r.mr.len().min(r.remote_mr_len) / 2, r.mr.rkey())
+        };
+        let sizes: Vec<usize> = VERIFY_BOUNDARY_SIZES
+            .iter()
+            .copied()
+            .filter(|&s| s <= cap)
+            .collect();
+        ensure!(!sizes.is_empty(), "MR too small for verify boundaries");
+
+        self.req_ready(&ControlReq::RdmaVerify {
+            max_size: cap,
+            peer_rkey,
+        })?;
+
+        // Phase 1: boundary Send/Recv echo and CRC verification.
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let r = self.rdma()?;
+            let start = rdma_counters(r)?;
+            let expected_crc = write_pattern_mr(&r.mr, 0, sz, 0xA0u8.wrapping_add(idx as u8))?;
+            let base = 125_000 + (idx as u64) * 2;
+            r.qp.post_recv(base + 1, &r.mr, cap..(cap + sz), 0x200 + idx as u64)?;
+            r.qp.post_send(base, &r.mr, 0..sz, 0x100 + idx as u64)?;
+            let wc = poll_send_recv(&r.cq, base, base + 1, false, "verify Phase 1")?;
+            ensure!(
+                wc.byte_len == sz as u64 && wc.tag_or_imm == 0x200 + idx as u64,
+                "verify echo metadata mismatch for size={sz}: {wc:?}"
+            );
+            let got_crc = read_crc_mr(&r.mr, cap, sz)?;
+            ensure!(
+                got_crc == expected_crc,
+                "verify boundary CRC mismatch at size={sz}: got={got_crc:#x} expected={expected_crc:#x}"
+            );
+            let delta = rdma_delta(r, start)?;
+            self.report.verify.push(VerifyResult {
+                check: format!("send_recv_{sz}"),
+                size_bytes: sz,
+                passed: true,
+                crc32: got_crc,
+                detail: "send/recv echo tag + crc32 match".into(),
+                rdma_tx_bytes_delta: delta.0,
+                rdma_rx_bytes_delta: delta.1,
+            });
+        }
+
+        // Wait for server's Phase 3 pre-posted receive barrier before Phase 2.
+        {
+            let r = self.rdma()?;
+            r.qp.post_recv(125_999, &r.dummy_mr, 0..16, 0x300)?;
+            let wc_barrier = poll_exact(&r.cq, 125_999)?;
+            ensure!(
+                wc_barrier.opcode == WcOpcode::Recv && wc_barrier.tag_or_imm == 0x300,
+                "unexpected Phase 3 barrier wc: {wc_barrier:?}"
+            );
+        }
+
+        // Phase 2: unaligned local/remote offset RDMA_WRITE -> RDMA_READ roundtrip.
+        let unaligned_sz = sizes
+            .iter()
+            .copied()
+            .filter(|&s| s + 64 <= cap)
+            .max()
+            .unwrap_or(1);
+        let remote_unaligned_off = cap + 37;
+        let unaligned_crc = {
+            let r = self.rdma()?;
+            let start = rdma_counters(r)?;
+            let unaligned_crc = write_pattern_mr(&r.mr, 13, unaligned_sz, 0x5A)?;
+            r.qp.post_rdma_write(
+                126_000,
+                &r.mr,
+                13..(13 + unaligned_sz),
+                r.remote_rkey,
+                remote_unaligned_off as u64,
+            )?;
+            poll_exact(&r.cq, 126_000)?;
+            r.qp.post_rdma_read(
+                126_001,
+                &r.mr,
+                (cap + 19)..(cap + 19 + unaligned_sz),
+                r.remote_rkey,
+                remote_unaligned_off as u64,
+            )?;
+            poll_exact(&r.cq, 126_001)?;
+            let readback_crc = read_crc_mr(&r.mr, cap + 19, unaligned_sz)?;
+            ensure!(
+                readback_crc == unaligned_crc,
+                "verify unaligned write/read CRC mismatch"
+            );
+            let delta = rdma_delta(r, start)?;
+            self.report.verify.push(VerifyResult {
+                check: "write_read_unaligned".into(),
+                size_bytes: unaligned_sz,
+                passed: true,
+                crc32: readback_crc,
+                detail: format!(
+                    "src_off=13 remote_off={remote_unaligned_off} dst_off={} crc32 match",
+                    cap + 19
+                ),
+                rdma_tx_bytes_delta: delta.0,
+                rdma_rx_bytes_delta: delta.1,
+            });
+            unaligned_crc
+        };
+
+        // Phase 3: send 3 ordered RDMA_WRITE_WITH_IMM ops and verify echo.
+        let imm_sz = 4096usize.min(cap);
+        let (start, imm_crc) = {
+            let r = self.rdma()?;
+            r.qp.post_recv(126_200, &r.dummy_mr, 0..16, 0)?;
+            let start = rdma_counters(r)?;
+            let mut imm_crc = 0u32;
+            let mut wc_imm = None;
+            for (idx, &imm) in VERIFY_IMM_SEQ.iter().enumerate() {
+                imm_crc = write_pattern_mr(&r.mr, 0, imm_sz, 0xE0u8.wrapping_add(idx as u8))?;
+                let send_wr_id = 126_100 + idx as u64;
+                r.qp.post_rdma_write_imm(send_wr_id, &r.mr, 0..imm_sz, r.remote_rkey, 0, imm)?;
+                if idx + 1 == VERIFY_IMM_SEQ.len() {
+                    // On a shared send/recv CQ, the server's immediate echo (126_200)
+                    // can arrive before the final write ACK (126_102).
+                    let mut got_send = false;
+                    for _ in 0..2 {
+                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
+                        ensure!(
+                            wc.status == WcStatus::Success,
+                            "RDMA work completion failed: wr_id={} status={:?} opcode={:?}",
+                            wc.wr_id,
+                            wc.status,
+                            wc.opcode
+                        );
+                        if wc.wr_id == send_wr_id && !got_send {
+                            got_send = true;
+                        } else if wc.wr_id == 126_200 && wc_imm.is_none() {
+                            wc_imm = Some(wc);
+                        } else {
+                            anyhow::bail!(
+                                "unexpected wr_id: got {} expected {} or 126200",
+                                wc.wr_id,
+                                send_wr_id
+                            );
+                        }
+                    }
+                } else {
+                    poll_exact(&r.cq, send_wr_id)?;
+                }
+            }
+            let wc_imm = wc_imm.context("missing Phase 3 echo completion 126200")?;
+            ensure!(
+                wc_imm.opcode == WcOpcode::RecvRdmaWithImm
+                    && wc_imm.has_imm
+                    && wc_imm.tag_or_imm == (VERIFY_IMM_SEQ[2] ^ 0xFFFF),
+                "verify Phase 3 imm ordering mismatch: {wc_imm:?}"
+            );
+            (start, imm_crc)
+        };
+        let (crc32, _) = self.recv_done()?;
+        ensure!(
+            crc32 == imm_crc,
+            "verify Phase 3 server payload CRC mismatch"
+        );
+        let delta = {
+            let r = self.rdma()?;
+            ensure!(
+                read_crc_mr(&r.mr, 0, imm_sz)? == imm_crc,
+                "verify Phase 3 initiator echo CRC mismatch"
+            );
+            rdma_delta(r, start)?
+        };
+        self.report.verify.push(VerifyResult {
+            check: "write_imm_order".into(),
+            size_bytes: imm_sz,
+            passed: true,
+            crc32: imm_crc,
+            detail: "3x ordered immediate data + peer imm echo match".into(),
+            rdma_tx_bytes_delta: delta.0,
+            rdma_rx_bytes_delta: delta.1,
+        });
+
+        // Cross-check remote Phase 2 bytes over control channel.
+        let (crc32, _) = self.req_done(&ControlReq::RdmaVerifyCrc {
+            offset: remote_unaligned_off,
+            size: unaligned_sz,
+        })?;
+        ensure!(
+            crc32 == unaligned_crc,
+            "remote unaligned CRC mismatch after Phase 2"
+        );
+        Ok(())
+    }
+}
+
 fn run_client(opts: ClientOpts<'_>) -> Result<()> {
-    let ClientOpts {
-        peer,
-        rdma_socket,
-        suite,
-        only,
-        lat_sizes,
-        bw_sizes,
-        allreduce_elems,
-        lat_iters,
-        warmup,
-        bw_total_bytes,
-        mr_bytes,
-        inflight,
-        mixed_bulk_size,
-        mixed_lat_sizes,
-        idle_ms,
-        json_out,
-    } = opts;
-    let want_rdma = !matches!(only, TransportSelect::Tcp) && rdma_socket.is_some();
-    let want_tcp = !matches!(only, TransportSelect::Rdma);
+    let want_rdma = !matches!(opts.only, TransportSelect::Tcp) && opts.rdma_socket.is_some();
+    let want_tcp = !matches!(opts.only, TransportSelect::Rdma);
 
     if matches!(
-        suite,
+        opts.suite,
         Suite::SendBw | Suite::Mixed | Suite::IdleWake | Suite::Verify
-    ) && matches!(only, TransportSelect::Tcp)
+    ) && matches!(opts.only, TransportSelect::Tcp)
     {
         anyhow::bail!("selected suite requires --only rdma or both with an RDMA socket");
     }
 
-    if (matches!(only, TransportSelect::Rdma)
+    if (matches!(opts.only, TransportSelect::Rdma)
         || matches!(
-            suite,
+            opts.suite,
             Suite::SendBw | Suite::Mixed | Suite::IdleWake | Suite::Verify
         ))
-        && rdma_socket.is_none()
+        && opts.rdma_socket.is_none()
     {
         anyhow::bail!("--socket (or USB4_RDMA_SOCKET) is required for this suite/--only rdma");
     }
 
-    let ctrl = TcpStream::connect(peer).with_context(|| format!("connect control {peer}"))?;
+    let ctrl =
+        TcpStream::connect(opts.peer).with_context(|| format!("connect control {}", opts.peer))?;
     setup_tcp_stream(&ctrl)?;
     let peer_ip = ctrl.peer_addr()?.ip();
     let mut writer = ctrl.try_clone()?;
     let mut reader = BufReader::new(ctrl);
 
-    let all_access = AccessFlags::LOCAL_READ
-        | AccessFlags::LOCAL_WRITE
-        | AccessFlags::REMOTE_READ
-        | AccessFlags::REMOTE_WRITE;
-
-    let mut local_ctx_mr: Option<(
-        Context,
-        CompletionQueue,
-        usb4_rdma_core::ProtectionDomain,
-        OwnedMr,
-        OwnedMr,
-    )> = None;
-    let client_rkey = if want_rdma {
-        let sock = rdma_socket.unwrap();
-        let ctx = Context::open(sock).with_context(|| format!("open RDMA {}", sock.display()))?;
-        let pd = ctx.alloc_pd();
-        let cq = ctx.create_cq()?;
-        let mr = pd.alloc_mr(mr_bytes, all_access)?;
-        let dummy_mr = pd.alloc_mr(64, all_access)?;
-        let rkey = mr.rkey();
-        local_ctx_mr = Some((ctx, cq, pd, mr, dummy_mr));
-        Some(rkey)
+    let mut local_ctx_mr = if want_rdma {
+        let (ctx, pd, cq, mr, dummy_mr) =
+            alloc_rdma_base(opts.rdma_socket.unwrap(), opts.mr_bytes)?;
+        Some((ctx, cq, pd, mr, dummy_mr))
     } else {
         None
     };
 
+    let client_rkey = local_ctx_mr.as_ref().map(|(_, _, _, mr, _)| mr.rkey());
     send_json(
         &mut writer,
         &ControlReq::Hello {
             want_rdma,
             client_handle: None,
             client_rkey,
-            client_mr_len: client_rkey.map(|_| mr_bytes),
+            client_mr_len: client_rkey.map(|_| opts.mr_bytes),
         },
     )?;
 
@@ -997,7 +2061,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
             other => anyhow::bail!("expected HelloAck, got {other:?}"),
         };
 
-    let rdma: Option<RdmaPeer> = if want_rdma {
+    let rdma = if want_rdma {
         ensure!(rdma_avail, "server does not have RDMA enabled");
         let (ctx, cq, pd, mr, dummy_mr) = local_ctx_mr.take().unwrap();
         let handle = EndpointHandle::from_bytes(&server_handle.expect("server handle"))?;
@@ -1010,7 +2074,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
             mr,
             dummy_mr,
             remote_rkey: server_rkey.expect("server rkey"),
-            remote_mr_len: server_mr_len.unwrap_or(mr_bytes),
+            remote_mr_len: server_mr_len.unwrap_or(opts.mr_bytes),
             listener: None,
             server_handle: Some(handle),
         })
@@ -1018,1148 +2082,50 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
         None
     };
 
-    let data_addr = format!("{peer_ip}:{data_port}");
-    let mut report = BenchReport {
-        peer: peer.to_string(),
-        rdma_socket: rdma_socket.map(|p| p.display().to_string()),
-        latency: Vec::new(),
-        bandwidth: Vec::new(),
-        allreduce: Vec::new(),
-        mixed: Vec::new(),
-        idle_wake: Vec::new(),
-        verify: Vec::new(),
+    let mut session = ClientSession {
+        writer,
+        reader,
+        data_addr: format!("{peer_ip}:{data_port}"),
+        rdma,
+        want_tcp,
+        report: BenchReport {
+            peer: opts.peer.to_string(),
+            rdma_socket: opts.rdma_socket.map(|p| p.display().to_string()),
+            latency: Vec::new(),
+            bandwidth: Vec::new(),
+            allreduce: Vec::new(),
+            mixed: Vec::new(),
+            idle_wake: Vec::new(),
+            verify: Vec::new(),
+        },
+        opts: &opts,
     };
 
-    // 1. Latency Suite
-    if matches!(suite, Suite::All | Suite::Latency) {
-        for &size in lat_sizes {
-            if want_tcp {
-                send_json(
-                    &mut writer,
-                    &ControlReq::TcpPingPong {
-                        size,
-                        warmup,
-                        iters: lat_iters,
-                    },
-                )?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let mut data = TcpStream::connect(&data_addr)?;
-                setup_tcp_stream(&data)?;
-                let mut tx = vec![0u8; size];
-                fill_pattern(&mut tx, 0x11);
-                let mut rx = vec![0u8; size];
-                let mut samples = Vec::with_capacity(lat_iters);
-                for i in 0..(warmup + lat_iters) {
-                    let t0 = Instant::now();
-                    data.write_all(&tx)?;
-                    data.read_exact(&mut rx)?;
-                    let half_us = t0.elapsed().as_secs_f64() * 1e6 / 2.0;
-                    if i >= warmup {
-                        samples.push(half_us);
-                    }
-                }
-                ensure!(rx == tx, "TCP ping-pong payload mismatch");
-                let _done: ControlResp = recv_json(&mut reader)?;
-                let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.latency.push(LatencyResult {
-                    transport: "ethernet".into(),
-                    op: "tcp_pingpong".into(),
-                    size_bytes: size,
-                    iters: lat_iters,
-                    min_us,
-                    p50_us,
-                    p95_us,
-                    p99_us,
-                    mean_us,
-                    rdma_tx_bytes_delta: 0,
-                    rdma_rx_bytes_delta: 0,
-                });
-            }
-
-            if let Some(r) = rdma.as_ref() {
-                // One-sided RDMA_WRITE latency (full hardware completion RTT, zero server involvement)
-                let mut pat = vec![0u8; size];
-                fill_pattern(&mut pat, 0x22);
-                r.mr.write_bytes(0, &pat)?;
-                let expected_crc = crc32fast::hash(&pat);
-
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let mut samples = Vec::with_capacity(lat_iters);
-                for i in 0..(warmup + lat_iters) {
-                    let wr = 1000 + i as u64;
-                    let t0 = Instant::now();
-                    r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
-                    poll_exact(&r.cq, wr)?;
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if i >= warmup {
-                        samples.push(us);
-                    }
-                }
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                send_json(&mut writer, &ControlReq::RdmaVerifyCrc { offset: 0, size })?;
-                if let ControlResp::Done { crc32, .. } = recv_json(&mut reader)? {
-                    ensure!(crc32 == expected_crc, "RDMA_WRITE CRC mismatch");
-                }
-                let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.latency.push(LatencyResult {
-                    transport: "usb4-rdma".into(),
-                    op: "rdma_write".into(),
-                    size_bytes: size,
-                    iters: lat_iters,
-                    min_us,
-                    p50_us,
-                    p95_us,
-                    p99_us,
-                    mean_us,
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-
-                // One-sided RDMA_READ latency (zero server involvement)
-                send_json(
-                    &mut writer,
-                    &ControlReq::RdmaPreparePattern { size, seed: 0x44 },
-                )?;
-                let expected_read_crc = match recv_json(&mut reader)? {
-                    ControlResp::Done { crc32, .. } => crc32,
-                    other => anyhow::bail!("expected Done, got {other:?}"),
-                };
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let mut samples = Vec::with_capacity(lat_iters);
-                for i in 0..(warmup + lat_iters) {
-                    let wr = 2000 + i as u64;
-                    let t0 = Instant::now();
-                    r.qp.post_rdma_read(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
-                    poll_exact(&r.cq, wr)?;
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if i >= warmup {
-                        samples.push(us);
-                    }
-                }
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                let mut read_buf = vec![0u8; size];
-                r.mr.read_bytes(0, &mut read_buf)?;
-                ensure!(
-                    crc32fast::hash(&read_buf) == expected_read_crc,
-                    "RDMA_READ CRC mismatch"
-                );
-                let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.latency.push(LatencyResult {
-                    transport: "usb4-rdma".into(),
-                    op: "rdma_read".into(),
-                    size_bytes: size,
-                    iters: lat_iters,
-                    min_us,
-                    p50_us,
-                    p95_us,
-                    p99_us,
-                    mean_us,
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-
-                // Two-sided SEND/RECV ping-pong (half-RTT)
-                send_json(
-                    &mut writer,
-                    &ControlReq::RdmaSendPingPong {
-                        size,
-                        warmup,
-                        iters: lat_iters,
-                    },
-                )?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let mut samples = Vec::with_capacity(lat_iters);
-                for i in 0..(warmup + lat_iters) {
-                    let wr = 3000 + (i as u64) * 2;
-                    let t0 = Instant::now();
-                    r.qp.post_send(wr, &r.mr, 0..size, 1)?;
-                    poll_exact(&r.cq, wr)?;
-                    r.qp.post_recv(wr + 1, &r.mr, 0..size, 2)?;
-                    poll_exact(&r.cq, wr + 1)?;
-                    let half_us = t0.elapsed().as_secs_f64() * 1e6 / 2.0;
-                    if i >= warmup {
-                        samples.push(half_us);
-                    }
-                }
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                let _done: ControlResp = recv_json(&mut reader)?;
-                let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.latency.push(LatencyResult {
-                    transport: "usb4-rdma".into(),
-                    op: "rdma_send_recv".into(),
-                    size_bytes: size,
-                    iters: lat_iters,
-                    min_us,
-                    p50_us,
-                    p95_us,
-                    p99_us,
-                    mean_us,
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-            }
+    match opts.suite {
+        Suite::All => {
+            session.run_latency_suite()?;
+            session.run_bandwidth_suite()?;
+            session.run_allreduce_suite()?;
         }
+        Suite::Latency => session.run_latency_suite()?,
+        Suite::Bandwidth => session.run_bandwidth_suite()?,
+        Suite::Allreduce => session.run_allreduce_suite()?,
+        Suite::SendBw => session.run_send_bw_suite()?,
+        Suite::Mixed => session.run_mixed_suite()?,
+        Suite::IdleWake => session.run_idle_wake_suite()?,
+        Suite::Verify => session.run_verify_suite()?,
     }
 
-    // 2. Bandwidth Suite
-    if matches!(suite, Suite::All | Suite::Bandwidth) {
-        for &size in bw_sizes {
-            let iters = (bw_total_bytes / (size as u64)).clamp(4, 2048) as usize;
-            let total_bytes = (size as u64) * (iters as u64);
+    let _ = session.req_done(&ControlReq::Quit)?;
 
-            if want_tcp {
-                // Unidirectional TCP
-                send_json(&mut writer, &ControlReq::TcpUniRecv { size, iters })?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let mut data = TcpStream::connect(&data_addr)?;
-                setup_tcp_stream(&data)?;
-                let mut buf = vec![0u8; size];
-                fill_pattern(&mut buf, 0x77);
-                let expected_crc = crc32fast::hash(&buf);
-                let t0 = Instant::now();
-                for _ in 0..iters {
-                    data.write_all(&buf)?;
-                }
-                let mut ack = [0u8; 1];
-                data.read_exact(&mut ack)?;
-                let elapsed = t0.elapsed().as_secs_f64();
-                let verified_crc32 = match recv_json(&mut reader)? {
-                    ControlResp::Done { crc32, .. } => crc32,
-                    other => anyhow::bail!("expected Done, got {other:?}"),
-                };
-                ensure!(verified_crc32 == expected_crc, "TCP uni CRC mismatch");
-                report.bandwidth.push(BandwidthResult {
-                    transport: "ethernet".into(),
-                    op: "tcp_uni".into(),
-                    size_bytes: size,
-                    iters,
-                    total_bytes,
-                    elapsed_secs: elapsed,
-                    gbytes_per_sec: (total_bytes as f64) / elapsed / 1e9,
-                    gib_per_sec: (total_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                    gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed / 1e9,
-                    verified_crc32,
-                    duplex_timing: None,
-                    inflight: None,
-                    ops_per_sec: Some((iters as f64) / elapsed),
-                    rdma_tx_bytes_delta: 0,
-                    rdma_rx_bytes_delta: 0,
-                });
-
-                // Full-duplex TCP
-                send_json(&mut writer, &ControlReq::TcpDuplex { size, iters })?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let mut rx = TcpStream::connect(&data_addr)?;
-                setup_tcp_stream(&rx)?;
-                let mut tx = rx.try_clone()?;
-                let mut recv_buf = vec![0u8; size];
-                let t0 = Instant::now();
-                std::thread::scope(|s| -> Result<()> {
-                    let sender = s.spawn(move || -> Result<()> {
-                        for _ in 0..iters {
-                            tx.write_all(&buf)?;
-                        }
-                        Ok(())
-                    });
-                    for _ in 0..iters {
-                        rx.read_exact(&mut recv_buf)?;
-                    }
-                    sender.join().expect("tcp duplex sender")?;
-                    Ok(())
-                })?;
-                let elapsed = t0.elapsed().as_secs_f64();
-                let _done: ControlResp = recv_json(&mut reader)?;
-                let duplex_bytes = total_bytes * 2;
-                report.bandwidth.push(BandwidthResult {
-                    transport: "ethernet".into(),
-                    op: "tcp_duplex".into(),
-                    size_bytes: size,
-                    iters,
-                    total_bytes: duplex_bytes,
-                    elapsed_secs: elapsed,
-                    gbytes_per_sec: (duplex_bytes as f64) / elapsed / 1e9,
-                    gib_per_sec: (duplex_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                    gbits_per_sec: (duplex_bytes as f64) * 8.0 / elapsed / 1e9,
-                    verified_crc32: crc32fast::hash(&recv_buf),
-                    duplex_timing: None,
-                    inflight: None,
-                    ops_per_sec: Some((iters as f64) / elapsed),
-                    rdma_tx_bytes_delta: 0,
-                    rdma_rx_bytes_delta: 0,
-                });
-            }
-
-            if let Some(r) = rdma.as_ref() {
-                // Unidirectional one-sided RDMA_WRITE
-                let mut pat = vec![0u8; size];
-                fill_pattern(&mut pat, 0x88);
-                r.mr.write_bytes(0, &pat)?;
-                let expected_crc = crc32fast::hash(&pat);
-
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let depth = inflight.max(1);
-                let t0 = Instant::now();
-                let mut posted = 0usize;
-                let mut completed = 0usize;
-                while completed < iters {
-                    while posted < iters && posted - completed < depth {
-                        let wr = 4000 + posted as u64;
-                        r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, 0)?;
-                        posted += 1;
-                    }
-                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                    ensure!(wc.status == WcStatus::Success, "RDMA_WRITE error: {wc:?}");
-                    completed += 1;
-                }
-                let elapsed = t0.elapsed().as_secs_f64();
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                send_json(&mut writer, &ControlReq::RdmaVerifyCrc { offset: 0, size })?;
-                let verified_crc32 = match recv_json(&mut reader)? {
-                    ControlResp::Done { crc32, .. } => crc32,
-                    other => anyhow::bail!("expected Done, got {other:?}"),
-                };
-                ensure!(verified_crc32 == expected_crc, "RDMA_WRITE bw CRC mismatch");
-                ensure!(
-                    tx1 - tx0 >= total_bytes,
-                    "USB4 RDMA tx_payload_bytes did not account for transfer: delta={} expected>={}",
-                    tx1 - tx0,
-                    total_bytes
-                );
-                report.bandwidth.push(BandwidthResult {
-                    transport: "usb4-rdma".into(),
-                    op: "rdma_write_uni".into(),
-                    size_bytes: size,
-                    iters,
-                    total_bytes,
-                    elapsed_secs: elapsed,
-                    gbytes_per_sec: (total_bytes as f64) / elapsed / 1e9,
-                    gib_per_sec: (total_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                    gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed / 1e9,
-                    verified_crc32,
-                    duplex_timing: None,
-                    inflight: Some(inflight),
-                    ops_per_sec: Some((iters as f64) / elapsed),
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-
-                // Unidirectional one-sided RDMA_READ
-                let read_slots = depth.min(r.mr.len() / size.max(1)).max(1);
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let t0 = Instant::now();
-                let mut posted = 0usize;
-                let mut completed = 0usize;
-                while completed < iters {
-                    while posted < iters && posted - completed < depth {
-                        let wr = 5000 + posted as u64;
-                        let off = (posted % read_slots) * size;
-                        r.qp.post_rdma_read(wr, &r.mr, off..(off + size), r.remote_rkey, 0)?;
-                        posted += 1;
-                    }
-                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                    ensure!(wc.status == WcStatus::Success, "RDMA_READ error: {wc:?}");
-                    completed += 1;
-                }
-                let elapsed = t0.elapsed().as_secs_f64();
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                let mut check = vec![0u8; size];
-                r.mr.read_bytes(0, &mut check)?;
-                let verified_crc32 = crc32fast::hash(&check);
-                ensure!(verified_crc32 == expected_crc, "RDMA_READ bw CRC mismatch");
-                ensure!(
-                    rx1 - rx0 >= total_bytes,
-                    "USB4 RDMA rx_payload_bytes did not account for transfer"
-                );
-                report.bandwidth.push(BandwidthResult {
-                    transport: "usb4-rdma".into(),
-                    op: "rdma_read_uni".into(),
-                    size_bytes: size,
-                    iters,
-                    total_bytes,
-                    elapsed_secs: elapsed,
-                    gbytes_per_sec: (total_bytes as f64) / elapsed / 1e9,
-                    gib_per_sec: (total_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                    gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed / 1e9,
-                    verified_crc32,
-                    duplex_timing: None,
-                    inflight: Some(inflight),
-                    ops_per_sec: Some((iters as f64) / elapsed),
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-
-                // Simultaneous full-duplex RDMA_WRITE (both nodes write to peer's upper half)
-                if size * 2 <= r.mr.len() {
-                    send_json(
-                        &mut writer,
-                        &ControlReq::RdmaDuplexWrite {
-                            size,
-                            iters,
-                            peer_rkey: r.mr.rkey(),
-                            report_transfer_completion: true,
-                            inflight: depth,
-                        },
-                    )?;
-                    ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                    let (tx0, rx0) = rdma_stats(Some(r))?;
-                    let t0 = Instant::now();
-                    send_json(&mut writer, &ControlReq::RdmaDuplexStart)?;
-                    let mut posted = 0usize;
-                    let mut completed = 0usize;
-                    while completed < iters {
-                        while posted < iters && posted - completed < depth {
-                            let wr = 6000 + posted as u64;
-                            r.qp.post_rdma_write(wr, &r.mr, 0..size, r.remote_rkey, size as u64)?;
-                            posted += 1;
-                        }
-                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                        ensure!(wc.status == WcStatus::Success, "RDMA duplex error: {wc:?}");
-                        completed += 1;
-                    }
-                    send_json(&mut writer, &ControlReq::RdmaDuplexFinish)?;
-                    let completion: ControlResp = recv_json(&mut reader)?;
-                    let elapsed = t0.elapsed().as_secs_f64();
-                    let (tx1, rx1) = rdma_stats(Some(r))?;
-                    let (server_crc, server_bytes, duplex_timing) = match completion {
-                        ControlResp::RdmaDuplexTransferred { bytes } => {
-                            send_json(
-                                &mut writer,
-                                &ControlReq::RdmaVerifyCrc { offset: size, size },
-                            )?;
-                            let crc32 = match recv_json(&mut reader)? {
-                                ControlResp::Done { crc32, bytes } if bytes == size as u64 => crc32,
-                                other => anyhow::bail!("expected duplex CRC result, got {other:?}"),
-                            };
-                            (crc32, bytes, DuplexTiming::TransferCompletion)
-                        }
-                        ControlResp::Done { crc32, bytes } => {
-                            (crc32, bytes, DuplexTiming::TransferAndRemoteCrc)
-                        }
-                        other => anyhow::bail!("expected duplex completion, got {other:?}"),
-                    };
-                    ensure!(
-                        server_crc == expected_crc,
-                        "RDMA duplex responder CRC mismatch"
-                    );
-                    fill_pattern(&mut check, 0x3C);
-                    let expected_peer_crc = crc32fast::hash(&check);
-                    r.mr.read_bytes(size, &mut check)?;
-                    ensure!(
-                        crc32fast::hash(&check) == expected_peer_crc,
-                        "RDMA duplex initiator CRC mismatch"
-                    );
-                    ensure!(
-                        server_bytes == total_bytes
-                            && tx1 - tx0 == total_bytes
-                            && rx1 - rx0 == total_bytes,
-                        "RDMA duplex byte mismatch: responder={server_bytes} tx={} rx={} expected={total_bytes}",
-                        tx1 - tx0,
-                        rx1 - rx0,
-                    );
-                    let duplex_bytes = total_bytes * 2;
-                    report.bandwidth.push(BandwidthResult {
-                        transport: "usb4-rdma".into(),
-                        op: "rdma_duplex".into(),
-                        size_bytes: size,
-                        iters,
-                        total_bytes: duplex_bytes,
-                        elapsed_secs: elapsed,
-                        gbytes_per_sec: (duplex_bytes as f64) / elapsed / 1e9,
-                        gib_per_sec: (duplex_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                        gbits_per_sec: (duplex_bytes as f64) * 8.0 / elapsed / 1e9,
-                        verified_crc32: server_crc,
-                        duplex_timing: Some(duplex_timing),
-                        inflight: Some(inflight),
-                        ops_per_sec: Some((iters as f64) / elapsed),
-                        rdma_tx_bytes_delta: tx1 - tx0,
-                        rdma_rx_bytes_delta: rx1 - rx0,
-                    });
-                }
-            }
-        }
-    }
-
-    // 3. 2-Node Host f32 SUM AllReduce Suite
-    if matches!(suite, Suite::All | Suite::Allreduce) {
-        let ar_iters = 20usize;
-        let ar_warmup = 4usize;
-        for &elems in allreduce_elems {
-            let bytes = elems * 4;
-            let local_vals = vec![1.0f32; elems];
-            let send_bytes: Vec<u8> = local_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let mut recv_bytes = vec![0u8; bytes];
-            let mut out_vals = vec![0.0f32; elems];
-
-            if want_tcp {
-                send_json(
-                    &mut writer,
-                    &ControlReq::AllReduceTcp {
-                        elems,
-                        warmup: ar_warmup,
-                        iters: ar_iters,
-                    },
-                )?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let mut data = TcpStream::connect(&data_addr)?;
-                setup_tcp_stream(&data)?;
-                let mut samples = Vec::with_capacity(ar_iters);
-                for i in 0..(ar_warmup + ar_iters) {
-                    let t0 = Instant::now();
-                    let mut tx = data.try_clone()?;
-                    std::thread::scope(|s| -> Result<()> {
-                        let t = s.spawn(|| -> Result<()> {
-                            tx.write_all(&send_bytes)?;
-                            Ok(())
-                        });
-                        data.read_exact(&mut recv_bytes)?;
-                        t.join().expect("allreduce tcp client tx")?;
-                        Ok(())
-                    })?;
-                    for (j, chunk) in recv_bytes.as_chunks::<4>().0.iter().enumerate() {
-                        out_vals[j] = local_vals[j] + f32::from_le_bytes(*chunk);
-                    }
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if i >= ar_warmup {
-                        samples.push(us);
-                    }
-                }
-                ensure!(
-                    out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
-                    "TCP AllReduce client mismatch"
-                );
-                let _done: ControlResp = recv_json(&mut reader)?;
-                let (_, p50_us, _, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.allreduce.push(AllReduceResult {
-                    transport: "ethernet".into(),
-                    elems,
-                    bytes,
-                    iters: ar_iters,
-                    mean_us,
-                    p50_us,
-                    p99_us,
-                    algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6) / 1e9,
-                    rdma_tx_bytes_delta: 0,
-                    rdma_rx_bytes_delta: 0,
-                });
-            }
-
-            if let Some(r) = rdma.as_ref() {
-                r.mr.write_bytes(0, &send_bytes)?;
-                send_json(
-                    &mut writer,
-                    &ControlReq::AllReduceRdma {
-                        elems,
-                        warmup: ar_warmup,
-                        iters: ar_iters,
-                        peer_rkey: r.mr.rkey(),
-                    },
-                )?;
-                ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-                let (tx0, rx0) = rdma_stats(Some(r))?;
-                let mut samples = Vec::with_capacity(ar_iters);
-                for i in 0..(ar_warmup + ar_iters) {
-                    let base_wr = 60_000 + (i as u64) * 2;
-                    let t0 = Instant::now();
-                    r.qp.post_recv(base_wr, &r.dummy_mr, 0..16, 0)?;
-                    r.qp.post_rdma_write_imm(
-                        base_wr + 1,
-                        &r.mr,
-                        0..bytes,
-                        r.remote_rkey,
-                        bytes as u64,
-                        i as u64,
-                    )?;
-                    let mut got_send = false;
-                    let mut got_recv = false;
-                    while !(got_send && got_recv) {
-                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                        ensure!(
-                            wc.status == WcStatus::Success,
-                            "RDMA AllReduce error: {wc:?}"
-                        );
-                        match wc.opcode {
-                            WcOpcode::RdmaWrite => got_send = true,
-                            WcOpcode::RecvRdmaWithImm => got_recv = true,
-                            other => anyhow::bail!("unexpected opcode {other:?}"),
-                        }
-                    }
-                    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
-                    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
-                    // has been written to the shared MR before this read; range checked above.
-                    let recv_slice =
-                        unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
-                    sum_f32_le_slice(&local_vals, recv_slice, &mut out_vals);
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if i >= ar_warmup {
-                        samples.push(us);
-                    }
-                }
-                let (tx1, rx1) = rdma_stats(Some(r))?;
-                ensure!(
-                    out_vals.iter().all(|&v| (v - 3.0).abs() < 1e-6),
-                    "RDMA AllReduce client mismatch"
-                );
-                let _done: ControlResp = recv_json(&mut reader)?;
-                let (_, p50_us, _, p99_us, mean_us) = summarize_latency(&mut samples);
-                report.allreduce.push(AllReduceResult {
-                    transport: "usb4-rdma".into(),
-                    elems,
-                    bytes,
-                    iters: ar_iters,
-                    mean_us,
-                    p50_us,
-                    p99_us,
-                    algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6) / 1e9,
-                    rdma_tx_bytes_delta: tx1 - tx0,
-                    rdma_rx_bytes_delta: rx1 - rx0,
-                });
-            }
-        }
-    }
-
-    // 4. Two-sided SEND/RECV Bandwidth Suite
-    if matches!(suite, Suite::SendBw) {
-        let r = rdma
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
-        for &size in bw_sizes {
-            ensure!(
-                size <= r.mr.len().min(r.remote_mr_len),
-                "send-bw size {size} exceeds MR bounds"
-            );
-            let iters = (bw_total_bytes / (size as u64)).clamp(4, 2048) as usize;
-            let total_bytes = (size as u64) * (iters as u64);
-            let mut pat = vec![0u8; size];
-            fill_pattern(&mut pat, 0x93);
-            r.mr.write_bytes(0, &pat)?;
-            let expected_crc = crc32fast::hash(&pat);
-
-            send_json(
-                &mut writer,
-                &ControlReq::RdmaSendUni {
-                    size,
-                    iters,
-                    verify: true,
-                },
-            )?;
-            ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-
-            let depth = inflight.min(16).min(iters.max(1));
-            let (tx0, rx0) = rdma_stats(Some(r))?;
-            let t0 = Instant::now();
-            let mut next_post = 0usize;
-            let mut completed = 0usize;
-            while completed < iters {
-                while next_post < iters && (next_post - completed) < depth {
-                    let wr = 85_000 + next_post as u64;
-                    r.qp.post_send(wr, &r.mr, 0..size, next_post as u64 + 1)?;
-                    next_post += 1;
-                }
-                let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                ensure!(
-                    wc.status == WcStatus::Success
-                        && wc.opcode == WcOpcode::Send
-                        && wc.wr_id >= 85_000
-                        && wc.wr_id < 85_000 + iters as u64,
-                    "unexpected send-bw completion: {wc:?}"
-                );
-                completed += 1;
-            }
-            let elapsed = t0.elapsed().as_secs_f64();
-            let (tx1, rx1) = rdma_stats(Some(r))?;
-            let verified_crc32 = match recv_json(&mut reader)? {
-                ControlResp::Done { crc32, bytes } => {
-                    ensure!(
-                        bytes == total_bytes,
-                        "RDMA send-bw byte mismatch: server={bytes} expected={total_bytes}"
-                    );
-                    crc32
-                }
-                other => anyhow::bail!("expected Done, got {other:?}"),
-            };
-            ensure!(verified_crc32 == expected_crc, "RDMA_SEND bw CRC mismatch");
-            report.bandwidth.push(BandwidthResult {
-                transport: "usb4-rdma".into(),
-                op: "rdma_send_uni".into(),
-                size_bytes: size,
-                iters,
-                total_bytes,
-                elapsed_secs: elapsed,
-                gbytes_per_sec: (total_bytes as f64) / elapsed / 1e9,
-                gib_per_sec: (total_bytes as f64) / elapsed / (1024.0 * 1024.0 * 1024.0),
-                gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed / 1e9,
-                verified_crc32,
-                duplex_timing: None,
-                inflight: Some(depth),
-                ops_per_sec: Some((iters as f64) / elapsed),
-                rdma_tx_bytes_delta: tx1 - tx0,
-                rdma_rx_bytes_delta: rx1 - rx0,
-            });
-        }
-    }
-
-    // 5. Mixed Background Bulk + Concurrent Latency Suite
-    if matches!(suite, Suite::Mixed) {
-        let r = rdma
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
-        let server_handle = r
-            .server_handle
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing server handle"))?;
-        for &lat_size in mixed_lat_sizes {
-            ensure!(
-                mixed_bulk_size + lat_size <= r.mr.len().min(r.remote_mr_len),
-                "mixed bulk+lat size ({}+{}) exceeds MR",
-                mixed_bulk_size,
-                lat_size
-            );
-            let mut bulk_pat = vec![0u8; mixed_bulk_size];
-            fill_pattern(&mut bulk_pat, 0x6D);
-            r.mr.write_bytes(0, &bulk_pat)?;
-            let expected_bulk_crc = crc32fast::hash(&bulk_pat);
-
-            let lat_off = mixed_bulk_size;
-            let mut lat_pat = vec![0u8; lat_size];
-            fill_pattern(&mut lat_pat, 0x22);
-            r.mr.write_bytes(lat_off, &lat_pat)?;
-
-            let min_bulk_iters = 8usize;
-            let total_lat_iters = warmup + lat_iters;
-            send_json(
-                &mut writer,
-                &ControlReq::RdmaMixed {
-                    bulk_size: mixed_bulk_size,
-                    bulk_iters: min_bulk_iters,
-                    lat_size,
-                    lat_iters: total_lat_iters,
-                    peer_rkey: r.mr.rkey(),
-                },
-            )?;
-            ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-
-            let lat_cq = r.ctx.create_cq()?;
-            let lat_qp = r.pd.connect(server_handle, &lat_cq, &lat_cq)?;
-            let (tx0, rx0) = rdma_stats(Some(r))?;
-
-            let stop_bulk = AtomicBool::new(false);
-            let bulk_started = AtomicBool::new(false);
-            let bulk_depth = inflight.clamp(1, 32);
-
-            let ((bulk_done, bulk_secs), mut samples) = std::thread::scope(|s| -> Result<_> {
-                let bulk_handle = s.spawn(|| -> Result<(usize, f64)> {
-                    let bt0 = Instant::now();
-                    let mut next_post = 0usize;
-                    let mut completed = 0usize;
-                    while !stop_bulk.load(Ordering::Acquire) || completed < min_bulk_iters {
-                        while (!stop_bulk.load(Ordering::Acquire) || next_post < min_bulk_iters)
-                            && (next_post - completed) < bulk_depth
-                        {
-                            let wr = 105_000 + next_post as u64;
-                            r.qp.post_rdma_write(wr, &r.mr, 0..mixed_bulk_size, r.remote_rkey, 0)?;
-                            bulk_started.store(true, Ordering::Release);
-                            next_post += 1;
-                        }
-                        if completed == next_post {
-                            break;
-                        }
-                        let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                        ensure!(
-                            wc.status == WcStatus::Success && wc.opcode == WcOpcode::RdmaWrite,
-                            "mixed bulk RDMA_WRITE failed: {wc:?}"
-                        );
-                        completed += 1;
-                    }
-                    Ok((completed, bt0.elapsed().as_secs_f64()))
-                });
-
-                let lat_res = (|| -> Result<Vec<f64>> {
-                    while !bulk_started.load(Ordering::Acquire) {
-                        if bulk_handle.is_finished() {
-                            break;
-                        }
-                        std::hint::spin_loop();
-                    }
-                    let mut samples = Vec::with_capacity(lat_iters);
-                    for i in 0..total_lat_iters {
-                        let wr = 108_000 + (i as u64) * 2;
-                        lat_qp.post_recv(wr, &r.mr, lat_off..(lat_off + lat_size), 2)?;
-                        let t0 = Instant::now();
-                        lat_qp.post_send(wr + 1, &r.mr, lat_off..(lat_off + lat_size), 1)?;
-                        let mut got_send = false;
-                        let mut got_recv = false;
-                        while !(got_send && got_recv) {
-                            let wc = lat_cq.poll_blocking(Duration::from_secs(30))?;
-                            ensure!(
-                                wc.status == WcStatus::Success,
-                                "mixed latency completion failed: {wc:?}"
-                            );
-                            if wc.wr_id == wr + 1 && wc.opcode == WcOpcode::Send {
-                                got_send = true;
-                            } else if wc.wr_id == wr && wc.opcode == WcOpcode::Recv {
-                                got_recv = true;
-                            } else {
-                                anyhow::bail!("unexpected mixed latency completion: {wc:?}");
-                            }
-                        }
-                        let half_us = t0.elapsed().as_secs_f64() * 1e6 / 2.0;
-                        if i >= warmup {
-                            samples.push(half_us);
-                        }
-                    }
-                    Ok(samples)
-                })();
-
-                stop_bulk.store(true, Ordering::Release);
-                let bulk_res = bulk_handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("mixed bulk thread panicked"))??;
-                Ok((bulk_res, lat_res?))
-            })?;
-
-            let (tx1, rx1) = rdma_stats(Some(r))?;
-            match recv_json(&mut reader)? {
-                ControlResp::Done { crc32, .. } => {
-                    ensure!(crc32 == expected_bulk_crc, "mixed bulk CRC mismatch");
-                }
-                other => anyhow::bail!("expected Done, got {other:?}"),
-            }
-            let (_, lat_p50_us, _, lat_p99_us, _) = summarize_latency(&mut samples);
-            let lat_max_us = samples.iter().copied().fold(0.0f64, f64::max);
-            let bulk_total_bytes = (bulk_done as u64) * (mixed_bulk_size as u64);
-            report.mixed.push(MixedResult {
-                transport: "usb4-rdma".into(),
-                bulk_size_bytes: mixed_bulk_size,
-                bulk_iters: bulk_done,
-                bulk_total_bytes,
-                bulk_gbytes_per_sec: (bulk_total_bytes as f64) / bulk_secs.max(1e-9) / 1e9,
-                lat_size_bytes: lat_size,
-                lat_iters,
-                lat_p50_us,
-                lat_p99_us,
-                lat_max_us,
-                rdma_tx_bytes_delta: tx1 - tx0,
-                rdma_rx_bytes_delta: rx1 - rx0,
-            });
-        }
-    }
-
-    // 6. Idle-Wakeup Latency Suite
-    if matches!(suite, Suite::IdleWake) {
-        let r = rdma
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
-        let idle_dur = Duration::from_millis(idle_ms);
-        let idle_iters = lat_iters.clamp(1, 50);
-        for &size in lat_sizes {
-            ensure!(
-                size <= r.mr.len().min(r.remote_mr_len),
-                "idle-wake size {size} exceeds MR"
-            );
-            let mut pat = vec![0u8; size];
-            fill_pattern(&mut pat, 0x4E);
-            r.mr.write_bytes(0, &pat)?;
-
-            send_json(
-                &mut writer,
-                &ControlReq::RdmaIdleWake {
-                    size,
-                    idle_ms,
-                    iters: warmup + idle_iters,
-                },
-            )?;
-            ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-
-            let (tx0, rx0) = rdma_stats(Some(r))?;
-            let mut samples = Vec::with_capacity(idle_iters);
-            for i in 0..(warmup + idle_iters) {
-                std::thread::sleep(idle_dur);
-                let wr = 115_000 + (i as u64) * 2;
-                r.qp.post_recv(wr, &r.mr, 0..size, 2)?;
-                let t0 = Instant::now();
-                r.qp.post_send(wr + 1, &r.mr, 0..size, 1)?;
-                let mut got_send = false;
-                let mut got_recv = false;
-                while !(got_send && got_recv) {
-                    let wc =
-                        r.cq.poll_blocking_idle(Duration::ZERO, Some(Duration::from_secs(30)))?;
-                    ensure!(
-                        wc.status == WcStatus::Success,
-                        "idle-wake completion failed: {wc:?}"
-                    );
-                    if wc.wr_id == wr + 1 && wc.opcode == WcOpcode::Send {
-                        got_send = true;
-                    } else if wc.wr_id == wr && wc.opcode == WcOpcode::Recv {
-                        got_recv = true;
-                    } else {
-                        anyhow::bail!("unexpected idle-wake completion: {wc:?}");
-                    }
-                }
-                let half_us = t0.elapsed().as_secs_f64() * 1e6 / 2.0;
-                if i >= warmup {
-                    samples.push(half_us);
-                }
-            }
-            let (tx1, rx1) = rdma_stats(Some(r))?;
-            let expected_crc = crc32fast::hash(&pat);
-            match recv_json(&mut reader)? {
-                ControlResp::Done { crc32, .. } => {
-                    ensure!(crc32 == expected_crc, "idle-wake payload CRC mismatch");
-                }
-                other => anyhow::bail!("expected Done, got {other:?}"),
-            }
-            let (min_us, p50_us, _, p99_us, mean_us) = summarize_latency(&mut samples);
-            report.idle_wake.push(IdleWakeResult {
-                transport: "usb4-rdma".into(),
-                size_bytes: size,
-                idle_ms,
-                iters: idle_iters,
-                min_us,
-                p50_us,
-                p99_us,
-                mean_us,
-                rdma_tx_bytes_delta: tx1 - tx0,
-                rdma_rx_bytes_delta: rx1 - rx0,
-            });
-        }
-    }
-
-    // 7. Protocol & Data Integrity Verification Suite
-    if matches!(suite, Suite::Verify) {
-        let r = rdma
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
-        let cap = r.mr.len().min(r.remote_mr_len) / 2;
-        let sizes: Vec<usize> = VERIFY_BOUNDARY_SIZES
-            .iter()
-            .copied()
-            .filter(|&s| s <= cap)
-            .collect();
-        ensure!(!sizes.is_empty(), "MR too small for verify boundaries");
-
-        send_json(
-            &mut writer,
-            &ControlReq::RdmaVerify {
-                max_size: cap,
-                peer_rkey: r.mr.rkey(),
-            },
-        )?;
-        ensure!(matches!(recv_json(&mut reader)?, ControlResp::Ready));
-
-        // Phase 1: boundary Send/Recv echo and CRC verification.
-        for (idx, &sz) in sizes.iter().enumerate() {
-            let (tx0, rx0) = rdma_stats(Some(r))?;
-            let mut pat = vec![0u8; sz];
-            fill_pattern(&mut pat, 0xA0u8.wrapping_add(idx as u8));
-            let expected_crc = crc32fast::hash(&pat);
-            r.mr.write_bytes(0, &pat)?;
-
-            let base = 125_000 + (idx as u64) * 2;
-            r.qp.post_recv(base + 1, &r.mr, cap..(cap + sz), 0x200 + idx as u64)?;
-            r.qp.post_send(base, &r.mr, 0..sz, 0x100 + idx as u64)?;
-            let mut got_send = false;
-            let mut got_recv = false;
-            while !(got_send && got_recv) {
-                let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                ensure!(
-                    wc.status == WcStatus::Success,
-                    "verify Phase 1 completion failed for size={sz}: {wc:?}"
-                );
-                if wc.wr_id == base && wc.opcode == WcOpcode::Send {
-                    got_send = true;
-                } else if wc.wr_id == base + 1 && wc.opcode == WcOpcode::Recv {
-                    ensure!(
-                        wc.byte_len == sz as u64 && wc.tag_or_imm == 0x200 + idx as u64,
-                        "verify echo metadata mismatch for size={sz}: {wc:?}"
-                    );
-                    got_recv = true;
-                } else {
-                    anyhow::bail!("unexpected verify Phase 1 completion for size={sz}: {wc:?}");
-                }
-            }
-            let mut echo = vec![0u8; sz];
-            r.mr.read_bytes(cap, &mut echo)?;
-            let got_crc = crc32fast::hash(&echo);
-            ensure!(
-                got_crc == expected_crc,
-                "verify boundary CRC mismatch at size={sz}: got={got_crc:#x} expected={expected_crc:#x}"
-            );
-            let (tx1, rx1) = rdma_stats(Some(r))?;
-            report.verify.push(VerifyResult {
-                check: format!("send_recv_{sz}"),
-                size_bytes: sz,
-                passed: true,
-                crc32: got_crc,
-                detail: "send/recv echo tag + crc32 match".into(),
-                rdma_tx_bytes_delta: tx1 - tx0,
-                rdma_rx_bytes_delta: rx1 - rx0,
-            });
-        }
-
-        // Wait for server's Phase 3 pre-posted receive barrier before Phase 2.
-        r.qp.post_recv(125_999, &r.dummy_mr, 0..16, 0x300)?;
-        let wc_barrier = poll_exact(&r.cq, 125_999)?;
-        ensure!(
-            wc_barrier.opcode == WcOpcode::Recv && wc_barrier.tag_or_imm == 0x300,
-            "unexpected Phase 3 barrier wc: {wc_barrier:?}"
-        );
-
-        // Phase 2: unaligned local/remote offset RDMA_WRITE -> RDMA_READ roundtrip.
-        let unaligned_sz = sizes
-            .iter()
-            .copied()
-            .filter(|&s| s + 64 <= cap)
-            .max()
-            .unwrap_or(1);
-        let remote_unaligned_off = cap + 37;
-        let (tx0, rx0) = rdma_stats(Some(r))?;
-        let mut unaligned_pat = vec![0u8; unaligned_sz];
-        fill_pattern(&mut unaligned_pat, 0x5A);
-        let unaligned_crc = crc32fast::hash(&unaligned_pat);
-        r.mr.write_bytes(13, &unaligned_pat)?;
-        r.qp.post_rdma_write(
-            126_000,
-            &r.mr,
-            13..(13 + unaligned_sz),
-            r.remote_rkey,
-            remote_unaligned_off as u64,
-        )?;
-        poll_exact(&r.cq, 126_000)?;
-        r.qp.post_rdma_read(
-            126_001,
-            &r.mr,
-            (cap + 19)..(cap + 19 + unaligned_sz),
-            r.remote_rkey,
-            remote_unaligned_off as u64,
-        )?;
-        poll_exact(&r.cq, 126_001)?;
-        let mut readback = vec![0u8; unaligned_sz];
-        r.mr.read_bytes(cap + 19, &mut readback)?;
-        let readback_crc = crc32fast::hash(&readback);
-        ensure!(
-            readback_crc == unaligned_crc,
-            "verify unaligned write/read CRC mismatch"
-        );
-        let (tx1, rx1) = rdma_stats(Some(r))?;
-        report.verify.push(VerifyResult {
-            check: "write_read_unaligned".into(),
-            size_bytes: unaligned_sz,
-            passed: true,
-            crc32: readback_crc,
-            detail: format!(
-                "src_off=13 remote_off={remote_unaligned_off} dst_off={} crc32 match",
-                cap + 19
-            ),
-            rdma_tx_bytes_delta: tx1 - tx0,
-            rdma_rx_bytes_delta: rx1 - rx0,
-        });
-
-        // Phase 3: send 3 ordered RDMA_WRITE_WITH_IMM ops and verify echo.
-        let imm_sz = 4096usize.min(cap);
-        r.qp.post_recv(126_200, &r.dummy_mr, 0..16, 0)?;
-        let (tx0, rx0) = rdma_stats(Some(r))?;
-        let mut imm_crc = 0u32;
-        let mut wc_imm = None;
-        for (idx, &imm) in VERIFY_IMM_SEQ.iter().enumerate() {
-            let mut p = vec![0u8; imm_sz];
-            fill_pattern(&mut p, 0xE0u8.wrapping_add(idx as u8));
-            imm_crc = crc32fast::hash(&p);
-            r.mr.write_bytes(0, &p)?;
-            let send_wr_id = 126_100 + idx as u64;
-            r.qp.post_rdma_write_imm(send_wr_id, &r.mr, 0..imm_sz, r.remote_rkey, 0, imm)?;
-            if idx + 1 == VERIFY_IMM_SEQ.len() {
-                // On a shared send/recv CQ, the server's immediate echo (126_200)
-                // can arrive before the final write ACK (126_102).
-                let mut got_send = false;
-                for _ in 0..2 {
-                    let wc = r.cq.poll_blocking(Duration::from_secs(30))?;
-                    ensure!(
-                        wc.status == WcStatus::Success,
-                        "RDMA work completion failed: wr_id={} status={:?} opcode={:?}",
-                        wc.wr_id,
-                        wc.status,
-                        wc.opcode
-                    );
-                    if wc.wr_id == send_wr_id && !got_send {
-                        got_send = true;
-                    } else if wc.wr_id == 126_200 && wc_imm.is_none() {
-                        wc_imm = Some(wc);
-                    } else {
-                        anyhow::bail!(
-                            "unexpected wr_id: got {} expected {} or 126200",
-                            wc.wr_id,
-                            send_wr_id
-                        );
-                    }
-                }
-            } else {
-                poll_exact(&r.cq, send_wr_id)?;
-            }
-        }
-        let wc_imm = wc_imm.context("missing Phase 3 echo completion 126200")?;
-        ensure!(
-            wc_imm.opcode == WcOpcode::RecvRdmaWithImm
-                && wc_imm.has_imm
-                && wc_imm.tag_or_imm == (VERIFY_IMM_SEQ[2] ^ 0xFFFF),
-            "verify Phase 3 imm ordering mismatch: {wc_imm:?}"
-        );
-        match recv_json(&mut reader)? {
-            ControlResp::Done { crc32, .. } => {
-                ensure!(
-                    crc32 == imm_crc,
-                    "verify Phase 3 server payload CRC mismatch"
-                );
-            }
-            other => anyhow::bail!("expected Done, got {other:?}"),
-        }
-        let mut local_imm = vec![0u8; imm_sz];
-        r.mr.read_bytes(0, &mut local_imm)?;
-        ensure!(
-            crc32fast::hash(&local_imm) == imm_crc,
-            "verify Phase 3 initiator echo CRC mismatch"
-        );
-        let (tx1, rx1) = rdma_stats(Some(r))?;
-        report.verify.push(VerifyResult {
-            check: "write_imm_order".into(),
-            size_bytes: imm_sz,
-            passed: true,
-            crc32: imm_crc,
-            detail: "3x ordered immediate data + peer imm echo match".into(),
-            rdma_tx_bytes_delta: tx1 - tx0,
-            rdma_rx_bytes_delta: rx1 - rx0,
-        });
-
-        // Cross-check remote Phase 2 bytes over control channel.
-        send_json(
-            &mut writer,
-            &ControlReq::RdmaVerifyCrc {
-                offset: remote_unaligned_off,
-                size: unaligned_sz,
-            },
-        )?;
-        match recv_json(&mut reader)? {
-            ControlResp::Done { crc32, .. } => {
-                ensure!(
-                    crc32 == unaligned_crc,
-                    "remote unaligned CRC mismatch after Phase 2"
-                );
-            }
-            other => anyhow::bail!("expected Done, got {other:?}"),
-        }
-    }
-
-    send_json(&mut writer, &ControlReq::Quit)?;
-    let _done: ControlResp = recv_json(&mut reader)?;
-
-    print_report(&report);
-    if let Some(path) = json_out {
+    print_report(&session.report);
+    if let Some(path) = opts.json_out {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        std::fs::write(path, serde_json::to_string_pretty(&session.report)?)?;
         eprintln!("wrote JSON report to {}", path.display());
     }
     Ok(())

@@ -31,38 +31,33 @@ impl TestCluster {
         node_ids: &[u32],
         extra_args: &[&str],
     ) -> Self {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("u4rd-it-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("cluster.toml");
-        fs::write(&cfg, config_toml).unwrap();
-        Self::spawn_with_args(dir, node_ids, Some(&cfg), false, extra_args)
+        Self::spawn_with_args("u4rd-it", Some(config_toml), node_ids, false, extra_args)
     }
 
     pub(super) fn spawn_inner(config_toml: &str, node_ids: &[u32], controlled_stop: bool) -> Self {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("u4rd-it-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("cluster.toml");
-        fs::write(&cfg, config_toml).unwrap();
-        Self::spawn_with_args(dir, node_ids, Some(&cfg), controlled_stop, &[])
+        Self::spawn_with_args("u4rd-it", Some(config_toml), node_ids, controlled_stop, &[])
     }
 
     #[allow(dead_code)] // Used by rdma_integration; shared with bench_smoke.
     pub(super) fn spawn_zero_config() -> Self {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("u4rd-zero-cfg-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self::spawn_with_args(dir, &[0, 1], None, false, &[])
+        Self::spawn_with_args("u4rd-zero-cfg", None, &[0, 1], false, &[])
     }
 
     fn spawn_with_args(
-        dir: PathBuf,
+        prefix: &str,
+        config_toml: Option<&str>,
         node_ids: &[u32],
-        cfg: Option<&Path>,
         controlled_stop: bool,
         extra_args: &[&str],
     ) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = config_toml.map(|toml| {
+            let path = dir.join("cluster.toml");
+            fs::write(&path, toml).unwrap();
+            path
+        });
         let emu_dir = dir.join("emu");
         fs::create_dir_all(&emu_dir).unwrap();
 
@@ -76,7 +71,7 @@ impl TestCluster {
         for &node in node_ids {
             let sock = cluster.dir.join(format!("n{node}.sock"));
             let mut command = Command::new(bin);
-            if let Some(cfg) = cfg {
+            if let Some(cfg) = cfg.as_deref() {
                 command.args([
                     "--config",
                     cfg.to_str().unwrap(),
