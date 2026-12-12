@@ -87,12 +87,89 @@ struct Port {
     data_rx_bytes: u64,
 }
 
+impl Port {
+    #[inline]
+    fn weighted_queue_cost(&self, num_vcs: usize) -> u64 {
+        let queued = self.tx_vc[..num_vcs]
+            .iter()
+            .map(|q| q.len() as u64)
+            .sum::<u64>()
+            * CHUNK as u64
+            + self.inflight_bytes;
+        ((queued as u128).saturating_mul(self.cost_scale_fp as u128) >> 20) as u64
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SelectedPort {
     port_idx: usize,
     vc: usize,
     path_id: usize,
     assigned: Option<(usize, u8)>,
+}
+
+#[derive(Default)]
+struct BlockedHops {
+    hops: [NodeId; 16],
+    count: usize,
+    overflow: bool,
+}
+
+impl BlockedHops {
+    #[inline]
+    fn is_blocked(&self, next_hop: Option<NodeId>) -> bool {
+        self.overflow || next_hop.is_some_and(|n| self.hops[..self.count].contains(&n))
+    }
+
+    #[inline]
+    fn record(&mut self, next_hop: Option<NodeId>) {
+        if let Some(n) = next_hop
+            && self.count < self.hops.len()
+        {
+            self.hops[self.count] = n;
+            self.count += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+#[inline]
+fn can_assign_packet(
+    assignments: &FastMap<(u32, u32, u64, u64), (usize, u8)>,
+    header: &FrameHeader,
+    assigned_port: Option<(usize, u8)>,
+) -> bool {
+    !(header.kind.is_data_plane()
+        && header.total <= CHUNK as u64
+        && assigned_port.is_none()
+        && header.offset + header.length as u64 != header.total
+        && assignments.len() >= 2048)
+}
+
+#[inline]
+fn update_assignments(
+    assignments: &mut FastMap<(u32, u32, u64, u64), (usize, u8)>,
+    header: &FrameHeader,
+    port_idx: usize,
+    path_id: usize,
+    assigned_port: Option<(usize, u8)>,
+) {
+    if header.kind.is_data_plane() && header.total <= CHUNK as u64 {
+        let key = (
+            header.source,
+            header.destination,
+            header.connection,
+            header.request,
+        );
+        if header.offset + header.length as u64 == header.total {
+            if assigned_port.is_some() {
+                assignments.remove(&key);
+            }
+        } else if assigned_port.is_none() {
+            assignments.insert(key, (port_idx, path_id as u8));
+        }
+    }
 }
 
 struct RouteTable {
@@ -146,28 +223,31 @@ impl RouteTable {
             .then_some(src as usize * self.route_stride + dst as usize)
     }
 
-    fn tx_route(&self, src: NodeId, dst: NodeId, path_id: usize) -> Option<(NodeId, usize)> {
+    fn find_route(
+        &self,
+        flat: &[Option<(NodeId, u8)>],
+        map: &FastMap<(NodeId, NodeId, u8), (NodeId, u8)>,
+        src: NodeId,
+        dst: NodeId,
+        path_id: usize,
+    ) -> Option<(NodeId, usize)> {
         if path_id >= MAX_ROUTE_PATHS {
             return None;
         }
         let entry = if let Some(pair) = self.flat_pair(src, dst) {
-            self.tx_routes_flat[pair * MAX_ROUTE_PATHS + path_id]
+            flat[pair * MAX_ROUTE_PATHS + path_id]
         } else {
-            self.tx_routes.get(&(src, dst, path_id as u8)).copied()
+            map.get(&(src, dst, path_id as u8)).copied()
         };
-        entry.map(|(next, vc)| (next, vc as usize))
+        entry.map(|(hop, vc)| (hop, vc as usize))
+    }
+
+    fn tx_route(&self, src: NodeId, dst: NodeId, path_id: usize) -> Option<(NodeId, usize)> {
+        self.find_route(&self.tx_routes_flat, &self.tx_routes, src, dst, path_id)
     }
 
     fn rx_route(&self, src: NodeId, dst: NodeId, path_id: usize) -> Option<(NodeId, usize)> {
-        if path_id >= MAX_ROUTE_PATHS {
-            return None;
-        }
-        let entry = if let Some(pair) = self.flat_pair(src, dst) {
-            self.rx_routes_flat[pair * MAX_ROUTE_PATHS + path_id]
-        } else {
-            self.rx_routes.get(&(src, dst, path_id as u8)).copied()
-        };
-        entry.map(|(prev, vc)| (prev, vc as usize))
+        self.find_route(&self.rx_routes_flat, &self.rx_routes, src, dst, path_id)
     }
 
     fn path_count(&self, src: NodeId, dst: NodeId) -> usize {
@@ -250,14 +330,7 @@ impl RouteTable {
                     if !p.ready || p.control.len() >= depth * 4 {
                         continue;
                     }
-                    let queued: u64 = p.tx_vc[..self.num_vcs]
-                        .iter()
-                        .map(|q| q.len() as u64)
-                        .sum::<u64>()
-                        * CHUNK as u64
-                        + p.inflight_bytes;
-                    let cost =
-                        ((queued as u128).saturating_mul(p.cost_scale_fp as u128) >> 20) as u64;
+                    let cost = p.weighted_queue_cost(self.num_vcs);
                     let candidate = (cost, p.data_tx_bytes);
                     if candidate < score {
                         score = candidate;
@@ -325,14 +398,7 @@ impl RouteTable {
                     if !p.ready || p.tx_vc[vc].len() >= depth {
                         continue;
                     }
-                    let queued: u64 = p.tx_vc[..self.num_vcs]
-                        .iter()
-                        .map(|q| q.len() as u64)
-                        .sum::<u64>()
-                        * CHUNK as u64
-                        + p.inflight_bytes;
-                    let cost =
-                        ((queued as u128).saturating_mul(p.cost_scale_fp as u128) >> 20) as u64;
+                    let cost = p.weighted_queue_cost(self.num_vcs);
                     let credit_stalled = p.credits[vc] == 0;
                     let candidate = (
                         credit_stalled,
@@ -389,13 +455,7 @@ impl RouteTable {
             {
                 continue;
             }
-            let queued: u64 = p.tx_vc[..self.num_vcs]
-                .iter()
-                .map(|q| q.len() as u64)
-                .sum::<u64>()
-                * CHUNK as u64
-                + p.inflight_bytes;
-            let cost = ((queued as u128).saturating_mul(p.cost_scale_fp as u128) >> 20) as u64;
+            let cost = p.weighted_queue_cost(self.num_vcs);
             let credit_stalled = data && p.credits[vc] == 0;
             let candidate = (
                 credit_stalled,
@@ -838,50 +898,30 @@ impl Fabric {
             } else {
                 p.backend.can_submit_direct()
             }
+            && can_assign_packet(&self.assignments, &header, assigned_port)
+            && p.backend.try_submit_with(&header, fill)?.is_some()
         {
-            let key = (
-                header.source,
-                header.destination,
-                header.connection,
-                header.request,
-            );
-            let can_assign = !(data
-                && header.total <= CHUNK as u64
-                && assigned_port.is_none()
-                && header.offset + header.length as u64 != header.total
-                && self.assignments.len() >= 2048);
-            if can_assign && p.backend.try_submit_with(&header, fill)?.is_some() {
-                if !matches!(
-                    header.kind,
-                    Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong
-                ) {
-                    p.last_transfer = Some(now);
-                }
-                p.inflight_bytes += header.wire_len() as u64;
-                if data {
-                    p.credits[vc] -= 1;
-                    p.vc_turn = (vc + 1) % num_vcs;
-                    p.control_burst = 0;
-                } else {
-                    p.control_burst += 1;
-                }
-                if header.counts_data_bytes() {
-                    self.data_tx_bytes += header.length as u64;
-                    p.data_tx_bytes += header.length as u64;
-                }
-                self.transmitted += 1;
-                if data && header.total <= CHUNK as u64 {
-                    let last = header.offset + header.length as u64 == header.total;
-                    if last {
-                        if assigned_port.is_some() {
-                            self.assignments.remove(&key);
-                        }
-                    } else if assigned_port.is_none() {
-                        self.assignments.insert(key, (i, path_id as u8));
-                    }
-                }
-                return Ok(true);
+            if !matches!(
+                header.kind,
+                Kind::Hello | Kind::HelloAck | Kind::Ping | Kind::Pong
+            ) {
+                p.last_transfer = Some(now);
             }
+            p.inflight_bytes += header.wire_len() as u64;
+            if data {
+                p.credits[vc] -= 1;
+                p.vc_turn = (vc + 1) % num_vcs;
+                p.control_burst = 0;
+            } else {
+                p.control_burst += 1;
+            }
+            if header.counts_data_bytes() {
+                self.data_tx_bytes += header.length as u64;
+                p.data_tx_bytes += header.length as u64;
+            }
+            self.transmitted += 1;
+            update_assignments(&mut self.assignments, &header, i, path_id, assigned_port);
+            return Ok(true);
         }
 
         let packet = self.pool.packet_with(header, length, fill)?;
@@ -942,28 +982,18 @@ impl Fabric {
             packet.header.set_routing(vc, path_id);
         }
         self.apply_checksum_flag(&mut packet.header);
-        let data = packet.header.kind.is_data_plane();
-        let key = (
-            packet.header.source,
-            packet.header.destination,
-            packet.header.connection,
-            packet.header.request,
-        );
-        if data && packet.header.total <= CHUNK as u64 {
-            let last = packet.header.offset + packet.header.length as u64 == packet.header.total;
-            if last {
-                if assigned_port.is_some() {
-                    self.assignments.remove(&key);
-                }
-            } else if assigned_port.is_none() {
-                if self.assignments.len() >= 2048 {
-                    return Ok(false);
-                }
-                self.assignments.insert(key, (port_idx, path_id as u8));
-            }
+        if !can_assign_packet(&self.assignments, &packet.header, assigned_port) {
+            return Ok(false);
         }
+        update_assignments(
+            &mut self.assignments,
+            &packet.header,
+            port_idx,
+            path_id,
+            assigned_port,
+        );
         let p = &mut self.ports[port_idx];
-        if data {
+        if packet.header.kind.is_data_plane() {
             p.tx_vc[vc].push_back(packet);
         } else {
             p.control.push_back(packet);
@@ -1278,6 +1308,38 @@ impl Fabric {
         Ok(())
     }
 
+    fn try_select_transit(
+        &self,
+        header: &FrameHeader,
+        blocked: &mut BlockedHops,
+    ) -> Result<Option<(u32, SelectedPort, Option<NodeId>)>> {
+        let next_hop = self
+            .route_table
+            .tx_route(header.source, header.destination, header.route_path())
+            .map(|(n, _)| n);
+        if blocked.is_blocked(next_hop) {
+            return Ok(None);
+        }
+        let Some(next_hops) = header.hops.checked_sub(1).filter(|&hops| hops > 0) else {
+            return Err(Error::Protocol("expired hop limit"));
+        };
+        let Some(selected) = self.route_table.select_port(
+            &self.ports,
+            usize::MAX,
+            &[],
+            self.node,
+            &self.routes,
+            self.depth,
+            &self.assignments,
+            header,
+        )?
+        else {
+            blocked.record(next_hop);
+            return Ok(None);
+        };
+        Ok(Some((next_hops, selected, next_hop)))
+    }
+
     fn progress(
         &mut self,
         now: Instant,
@@ -1444,16 +1506,7 @@ impl Fabric {
                             && egress.control_burst < 16
                             && egress.backend.can_submit_direct()
                     };
-                    if !direct_ready {
-                        return Ok(false);
-                    }
-                    let key = (h.source, h.destination, h.connection, h.request);
-                    let can_assign = !(data_credit
-                        && h.total <= CHUNK as u64
-                        && assigned_port.is_none()
-                        && h.offset + h.length as u64 != h.total
-                        && assignments.len() >= 2048);
-                    if !can_assign {
+                    if !direct_ready || !can_assign_packet(assignments, &h, assigned_port) {
                         return Ok(false);
                     }
                     let mut fwd_h = h;
@@ -1491,16 +1544,7 @@ impl Fabric {
                         *f_data_tx += bytes;
                         egress.data_tx_bytes += bytes;
                     }
-                    if data_credit && fwd_h.total <= CHUNK as u64 {
-                        let last = fwd_h.offset + fwd_h.length as u64 == fwd_h.total;
-                        if last {
-                            if assigned_port.is_some() {
-                                assignments.remove(&key);
-                            }
-                        } else if assigned_port.is_none() {
-                            assignments.insert(key, (egress_idx, tx_path_id as u8));
-                        }
-                    }
+                    update_assignments(assignments, &fwd_h, egress_idx, tx_path_id, assigned_port);
                     if !forwarded_ports.contains(&egress_idx) {
                         forwarded_ports.push(egress_idx);
                     }
@@ -1645,9 +1689,7 @@ impl Fabric {
             // Drain incoming_control
             {
                 let mut local_blocked = false;
-                let mut blocked_hops = [0 as NodeId; 16];
-                let mut blocked_count = 0usize;
-                let mut overflow_blocked = false;
+                let mut blocked = BlockedHops::default();
                 let mut idx = 0usize;
                 let mut moved = 0usize;
                 while moved < 64 && idx < self.ports[i].incoming_control.len() {
@@ -1672,55 +1714,21 @@ impl Fabric {
                             idx += 1;
                         }
                     } else {
-                        let path_id = header.route_path();
-                        let next_hop = self
-                            .route_table
-                            .tx_route(header.source, header.destination, path_id)
-                            .map(|(n, _)| n);
-                        if overflow_blocked
-                            || next_hop.is_some_and(|n| blocked_hops[..blocked_count].contains(&n))
-                        {
-                            idx += 1;
-                            continue;
-                        }
-                        let Some(next_hops) = header.hops.checked_sub(1).filter(|&hops| hops > 0)
+                        let Some((next_hops, selected, _)) =
+                            self.try_select_transit(&header, &mut blocked)?
                         else {
-                            return Err(Error::Protocol("expired hop limit"));
-                        };
-                        let selected = self.route_table.select_port(
-                            &self.ports,
-                            usize::MAX,
-                            &[],
-                            self.node,
-                            &self.routes,
-                            self.depth,
-                            &self.assignments,
-                            &header,
-                        )?;
-                        let Some(SelectedPort {
-                            port_idx: egress_port,
-                            vc,
-                            path_id: pid,
-                            assigned: assigned_port,
-                        }) = selected
-                        else {
-                            if let Some(n) = next_hop {
-                                if blocked_count < blocked_hops.len() {
-                                    blocked_hops[blocked_count] = n;
-                                    blocked_count += 1;
-                                } else {
-                                    overflow_blocked = true;
-                                }
-                            } else {
-                                overflow_blocked = true;
-                            }
                             idx += 1;
                             continue;
                         };
                         let mut packet = self.ports[i].incoming_control.remove(idx).unwrap();
                         packet.header.hops = next_hops;
-                        let enqueued =
-                            self.enqueue_selected(packet, egress_port, vc, pid, assigned_port)?;
+                        let enqueued = self.enqueue_selected(
+                            packet,
+                            selected.port_idx,
+                            selected.vc,
+                            selected.path_id,
+                            selected.assigned,
+                        )?;
                         debug_assert!(enqueued);
                         self.forwarded += 1;
                         moved += 1;
@@ -1732,9 +1740,7 @@ impl Fabric {
             // Drain each data VC independently so a stalled transit VC never blocks direct or other VCs.
             for vc in 0..num_vcs {
                 let mut local_blocked = false;
-                let mut blocked_hops = [0 as NodeId; 16];
-                let mut blocked_count = 0usize;
-                let mut overflow_blocked = false;
+                let mut blocked = BlockedHops::default();
                 let mut idx = 0usize;
                 let mut moved = 0usize;
                 while moved < 64 && idx < self.ports[i].incoming_vc[vc].len() {
@@ -1760,79 +1766,26 @@ impl Fabric {
                             idx += 1;
                         }
                     } else {
-                        let path_id = header.route_path();
-                        let next_hop = self
-                            .route_table
-                            .tx_route(header.source, header.destination, path_id)
-                            .map(|(n, _)| n);
-                        if overflow_blocked
-                            || next_hop.is_some_and(|n| blocked_hops[..blocked_count].contains(&n))
-                        {
-                            idx += 1;
-                            continue;
-                        }
-                        let Some(next_hops) = header.hops.checked_sub(1).filter(|&hops| hops > 0)
+                        let Some((next_hops, selected, next_hop)) =
+                            self.try_select_transit(&header, &mut blocked)?
                         else {
-                            return Err(Error::Protocol("expired hop limit"));
-                        };
-                        let selected = self.route_table.select_port(
-                            &self.ports,
-                            usize::MAX,
-                            &[],
-                            self.node,
-                            &self.routes,
-                            self.depth,
-                            &self.assignments,
-                            &header,
-                        )?;
-                        let Some(SelectedPort {
-                            port_idx: egress_port,
-                            vc: tx_vc,
-                            path_id: pid,
-                            assigned: assigned_port,
-                        }) = selected
-                        else {
-                            if let Some(n) = next_hop {
-                                if blocked_count < blocked_hops.len() {
-                                    blocked_hops[blocked_count] = n;
-                                    blocked_count += 1;
-                                } else {
-                                    overflow_blocked = true;
-                                }
-                            } else {
-                                overflow_blocked = true;
-                            }
                             idx += 1;
                             continue;
                         };
-                        let key = (
-                            header.source,
-                            header.destination,
-                            header.connection,
-                            header.request,
-                        );
-                        let cap_blocked = header.total <= CHUNK as u64
-                            && assigned_port.is_none()
-                            && header.offset + header.length as u64 != header.total
-                            && self.assignments.len() >= 2048;
-                        if cap_blocked {
-                            if let Some(n) = next_hop {
-                                if blocked_count < blocked_hops.len() {
-                                    blocked_hops[blocked_count] = n;
-                                    blocked_count += 1;
-                                } else {
-                                    overflow_blocked = true;
-                                }
-                            } else {
-                                overflow_blocked = true;
-                            }
+                        if !can_assign_packet(&self.assignments, &header, selected.assigned) {
+                            blocked.record(next_hop);
                             idx += 1;
                             continue;
                         }
-                        let _ = key;
                         let mut packet = self.ports[i].incoming_vc[vc].remove(idx).unwrap();
                         packet.header.hops = next_hops;
-                        if self.enqueue_selected(packet, egress_port, tx_vc, pid, assigned_port)? {
+                        if self.enqueue_selected(
+                            packet,
+                            selected.port_idx,
+                            selected.vc,
+                            selected.path_id,
+                            selected.assigned,
+                        )? {
                             self.forwarded += 1;
                             self.return_credit(i, vc, 1)?;
                             moved += 1;

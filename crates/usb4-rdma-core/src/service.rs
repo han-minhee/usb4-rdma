@@ -542,49 +542,29 @@ impl Service {
                     continue;
                 };
                 let pkt = &oob.scratch[..n];
-                match dest {
-                    OobDest::Node(peer) => {
-                        if !oob.config.peers.contains(&peer) {
-                            continue;
-                        }
-                        let h = FrameHeader::control(
-                            Kind::OobPacket,
-                            self.state.node,
-                            peer,
-                            self.state.epoch,
-                        );
-                        match self.fabric.try_send_direct_at(h, n, now, &mut |out| {
-                            out.copy_from_slice(pkt);
-                            Ok(())
-                        }) {
-                            Ok(true) => {
-                                oob.tx_packets = oob.tx_packets.saturating_add(1);
-                                progress = true;
-                            }
-                            Ok(false) | Err(Error::Exhausted) => {}
-                            Err(err) => return Err(err),
-                        }
+                for &peer in &oob.config.peers {
+                    if !matches!(dest, OobDest::Broadcast) && dest != OobDest::Node(peer) {
+                        continue;
                     }
-                    OobDest::Broadcast => {
-                        for &peer in &oob.config.peers {
-                            let h = FrameHeader::control(
-                                Kind::OobPacket,
-                                self.state.node,
-                                peer,
-                                self.state.epoch,
-                            );
-                            match self.fabric.try_send_direct_at(h, n, now, &mut |out| {
-                                out.copy_from_slice(pkt);
-                                Ok(())
-                            }) {
-                                Ok(true) => {
-                                    oob.tx_packets = oob.tx_packets.saturating_add(1);
-                                    progress = true;
-                                }
-                                Ok(false) | Err(Error::Exhausted) => {}
-                                Err(err) => return Err(err),
-                            }
+                    let h = FrameHeader::control(
+                        Kind::OobPacket,
+                        self.state.node,
+                        peer,
+                        self.state.epoch,
+                    );
+                    match self.fabric.try_send_direct_at(h, n, now, &mut |out| {
+                        out.copy_from_slice(pkt);
+                        Ok(())
+                    }) {
+                        Ok(true) => {
+                            oob.tx_packets = oob.tx_packets.saturating_add(1);
+                            progress = true;
                         }
+                        Ok(false) | Err(Error::Exhausted) => {}
+                        Err(err) => return Err(err),
+                    }
+                    if matches!(dest, OobDest::Node(_)) {
+                        break;
                     }
                 }
             }
@@ -628,14 +608,7 @@ impl Service {
                     ControlEvent::RegMr { fd, len, access } => {
                         progress = true;
                         let reply = mr_reg_reply(self.state.mrs.register(ci, fd, len, access));
-                        if self.state.clients[ci]
-                            .as_mut()
-                            .unwrap()
-                            .ipc
-                            .reply_control(reply)
-                            .is_err()
-                        {
-                            self.state.drop_client(ci)?;
+                        if !self.state.reply_or_drop(ci, reply)? {
                             continue;
                         }
                     }
@@ -643,14 +616,7 @@ impl Service {
                         progress = true;
                         let reply =
                             mr_reg_reply(self.state.mrs.register_dmabuf(ci, fd, len, access));
-                        if self.state.clients[ci]
-                            .as_mut()
-                            .unwrap()
-                            .ipc
-                            .reply_control(reply)
-                            .is_err()
-                        {
-                            self.state.drop_client(ci)?;
+                        if !self.state.reply_or_drop(ci, reply)? {
                             continue;
                         }
                     }
@@ -663,14 +629,7 @@ impl Service {
                                     mr_id,
                                     rkey: 0,
                                 };
-                                if self.state.clients[ci]
-                                    .as_mut()
-                                    .unwrap()
-                                    .ipc
-                                    .reply_control(reply)
-                                    .is_err()
-                                {
-                                    self.state.drop_client(ci)?;
+                                if !self.state.reply_or_drop(ci, reply)? {
                                     continue;
                                 }
                             }
@@ -687,14 +646,7 @@ impl Service {
                                     mr_id,
                                     rkey: 0,
                                 };
-                                if self.state.clients[ci]
-                                    .as_mut()
-                                    .unwrap()
-                                    .ipc
-                                    .reply_control(reply)
-                                    .is_err()
-                                {
-                                    self.state.drop_client(ci)?;
+                                if !self.state.reply_or_drop(ci, reply)? {
                                     continue;
                                 }
                             }
@@ -834,21 +786,8 @@ impl Service {
             if c.active_jobs.is_power_of_two() {
                 let si = c.active_jobs.trailing_zeros() as usize;
                 if let Some(job) = c.jobs[si] {
-                    let idle_wait =
-                        job.d.op == OP_ACCEPT || (job.d.op == OP_RECV && job.phase == 0);
-                    if !idle_wait
-                        && expire_inbound
-                        && now.saturating_duration_since(job.started) > self.state.timeout
-                    {
-                        eprintln!(
-                            "IPC operation timed out (op={}, phase={}, peer={}, connection={})",
-                            job.d.op, job.phase, job.d.peer, job.d.connection
-                        );
-                        self.state.drop_client(ci)?;
-                        progress = true;
-                    } else {
-                        progress |= self.state.advance(&mut self.fabric, ci, si, job, now)?;
-                    }
+                    let (progressed, _) = self.step_job(ci, si, job, now, expire_inbound)?;
+                    progress |= progressed;
                 }
                 continue;
             }
@@ -878,20 +817,11 @@ impl Service {
                 let Some(job) = self.state.clients[ci].as_ref().and_then(|c| c.jobs[si]) else {
                     continue;
                 };
-                let idle_wait = job.d.op == OP_ACCEPT || (job.d.op == OP_RECV && job.phase == 0);
-                if !idle_wait
-                    && expire_inbound
-                    && now.saturating_duration_since(job.started) > self.state.timeout
-                {
-                    eprintln!(
-                        "IPC operation timed out (op={}, phase={}, peer={}, connection={})",
-                        job.d.op, job.phase, job.d.peer, job.d.connection
-                    );
-                    self.state.drop_client(ci)?;
-                    progress = true;
+                let (progressed, dropped) = self.step_job(ci, si, job, now, expire_inbound)?;
+                progress |= progressed;
+                if dropped {
                     break;
                 }
-                progress |= self.state.advance(&mut self.fabric, ci, si, job, now)?;
             }
         }
 
@@ -900,6 +830,32 @@ impl Service {
         self.fabric.flush_tx()?;
 
         Ok(progress)
+    }
+
+    fn step_job(
+        &mut self,
+        ci: usize,
+        si: usize,
+        job: Job,
+        now: Instant,
+        expire_inbound: bool,
+    ) -> Result<(bool, bool)> {
+        let idle_wait = job.d.op == OP_ACCEPT || (job.d.op == OP_RECV && job.phase == 0);
+        if !idle_wait
+            && expire_inbound
+            && now.saturating_duration_since(job.started) > self.state.timeout
+        {
+            eprintln!(
+                "IPC operation timed out (op={}, phase={}, peer={}, connection={})",
+                job.d.op, job.phase, job.d.peer, job.d.connection
+            );
+            self.state.drop_client(ci)?;
+            return Ok((true, true));
+        }
+        Ok((
+            self.state.advance(&mut self.fabric, ci, si, job, now)?,
+            false,
+        ))
     }
 
     fn flush_outgoing(
@@ -950,6 +906,20 @@ fn mr_reg_reply(res: Result<(u64, u64)>) -> ControlReply {
 }
 
 impl ServiceState {
+    fn reply_or_drop(&mut self, ci: usize, reply: ControlReply) -> Result<bool> {
+        if self.clients[ci]
+            .as_mut()
+            .unwrap()
+            .ipc
+            .reply_control(reply)
+            .is_err()
+        {
+            self.drop_client(ci)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn header(&self, kind: Kind, d: Descriptor) -> FrameHeader {
         let mut h = FrameHeader::control(kind, self.node, d.peer, self.epoch);
         h.connection = d.connection;
@@ -1367,6 +1337,40 @@ impl ServiceState {
         self.failed_inbound_writes.push_back(key);
     }
 
+    fn fail_inbound_rdma_write(
+        &mut self,
+        h: FrameHeader,
+        key: (u32, u64, u64),
+        status: i32,
+    ) -> Result<()> {
+        if !self.inbound_writes.is_empty() {
+            self.inbound_writes.remove(&key);
+        }
+        self.record_failed_inbound_write(key);
+        self.send_op_error(h.source, h.connection, h.request, ERR_OP_RDMA_WRITE, status)
+    }
+
+    fn finish_inbound_rdma_write(&mut self, client: usize, h: FrameHeader) -> Result<()> {
+        if h.flags & FLAG_WITH_IMM != 0
+            && !self.try_direct_imm_notice(client, h.source, h.connection, h.aux, h.tag_or_imm)?
+        {
+            Self::push(
+                &mut self.imm_notices,
+                ImmNotice {
+                    peer: h.source,
+                    connection: h.connection,
+                    byte_len: h.aux,
+                    imm_data: h.tag_or_imm,
+                },
+            )?;
+        }
+        let mut ack = FrameHeader::control(Kind::RdmaWriteAck, self.node, h.source, self.epoch);
+        ack.connection = h.connection;
+        ack.request = h.request;
+        ack.aux = h.total;
+        Self::push(&mut self.outgoing, ack)
+    }
+
     fn incoming_raw(&mut self, h: FrameHeader, data: &[u8], now: Instant) -> Result<()> {
         match h.kind {
             Kind::Open => Self::push(&mut self.opens, h)?,
@@ -1507,16 +1511,7 @@ impl ServiceState {
                 }
                 if h.offset == 0 && data.len() as u64 == h.total && h.total <= WINDOW as u64 {
                     if !self.inbound_writes.is_empty() && self.inbound_writes.contains_key(&key) {
-                        self.inbound_writes.remove(&key);
-                        self.record_failed_inbound_write(key);
-                        self.send_op_error(
-                            h.source,
-                            h.connection,
-                            h.request,
-                            ERR_OP_RDMA_WRITE,
-                            STATUS_REMOTE_INVALID_REQ,
-                        )?;
-                        return Ok(());
+                        return self.fail_inbound_rdma_write(h, key, STATUS_REMOTE_INVALID_REQ);
                     }
                     if self
                         .mrs
@@ -1530,42 +1525,9 @@ impl ServiceState {
                         )
                         .is_err()
                     {
-                        self.record_failed_inbound_write(key);
-                        self.send_op_error(
-                            h.source,
-                            h.connection,
-                            h.request,
-                            ERR_OP_RDMA_WRITE,
-                            STATUS_REMOTE_ACCESS_ERR,
-                        )?;
-                        return Ok(());
+                        return self.fail_inbound_rdma_write(h, key, STATUS_REMOTE_ACCESS_ERR);
                     }
-                    if h.flags & FLAG_WITH_IMM != 0
-                        && !self.try_direct_imm_notice(
-                            conn.client,
-                            h.source,
-                            h.connection,
-                            h.aux,
-                            h.tag_or_imm,
-                        )?
-                    {
-                        Self::push(
-                            &mut self.imm_notices,
-                            ImmNotice {
-                                peer: h.source,
-                                connection: h.connection,
-                                byte_len: h.aux,
-                                imm_data: h.tag_or_imm,
-                            },
-                        )?;
-                    }
-                    let mut ack =
-                        FrameHeader::control(Kind::RdmaWriteAck, self.node, h.source, self.epoch);
-                    ack.connection = h.connection;
-                    ack.request = h.request;
-                    ack.aux = h.total;
-                    Self::push(&mut self.outgoing, ack)?;
-                    return Ok(());
+                    return self.finish_inbound_rdma_write(conn.client, h);
                 }
                 let previous = if self.inbound_writes.is_empty() {
                     None
@@ -1612,18 +1574,7 @@ impl ServiceState {
                     None
                 };
                 if let Some(status) = status {
-                    if previous.is_some() {
-                        self.inbound_writes.remove(&key);
-                    }
-                    self.record_failed_inbound_write(key);
-                    self.send_op_error(
-                        h.source,
-                        h.connection,
-                        h.request,
-                        ERR_OP_RDMA_WRITE,
-                        status,
-                    )?;
-                    return Ok(());
+                    return self.fail_inbound_rdma_write(h, key, status);
                 }
                 let received_bytes = previous.map_or(0, |entry| entry.received_bytes) + data.len();
                 let complete = received_bytes == total;
@@ -1631,6 +1582,7 @@ impl ServiceState {
                     if previous.is_some() {
                         self.inbound_writes.remove(&key);
                     }
+                    self.finish_inbound_rdma_write(conn.client, h)?;
                 } else if let Some(entry) = self.inbound_writes.get_mut(&key) {
                     entry.received_bytes = received_bytes;
                     entry.bitmap = bitmap?;
@@ -1645,33 +1597,6 @@ impl ServiceState {
                             started: now,
                         },
                     );
-                }
-                if complete {
-                    if h.flags & FLAG_WITH_IMM != 0
-                        && !self.try_direct_imm_notice(
-                            conn.client,
-                            h.source,
-                            h.connection,
-                            h.aux,
-                            h.tag_or_imm,
-                        )?
-                    {
-                        Self::push(
-                            &mut self.imm_notices,
-                            ImmNotice {
-                                peer: h.source,
-                                connection: h.connection,
-                                byte_len: h.aux,
-                                imm_data: h.tag_or_imm,
-                            },
-                        )?;
-                    }
-                    let mut ack =
-                        FrameHeader::control(Kind::RdmaWriteAck, self.node, h.source, self.epoch);
-                    ack.connection = h.connection;
-                    ack.request = h.request;
-                    ack.aux = h.total;
-                    Self::push(&mut self.outgoing, ack)?;
                 }
             }
             Kind::RdmaWriteAck => {

@@ -1,0 +1,3 @@
+[alias]
+test-proto-short = "test --quiet --locked -p usb4-proto"
+clippy-linux-short = "clippy --quiet --locked --target x86_64-unknown-linux-gnu -p usb4-proto -p usb4-stream-hal -p usb4-sim -p usb4-gpu-staging -p usb4-rdma-core -p usb4-rdma -p usb4-rdma-ctl -p usb4-llama-rpc -p usb4-ofi-provider --lib --bins --examples --message-format=short -- -D warnings"
