@@ -1,12 +1,67 @@
 :root {
+  --usb4-teal: #087365;
+  --usb4-teal-strong: #135e59;
+  --usb4-teal-soft: #67cdb4;
   --md-primary-fg-color: #152e41;
-  --md-accent-fg-color: #087365;
-  --md-typeset-a-color: #096b62;
+  --md-accent-fg-color: var(--usb4-teal);
+  --md-typeset-a-color: var(--usb4-teal);
 }
+
+[data-md-color-scheme="slate"] {
+  --md-accent-fg-color: var(--usb4-teal-soft);
+  --md-accent-bg-color: var(--md-primary-fg-color);
+  --md-typeset-a-color: var(--usb4-teal-soft);
+}
+
 .md-header { box-shadow: none; }
-.md-tabs { border-bottom: 3px solid #67cdb4; }
-.md-typeset h1 { color: #152e41; font-weight: 650; letter-spacing: -.035em; }
-.md-typeset h2 { font-weight: 600; letter-spacing: -.02em; }
-.md-typeset .md-button { border-radius: .3rem; font-size: .78rem; padding: .55em 1em; }
-.md-typeset .md-button--primary { background: #135e59; border-color: #135e59; }
-.md-typeset .architecture { display: block; width: 100%; max-width: 42rem; margin: 1.4rem 0; }
+.md-tabs { border-bottom: 3px solid var(--usb4-teal-soft); }
+
+.md-typeset h1 {
+  color: var(--md-primary-fg-color);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+[data-md-color-scheme="slate"] .md-typeset h1 {
+  color: var(--md-default-fg-color);
+}
+.md-typeset h2 {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.md-typeset table :is(td, th) { font-variant-numeric: tabular-nums; }
+
+.md-typeset .md-button { border-radius: 0.3rem; font-size: 0.78rem; padding: 0.55em 1em; }
+.md-typeset .md-button--primary {
+  background: var(--usb4-teal-strong);
+  border-color: var(--usb4-teal-strong);
+}
+
+.md-typeset .link-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+}
+.md-typeset .link-row a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.25rem;
+}
+
+.md-typeset .architecture {
+  display: block;
+  width: 100%;
+  max-width: 42rem;
+  height: auto;
+  margin-block: 1.4rem;
+}
+
+.md-typeset img:not(.architecture) {
+  outline: 1px solid oklch(0 0 0 / 0.1);
+  outline-offset: -1px;
+}
+[data-md-color-scheme="slate"] .md-typeset img:not(.architecture) {
+  outline-color: oklch(1 0 0 / 0.1);
+}

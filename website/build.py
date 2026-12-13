@@ -31,7 +31,7 @@ def main():
         "Start both [emulated daemons](../docs/QUICKSTART.md#local-emulation) and run "
         "this example against their sockets. It clears the local buffer between the write "
         "and read, then checks the returned bytes. "
-        f"[Rust source]({REPO}/blob/{revision}/{EXAMPLE})\n\n"
+        f"[View round_trip.rs on GitHub]({REPO}/blob/{revision}/{EXAMPLE})\n\n"
         f"```rust\n{(ROOT / EXAMPLE).read_text(encoding='utf-8')}```\n")
     assets = {"docs/usb4-rdma-topology.svg": ROOT / "docs/usb4-rdma-topology.svg",
               "assets/project.css": SITE / "project.css"}
