@@ -75,7 +75,7 @@ One warmup burst and three measured bursts per cell. USB4 carried `29.85 GB` dur
 | 128 | 4 | **1.070 s** | 1.275 s | 40.68 tok/s | **41.95 tok/s** |
 | 128 | 8 | **1.722 s** | 2.242 s | 43.66 tok/s | **44.83 tok/s** |
 | 1,024 | 4 | 6.883 s | **6.624 s** | 21.84 tok/s | **22.62 tok/s** |
-| 1,024 | 8 | 12.537 s | **9.889 s (-21.1%)** | 21.92 tok/s | **22.97 tok/s (+4.8%)** |
+| 1,024 | 8 | 12.537 s | **9.889 s (−21.1%)** | 21.92 tok/s | **22.97 tok/s (+4.8%)** |
 
 The SGLang v0.5.23 GGUF loader preflight rejected the Flash Next model type with `Unknown gguf model_type: qwen4_exp`. A fresh peer-to-head TCP check also failed on the benchmark network, where RCCL had stopped during bootstrap. No full-model SGLang serving rates were collected. [SGLang loader](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/model_loader/loader.py#L3039-L3090) · [SGLang Flash Next deployment](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next)
 
@@ -96,7 +96,7 @@ Two-rank BF16 AllReduce (Ring, Simple, 1 channel, slower rank reported):
 
 ### Two-host ROCm inference
 
-[Qwen TTFT](results/llm-qwen-ttft.png) · [Qwen throughput](results/llm-qwen-throughput.png) · [Gemma TTFT](results/llm-gemma-ttft.png) · [Gemma throughput](results/llm-gemma-throughput.png) · [Receipts](results/llm.json)
+[Qwen TTFT](results/llm-qwen-ttft.png) · [Qwen throughput](results/llm-qwen-throughput.png) · [Gemma TTFT](results/llm-gemma-ttft.png) · [Gemma throughput](results/llm-gemma-throughput.png) · [LLM benchmark receipts](results/llm.json)
 
 SGLang `TP=2` (`--disable-custom-all-reduce`, 64 output tokens, 4 USB4 streams):
 

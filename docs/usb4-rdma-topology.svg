@@ -3,33 +3,33 @@
   <desc id="description">On each host, a Rust SDK client or adapter communicates with its local usb4-rdmad daemon over IPC. The daemons exchange data over USB4STREAM on one or more USB4 cables.</desc>
   <style>
     svg {
-      --canvas: #f2f6fb;
+      --canvas: #f3f7fa;
       --panel: #ffffff;
-      --border: #c9d6e7;
-      --text: #132741;
-      --muted: #445b76;
-      --client: #f3f7fc;
-      --daemon: #dce9ff;
-      --daemon-border: #a7c1ec;
-      --accent: #285db8;
-      --bridge: #3b70c4;
+      --border: #6d8296;
+      --text: #152e41;
+      --muted: #475d70;
+      --client: #f3f7fa;
+      --daemon: #e3f5f0;
+      --daemon-border: #197f71;
+      --accent: #087365;
+      --bridge: #087365;
     }
     @media (prefers-color-scheme: dark) {
       svg {
         --canvas: #0e1726;
-        --panel: #162238;
-        --border: #314766;
-        --text: #e9f1ff;
-        --muted: #adbed7;
-        --client: #1b2b43;
-        --daemon: #213b65;
-        --daemon-border: #44699f;
-        --accent: #bad5ff;
-        --bridge: #86b6ff;
+        --panel: #152436;
+        --border: #68829b;
+        --text: #ebf3fa;
+        --muted: #abc0d3;
+        --client: #1a2c42;
+        --daemon: #123638;
+        --daemon-border: #3ba895;
+        --accent: #67cdb4;
+        --bridge: #67cdb4;
       }
     }
     text { font: 15px system-ui, sans-serif; fill: var(--text); }
-    .heading { font-size: 18px; font-weight: 650; }
+    .heading { font-size: 18px; font-weight: 600; }
     .label { font-size: 13px; fill: var(--muted); }
     .command { font: 600 15px ui-monospace, Consolas, monospace; fill: var(--text); }
     .transport { font-size: 16px; font-weight: 700; fill: var(--accent); }
@@ -40,15 +40,15 @@
     .cable { fill: none; stroke: var(--bridge); stroke-width: 2.5; stroke-linecap: round; }
   </style>
 
-  <rect x="0.5" y="0.5" width="671" height="231" rx="20" fill="var(--canvas)" stroke="var(--border)"/>
-  <rect x="20.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
-  <rect x="452.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
+  <rect x="0.5" y="0.5" width="671" height="231" rx="42" fill="var(--canvas)" stroke="var(--border)"/>
+  <rect x="20.5" y="20.5" width="199" height="191" rx="22" class="panel"/>
+  <rect x="452.5" y="20.5" width="199" height="191" rx="22" class="panel"/>
 
   <text x="37" y="53" class="heading">host A</text>
   <text x="469" y="53" class="heading">host B</text>
 
-  <rect x="36.5" y="68.5" width="167" height="39" rx="10" class="client"/>
-  <rect x="468.5" y="68.5" width="167" height="39" rx="10" class="client"/>
+  <rect x="36.5" y="68.5" width="167" height="39" rx="6" class="client"/>
+  <rect x="468.5" y="68.5" width="167" height="39" rx="6" class="client"/>
   <text x="120" y="93" text-anchor="middle">Rust SDK / adapter</text>
   <text x="552" y="93" text-anchor="middle">Rust SDK / adapter</text>
 
@@ -57,8 +57,8 @@
   <text x="96" y="137" class="label">Local IPC</text>
   <text x="528" y="137" class="label">Local IPC</text>
 
-  <rect x="36.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
-  <rect x="468.5" y="157.5" width="167" height="39" rx="10" class="daemon"/>
+  <rect x="36.5" y="157.5" width="167" height="39" rx="6" class="daemon"/>
+  <rect x="468.5" y="157.5" width="167" height="39" rx="6" class="daemon"/>
   <text x="120" y="183" text-anchor="middle" class="command">usb4-rdmad</text>
   <text x="552" y="183" text-anchor="middle" class="command">usb4-rdmad</text>
 
