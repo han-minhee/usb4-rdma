@@ -7,29 +7,40 @@ use std::{
     ptr::NonNull,
 };
 
-const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200u32 as libc::Ioctl;
 const DMA_BUF_SYNC_READ: u64 = 1 << 0;
 const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
 const DMA_BUF_SYNC_START: u64 = 0 << 2;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
+#[cfg(target_os = "linux")]
+const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200u32 as libc::Ioctl;
+
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct DmaBufSync {
     flags: u64,
 }
 
 fn ioctl_dmabuf_sync(fd: RawFd, flags: u64) -> std::io::Result<()> {
-    let mut arg = DmaBufSync { flags };
-    loop {
-        // SAFETY: `fd` is an open owned descriptor and `arg` matches Linux `struct dma_buf_sync`.
-        let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut arg) };
-        if rc == 0 {
-            return Ok(());
+    #[cfg(target_os = "linux")]
+    {
+        let mut arg = DmaBufSync { flags };
+        loop {
+            // SAFETY: `fd` is an open owned descriptor and `arg` matches Linux `struct dma_buf_sync`.
+            let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut arg) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
-        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, flags);
+        Err(std::io::Error::from_raw_os_error(libc::ENOTTY))
     }
 }
 
@@ -74,40 +85,7 @@ impl SharedRegion {
     pub fn allocate(len: usize) -> Result<Self> {
         let page = page_size()?;
         let mapped_len = align_up(len, page)?;
-
-        let fd = {
-            use std::os::fd::FromRawFd;
-            // SAFETY: static NUL-terminated C string; returned FD is newly owned.
-            let raw = unsafe {
-                libc::memfd_create(
-                    c"u4rd-mr".as_ptr(),
-                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-                )
-            };
-            if raw < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            // SAFETY: raw is a valid newly created FD with no other Rust owner.
-            unsafe { OwnedFd::from_raw_fd(raw) }
-        };
-
-        // SAFETY: fd is live and mapped_len fits in off_t on 64-bit targets.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), mapped_len as libc::off_t) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-
-        // SAFETY: prevent peer resizing/truncation while keeping shared writes enabled.
-        if unsafe {
-            libc::fcntl(
-                fd.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
-            )
-        } < 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-
+        let fd = usb4_stream_hal::os::create_shared_mem_fd(c"u4rd-mr", mapped_len)?;
         Self::map_fd(fd, len, true)
     }
 
@@ -169,6 +147,7 @@ impl SharedRegion {
         if p == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error().into());
         }
+        #[cfg(target_os = "linux")]
         if mapped_len >= 2 * 1024 * 1024 {
             // SAFETY: `p` is a valid mmap region of `mapped_len` bytes; MADV_HUGEPAGE is advisory.
             unsafe {

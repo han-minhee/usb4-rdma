@@ -1,11 +1,15 @@
 pub mod affinity;
+pub mod auto;
 pub mod configfs;
 pub mod memory;
+pub mod os;
 pub mod power;
+pub mod rdma_verbs;
 pub mod stream;
 pub mod threaded;
-#[cfg(feature = "uring")]
+#[cfg(all(target_os = "linux", feature = "uring"))]
 pub mod uring;
+pub mod usb4_ip;
 
 use usb4_proto::{
     NodeId, Result,
@@ -13,9 +17,33 @@ use usb4_proto::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportKind {
     Usb4Stream,
+    ThunderboltRdma,
+    Usb4Ip,
     Emulated,
+}
+
+impl TransportKind {
+    /// Preference rank used by automatic path selection (higher is lower latency / preferred).
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::ThunderboltRdma => 4,
+            Self::Usb4Stream => 3,
+            Self::Usb4Ip => 2,
+            Self::Emulated => 1,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Usb4Stream => "usb4-stream",
+            Self::ThunderboltRdma => "thunderbolt-rdma",
+            Self::Usb4Ip => "usb4-ip",
+            Self::Emulated => "emulated",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +91,11 @@ pub trait StreamTransport: Send {
 
     fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
         None
+    }
+
+    /// True when the transport has buffered outgoing bytes waiting for `raw_fd` writability (`POLLOUT`).
+    fn has_pending_tx(&self) -> bool {
+        false
     }
 
     fn can_submit_direct(&self) -> bool {

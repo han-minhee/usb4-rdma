@@ -155,7 +155,11 @@ fn receive(
     let mut actual = [0; FRAME_BYTES];
     let mut offset = 0;
     transfer(deadline, |timeout| {
-        control.set_read_timeout(Some(timeout))?;
+        if let Err(err) = control.set_read_timeout(Some(timeout))
+            && err.kind() != io::ErrorKind::InvalidInput
+        {
+            return Err(err);
+        }
         let len = control.read(&mut actual[offset..])?;
         if len == 0 {
             return Err(io::Error::new(

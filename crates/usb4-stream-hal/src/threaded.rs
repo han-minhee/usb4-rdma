@@ -1,8 +1,9 @@
+use crate::os::{WakeChannel, drain_fd, wait_fds, wake_fd};
 use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
 use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, RawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
@@ -93,36 +94,14 @@ struct SharedRings {
     stop: AtomicBool,
     error: AtomicBool,
     cause: Mutex<Option<Error>>,
-    tx_wake_fd: OwnedFd,
-    rx_wake_fd: OwnedFd,
+    tx_wake: WakeChannel,
+    rx_wake: WakeChannel,
 }
 
 // SAFETY: SPSC protocol guarantees tx_slots are written only by the producer (Service)
 // and read only by the consumer (Worker), and rx_slots vice versa, synchronized via
-// Release/Acquire index updates; atomic flags and OwnedFds are thread-safe.
+// Release/Acquire index updates; atomic flags and WakeChannels are thread-safe.
 unsafe impl Sync for SharedRings {}
-
-fn create_eventfd() -> Result<OwnedFd> {
-    // SAFETY: valid eventfd flags; returned FD is newly owned if non-negative.
-    let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: raw is a live newly created eventfd descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-fn wake_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: val is initialized 8-byte stack buffer written to live eventfd.
-    let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
-}
-
-fn drain_eventfd(fd: RawFd) {
-    let mut val: u64 = 0;
-    // SAFETY: val is initialized 8-byte stack buffer read from nonblocking eventfd.
-    let _ = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), 8) };
-}
 
 enum RingKind {
     Generic(Arc<SharedRings>),
@@ -186,8 +165,8 @@ struct DirectRings {
     stop: AtomicBool,
     error: AtomicBool,
     cause: Mutex<Option<Error>>,
-    tx_wake_fd: OwnedFd,
-    rx_wake_fd: OwnedFd,
+    tx_wake: WakeChannel,
+    rx_wake: WakeChannel,
 }
 
 // SAFETY: tx_slots are written strictly by Service between tx_tail and tx_head and read by
@@ -210,8 +189,8 @@ pub struct ThreadedLink {
 impl ThreadedLink {
     pub fn spawn(mut backend: Box<dyn StreamTransport>, spin_us: u64) -> Result<Self> {
         let caps = backend.capabilities();
-        let tx_wake_fd = create_eventfd()?;
-        let rx_wake_fd = create_eventfd()?;
+        let tx_wake = WakeChannel::new()?;
+        let rx_wake = WakeChannel::new()?;
         let tx_slots: Vec<UnsafeCell<TxSlot>> = (0..RING_CAP)
             .map(|_| UnsafeCell::new(TxSlot::new()))
             .collect();
@@ -230,8 +209,8 @@ impl ThreadedLink {
             stop: AtomicBool::new(false),
             error: AtomicBool::new(false),
             cause: Mutex::new(None),
-            tx_wake_fd,
-            rx_wake_fd,
+            tx_wake,
+            rx_wake,
         });
         let r = rings.clone();
         let handle = thread::Builder::new()
@@ -240,7 +219,7 @@ impl ThreadedLink {
                 if let Err(e) = worker_loop(&mut *backend, &r, spin_us) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
-                    wake_eventfd(r.rx_wake_fd.as_raw_fd());
+                    r.rx_wake.wake();
                 }
                 let _ = backend.shutdown();
             })?;
@@ -277,8 +256,8 @@ impl ThreadedLink {
         poll_ready: bool,
         pin_core: Option<usize>,
     ) -> Result<Self> {
-        let tx_wake_fd = create_eventfd()?;
-        let rx_wake_fd = create_eventfd()?;
+        let tx_wake = WakeChannel::new()?;
+        let rx_wake = WakeChannel::new()?;
         let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..RING_CAP)
             .map(|_| UnsafeCell::new(DirectTxSlot::new()))
             .collect();
@@ -308,8 +287,8 @@ impl ThreadedLink {
             stop: AtomicBool::new(false),
             error: AtomicBool::new(false),
             cause: Mutex::new(None),
-            tx_wake_fd,
-            rx_wake_fd,
+            tx_wake,
+            rx_wake,
         });
         let r = rings.clone();
         let handle = thread::Builder::new()
@@ -321,7 +300,7 @@ impl ThreadedLink {
                 if let Err(e) = stream_worker_loop(&file, &r, spin_us, poll_ready) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
-                    wake_eventfd(r.rx_wake_fd.as_raw_fd());
+                    r.rx_wake.wake();
                 }
             })?;
         Ok(Self {
@@ -371,23 +350,13 @@ fn wait_for_work(
         },
     ];
     let nfds = if link_fd.is_some() { 2 } else { 1 };
-    let ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: if link_fd.is_some() {
-            10_000_000
-        } else {
-            25_000
-        },
+    let timeout = if link_fd.is_some() {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_micros(25)
     };
-    // SAFETY: fds has length nfds and ts is initialized.
-    let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
+    let ready = wait_fds(&mut fds[..nfds], timeout)?;
     worker_sleeping.store(false, Ordering::Release);
-    if ready < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error.into());
-        }
-    }
     if ready > 0
         && link_fd.is_some()
         && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
@@ -395,7 +364,7 @@ fn wait_for_work(
         return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
     }
     if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-        drain_eventfd(tx_wake);
+        drain_fd(tx_wake);
     }
     Ok(ready > 0)
 }
@@ -413,8 +382,8 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
     let mut spinning = true;
     let link_fd = backend.raw_fd();
     let busy_poll = link_fd.is_none();
-    let tx_wake = r.tx_wake_fd.as_raw_fd();
-    let rx_wake = r.rx_wake_fd.as_raw_fd();
+    let tx_wake = r.tx_wake.read_fd();
+    let rx_wake = r.rx_wake.write_fd();
     let mut idle_spins: u32 = 0;
     let mut pending_ids = VecDeque::with_capacity(RING_CAP);
 
@@ -529,7 +498,7 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             r.rx_tail.val.store(rx_t, Ordering::Release);
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
-                wake_eventfd(rx_wake);
+                wake_fd(rx_wake);
             }
         }
 
@@ -586,8 +555,8 @@ fn stream_worker_loop(
     let budget = Duration::from_micros(spin_us);
     let mut active = Instant::now();
     let mut spinning = true;
-    let tx_wake = r.tx_wake_fd.as_raw_fd();
-    let rx_wake = r.rx_wake_fd.as_raw_fd();
+    let tx_wake = r.tx_wake.read_fd();
+    let rx_wake = r.rx_wake.write_fd();
     let mut idle_spins: u32 = 0;
     let mut encoded_t: usize = 0;
     let mut framer = Framer::default();
@@ -695,7 +664,7 @@ fn stream_worker_loop(
             r.tx_head.val.store(tx_h, Ordering::Release);
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
-                wake_eventfd(rx_wake);
+                wake_fd(rx_wake);
             }
         }
 
@@ -870,7 +839,7 @@ fn stream_worker_loop(
             r.rx_tail.val.store(rx_t, Ordering::Release);
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
-                wake_eventfd(rx_wake);
+                wake_fd(rx_wake);
             }
         }
         if eof && closed_pushed {
@@ -948,8 +917,8 @@ impl StreamTransport for ThreadedLink {
 
     fn raw_fd(&self) -> Option<RawFd> {
         Some(match &self.mode {
-            RingKind::Generic(r) => r.rx_wake_fd.as_raw_fd(),
-            RingKind::Direct(r) => r.rx_wake_fd.as_raw_fd(),
+            RingKind::Generic(r) => r.rx_wake.read_fd(),
+            RingKind::Direct(r) => r.rx_wake.read_fd(),
         })
     }
 
@@ -988,10 +957,10 @@ impl StreamTransport for ThreadedLink {
 
     fn drain_wake_fd(&self) {
         let fd = match &self.mode {
-            RingKind::Generic(r) => r.rx_wake_fd.as_raw_fd(),
-            RingKind::Direct(r) => r.rx_wake_fd.as_raw_fd(),
+            RingKind::Generic(r) => r.rx_wake.read_fd(),
+            RingKind::Direct(r) => r.rx_wake.read_fd(),
         };
-        drain_eventfd(fd);
+        drain_fd(fd);
     }
 
     fn can_submit_direct(&self) -> bool {
@@ -1046,7 +1015,7 @@ impl StreamTransport for ThreadedLink {
                 r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
                 fence(Ordering::SeqCst);
                 if r.worker_sleeping.load(Ordering::Relaxed) {
-                    wake_eventfd(r.tx_wake_fd.as_raw_fd());
+                    r.tx_wake.wake();
                 }
                 Ok(Some(id))
             }
@@ -1072,7 +1041,7 @@ impl StreamTransport for ThreadedLink {
                 r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
                 fence(Ordering::SeqCst);
                 if r.worker_sleeping.load(Ordering::Relaxed) {
-                    wake_eventfd(r.tx_wake_fd.as_raw_fd());
+                    r.tx_wake.wake();
                 }
                 Ok(Some(id))
             }
@@ -1301,19 +1270,19 @@ impl StreamTransport for ThreadedLink {
                 &r.worker_sleeping,
                 &r.tx_head,
                 &r.tx_tail,
-                r.tx_wake_fd.as_raw_fd(),
+                r.tx_wake.write_fd(),
             ),
             RingKind::Direct(r) => (
                 &r.worker_sleeping,
                 &r.tx_head,
                 &r.tx_tail,
-                r.tx_wake_fd.as_raw_fd(),
+                r.tx_wake.write_fd(),
             ),
         };
         if worker_sleeping.load(Ordering::Acquire)
             && tx_head.val.load(Ordering::Acquire) != tx_tail.val.load(Ordering::Acquire)
         {
-            wake_eventfd(tx_wake_fd);
+            wake_fd(tx_wake_fd);
         }
         Ok(())
     }
@@ -1322,11 +1291,11 @@ impl StreamTransport for ThreadedLink {
         match &self.mode {
             RingKind::Generic(r) => {
                 r.stop.store(true, Ordering::Release);
-                wake_eventfd(r.tx_wake_fd.as_raw_fd());
+                r.tx_wake.wake();
             }
             RingKind::Direct(r) => {
                 r.stop.store(true, Ordering::Release);
-                wake_eventfd(r.tx_wake_fd.as_raw_fd());
+                r.tx_wake.wake();
             }
         }
         if let Some(handle) = self.handle.take() {
@@ -1340,7 +1309,7 @@ impl StreamTransport for ThreadedLink {
 mod tests {
     use super::*;
     use crate::TransportKind;
-    use std::os::unix::net::UnixStream;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
     fn test_caps(peer: u32) -> LinkCapabilities {
         LinkCapabilities {

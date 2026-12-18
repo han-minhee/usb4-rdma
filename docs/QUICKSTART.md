@@ -47,7 +47,7 @@ usb4-rdmad
 usb4-rdmad -n 1
 ```
 
-Both daemons bind `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`, and auto-discover local ConfigFS endpoints (override with `-e/--endpoint`, `-s/--socket`, or `--epoch`). Verify readiness:
+Both daemons bind `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`, and `--backend auto` (default) picks the fastest available transport (`USB4STREAM` on Linux when ConfigFS endpoints exist, `Thunderbolt RDMA` between enabled Apple Silicon Macs, or `USB4-IP` across Linux ↔ macOS and non-TB5 links). Pass `--peer <ip>` (or `-e auto://<host>:<port>`, `-e rdma://...`, `-e usb4-ip://...`) when bypassing UDP beacon discovery. Verify readiness:
 
 ```sh
 usb4-rdma-ctl monitor --links
@@ -104,5 +104,6 @@ The client clears its local buffer before reading back the peer’s bytes. On su
 ## Troubleshooting
 
 - **No service in `doctor` / `init`**: Verify `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, `CONFIG_CONFIGFS_FS`, and cable negotiation.
+- **macOS background sessions**: On macOS 27.x, processes detached past a closed SSH session (`nohup ... &`) lose LAN socket delivery; run `usb4-rdmad` in an active terminal session or via `launchd`.
 - **Fabric stays unready**: Check matching `--epoch`, crossed hop IDs, same endpoint count on both hosts, and `/dev/tbstream*` permissions.
 - **After a link drop**: Increment `--epoch` (or `epoch` in TOML) across nodes and restart cleanly (`SIGTERM`).

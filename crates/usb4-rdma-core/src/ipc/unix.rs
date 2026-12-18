@@ -69,35 +69,7 @@ unsafe impl Send for Mapping {}
 
 impl Mapping {
     fn new() -> Result<Self> {
-        let fd = {
-            // SAFETY: static C string is NUL terminated; returned FD is newly owned.
-            let raw = unsafe {
-                libc::memfd_create(
-                    c"u4rd-ipc-v2".as_ptr(),
-                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-                )
-            };
-            if raw < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            // SAFETY: raw is a valid newly created FD with no other Rust owner.
-            unsafe { OwnedFd::from_raw_fd(raw) }
-        };
-        // SAFETY: FD is live; length is a bounded positive off_t.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), MAP_BYTES as libc::off_t) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: seals prohibit resizing and seal changes while keeping shared writes enabled.
-        if unsafe {
-            libc::fcntl(
-                fd.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
-            )
-        } < 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let fd = usb4_stream_hal::os::create_shared_mem_fd(c"u4rd-ipc-v2", MAP_BYTES)?;
         Self::map(fd)
     }
 
@@ -121,6 +93,7 @@ impl Mapping {
         if p == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error().into());
         }
+        #[cfg(target_os = "linux")]
         if MAP_BYTES >= 2 * 1024 * 1024 {
             // SAFETY: `p` is a valid shared mmap of `MAP_BYTES` bytes; MADV_HUGEPAGE is advisory.
             unsafe {
@@ -410,7 +383,7 @@ impl Client {
             s.state.store(POSTED, Ordering::Release);
             self.map.posted_mask().fetch_or(1u64 << i, Ordering::SeqCst);
             if self.map.daemon_sleeping().load(Ordering::SeqCst) {
-                wake_eventfd(self.wake_fd.as_raw_fd());
+                usb4_stream_hal::os::wake_fd(self.wake_fd.as_raw_fd());
             }
             return Ok(Some(i));
         }
@@ -486,7 +459,7 @@ impl Client {
         self.map.slot(i)?.state.store(CONSUMED, Ordering::Release);
         self.map.doorbell().fetch_add(1, Ordering::SeqCst);
         if self.map.daemon_sleeping().load(Ordering::SeqCst) {
-            wake_eventfd(self.wake_fd.as_raw_fd());
+            usb4_stream_hal::os::wake_fd(self.wake_fd.as_raw_fd());
         }
         Ok(())
     }
@@ -516,7 +489,7 @@ impl ServerClient {
     fn wake_client_if_waiting(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.map.client_waiting().load(Ordering::Relaxed) {
-            wake_eventfd(self.client_wake_fd.as_raw_fd());
+            usb4_stream_hal::os::wake_fd(self.client_wake_fd.as_raw_fd());
         }
     }
     pub fn raw_fd(&self) -> RawFd {
@@ -532,7 +505,7 @@ impl ServerClient {
     }
 
     pub fn drain_wake(&self) {
-        drain_eventfd(self.wake_fd.as_raw_fd());
+        usb4_stream_hal::os::drain_fd(self.wake_fd.as_raw_fd());
     }
 
     pub fn has_doorbell(&self) -> bool {
@@ -865,7 +838,7 @@ impl Server {
         lock.write_all(&welcome.epoch.to_le_bytes())?;
         lock.sync_all()?;
         if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
+            let _ = File::open(parent).and_then(|d| d.sync_all());
         }
         let listener = UnixListener::bind(path)?;
         let metadata = std::fs::symlink_metadata(path)?;
@@ -891,27 +864,17 @@ impl Server {
     }
 
     fn accept_client(&self, socket: UnixStream) -> Result<ServerClient> {
-        // SAFETY: cred is a POD struct zero-initialized before getsockopt.
-        let mut cred: libc::ucred = unsafe { zeroed() };
-        let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: live socket FD, correctly sized SO_PEERCRED output buffer.
-        let rc = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut length,
-            )
-        };
+        let uid = usb4_stream_hal::os::peer_uid(socket.as_raw_fd())?;
         // SAFETY: geteuid takes no arguments and has no memory effects.
-        if rc != 0 || cred.uid != unsafe { libc::geteuid() } {
+        if uid != unsafe { libc::geteuid() } {
             return Err(Error::Protocol("IPC peer UID"));
         }
         socket.set_write_timeout(Some(Duration::from_secs(3)))?;
         let map = Mapping::new()?;
-        let wake_fd = create_wake_eventfd()?;
-        let client_wake_fd = create_wake_eventfd()?;
+        let (wake_fd, client_send_wake) =
+            usb4_stream_hal::os::WakeChannel::new()?.into_split_fds()?;
+        let (client_recv_wake, client_wake_fd) =
+            usb4_stream_hal::os::WakeChannel::new()?.into_split_fds()?;
         let mut welcome = self.welcome;
         welcome.client = self.next.fetch_add(1, Ordering::Relaxed);
         if welcome.client > u32::MAX as u64 {
@@ -923,10 +886,12 @@ impl Server {
             &b,
             [
                 map._fd.as_raw_fd(),
-                wake_fd.as_raw_fd(),
-                client_wake_fd.as_raw_fd(),
+                client_send_wake.as_raw_fd(),
+                client_recv_wake.as_raw_fd(),
             ],
         )?;
+        drop(client_send_wake);
+        drop(client_recv_wake);
         socket.set_nonblocking(true)?;
         Ok(ServerClient {
             map,
@@ -939,46 +904,15 @@ impl Server {
     }
 }
 
-fn create_wake_eventfd() -> Result<OwnedFd> {
-    // SAFETY: valid eventfd arguments; returns a newly owned FD if non-negative.
-    let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: raw is a valid newly allocated file descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-fn wake_eventfd(fd: RawFd) {
-    let val: u64 = 1;
-    // SAFETY: val is initialized 8-byte buffer written to a live eventfd.
-    let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
-}
-
-fn drain_eventfd(fd: RawFd) {
-    let mut val: u64 = 0;
-    // SAFETY: val is an 8-byte stack buffer read from a nonblocking eventfd.
-    let _ = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), 8) };
-}
-
 pub(crate) fn wait_fd_poll(fd: RawFd, timeout: Duration) -> Result<bool> {
-    let mut pfd = libc::pollfd {
+    let mut pfd = [libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
-    };
-    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: `pfd` is initialized on stack for the duration of `poll`.
-    let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
-    if ready < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err.into());
-        }
-        return Ok(false);
-    }
-    if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-        drain_eventfd(fd);
+    }];
+    let ready = usb4_stream_hal::os::wait_fds(&mut pfd, timeout)?;
+    if ready > 0 && (pfd[0].revents & libc::POLLIN) != 0 {
+        usb4_stream_hal::os::drain_fd(fd);
         return Ok(true);
     }
     Ok(false)

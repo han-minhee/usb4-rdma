@@ -2,29 +2,39 @@
 
 use std::os::fd::RawFd;
 
+#[cfg(target_os = "linux")]
 const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200_u32 as libc::Ioctl;
 const DMA_BUF_SYNC_READ: u64 = 1 << 0;
 const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
 const DMA_BUF_SYNC_START: u64 = 0 << 2;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct DmaBufSync {
     flags: u64,
 }
 
 fn sync_ioctl(fd: RawFd, flags: u64) -> std::io::Result<()> {
-    let mut arg = DmaBufSync { flags };
-    loop {
-        // SAFETY: `fd` is a caller-borrowed live file descriptor and `arg` matches `struct dma_buf_sync`.
-        let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut arg) };
-        if rc == 0 {
-            return Ok(());
+    #[cfg(target_os = "linux")]
+    {
+        let mut arg = DmaBufSync { flags };
+        loop {
+            // SAFETY: `fd` is a caller-borrowed live file descriptor and `arg` matches `struct dma_buf_sync`.
+            let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut arg) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
-        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, flags);
+        Err(std::io::Error::from_raw_os_error(libc::ENOTTY))
     }
 }
 
@@ -69,11 +79,15 @@ mod tests {
 
     #[test]
     fn dmabuf_size_reads_memfd_and_sync_fails_cleanly_with_enotty() {
-        // SAFETY: static C string with valid flags; returned FD is checked below.
-        let raw = unsafe { libc::memfd_create(c"u4rd-dmabuf-test".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(raw >= 0);
-        // SAFETY: `raw` is a newly created owned FD.
-        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+        let dir = std::env::temp_dir().join(format!("u4rd-dmabuf-test-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dir)
+            .unwrap();
+        let _ = std::fs::remove_file(&dir);
         file.set_len(8192).unwrap();
         assert_eq!(dmabuf_size(file.as_raw_fd()).unwrap(), 8192);
         let err = sync_start_read(file.as_raw_fd()).unwrap_err();

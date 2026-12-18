@@ -193,7 +193,7 @@ pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(Doctor {
-        linux: true,
+        linux: cfg!(target_os = "linux"),
         configfs_available: configfs.exists(),
         kernel_release: fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()

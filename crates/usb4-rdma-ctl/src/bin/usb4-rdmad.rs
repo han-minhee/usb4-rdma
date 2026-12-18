@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 use usb4_rdma_core::{ChecksumMode, Service, config::Cluster};
+use usb4_stream_hal::auto::{EndpointSpec, NegotiateMode, negotiate_over_tcp, parse_endpoint};
 use usb4_stream_hal::configfs;
+use usb4_stream_hal::usb4_ip;
 use usb4_stream_hal::{LinkCapabilities, StreamTransport, TransportKind, stream::StreamLink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -40,10 +42,18 @@ impl ChecksumArg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Backend {
+    /// Automatically pick the fastest compatible transport (USB4STREAM -> Thunderbolt RDMA -> USB4-IP).
+    Auto,
     /// Linux USB4STREAM readiness polling (keeps endpoint moderation).
     Usb4,
     /// Linux USB4STREAM kernel busy-polling (`busy_poll=1`).
     Usb4BusyPoll,
+    /// Native RDMA Verbs (macOS Thunderbolt RDMA via `librdma`, or Linux `libibverbs`).
+    #[value(alias = "thunderbolt-rdma")]
+    Rdma,
+    /// TCP over USB4-IP / Thunderbolt Bridge (`thunderbolt-net` <-> macOS Thunderbolt Bridge).
+    #[value(alias = "tcp")]
+    Usb4Ip,
     /// Software emulation over Unix sockets.
     Emulated,
     /// Software emulation backed by Linux `io_uring`.
@@ -55,8 +65,11 @@ enum Backend {
 impl Backend {
     const fn label(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Usb4 => "usb4",
             Self::Usb4BusyPoll => "usb4-busy-poll",
+            Self::Rdma => "rdma",
+            Self::Usb4Ip => "usb4-ip",
             Self::Emulated => "emulated (software only)",
             Self::Uring => "uring",
             Self::EmulatedUring => "emulated uring (software only)",
@@ -65,6 +78,7 @@ impl Backend {
 
     const fn defaults(self) -> (u64, u64, bool) {
         match self {
+            Self::Auto | Self::Rdma | Self::Usb4Ip => (0, 200, false),
             Self::Usb4 => (200, 100, true),
             Self::Usb4BusyPoll => (500, 50, true),
             Self::Emulated | Self::EmulatedUring | Self::Uring => (0, 1000, false),
@@ -82,7 +96,7 @@ fn resolve_backend(
         }
         (Some(b), _) => Ok(b),
         (None, Some(_)) => Ok(Backend::Emulated),
-        (None, None) => Ok(Backend::Uring),
+        (None, None) => Ok(Backend::Auto),
     }
 }
 
@@ -102,20 +116,29 @@ struct Cli {
     /// Local IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
     #[arg(short = 's', long)]
     socket: Option<PathBuf>,
-    /// Transport backend (defaults to `emulated` with `--emulated-dir`, else `uring`).
+    /// Transport backend (defaults to `emulated` with `--emulated-dir`, else `auto`).
     #[arg(short = 'b', long, value_enum)]
     backend: Option<Backend>,
     /// Directory for software-emulated links (implies `--backend emulated`).
     #[arg(long)]
     emulated_dir: Option<PathBuf>,
-    /// Explicit ConfigFS endpoint path(s) for zero-config two-node mode.
+    /// Explicit endpoint path(s) or URIs (`auto://...`, `rdma://...`, `usb4-ip://...`) for zero-config two-node mode.
     #[arg(
         short = 'e',
         long = "endpoint",
-        value_name = "PATH",
+        value_name = "SPEC",
         conflicts_with = "config"
     )]
-    endpoints: Vec<PathBuf>,
+    endpoints: Vec<String>,
+    /// Peer IP or `host[:port]` for zero-config USB4-IP / Thunderbolt RDMA mode.
+    #[arg(long, value_name = "HOST[:PORT]", conflicts_with = "config")]
+    peer: Option<String>,
+    /// TCP listen/bootstrap port for zero-config USB4-IP / Thunderbolt RDMA mode.
+    #[arg(long, default_value_t = usb4_ip::DEFAULT_TCP_PORT)]
+    listen_port: u16,
+    /// Optional RDMA Verbs device name override (e.g. `rdma_en1`).
+    #[arg(long, value_name = "DEV", help_heading = "Tuning")]
+    rdma_device: Option<String>,
     /// Cluster epoch for zero-config two-node mode.
     #[arg(long, default_value_t = 1, conflicts_with = "config")]
     epoch: u64,
@@ -187,6 +210,9 @@ fn main() -> anyhow::Result<()> {
         backend: cli.backend,
         emulated_dir: cli.emulated_dir.as_deref(),
         endpoints: &cli.endpoints,
+        peer: cli.peer.as_deref(),
+        listen_port: cli.listen_port,
+        rdma_device: cli.rdma_device.as_deref(),
         epoch: cli.epoch,
         configfs: &cli.configfs,
         max_mr_bytes: cli.max_mr_bytes,
@@ -213,7 +239,10 @@ struct ServeOpts<'a> {
     socket: Option<PathBuf>,
     backend: Option<Backend>,
     emulated_dir: Option<&'a Path>,
-    endpoints: &'a [PathBuf],
+    endpoints: &'a [String],
+    peer: Option<&'a str>,
+    listen_port: u16,
+    rdma_device: Option<&'a str>,
     epoch: u64,
     configfs: &'a Path,
     max_mr_bytes: usize,
@@ -233,8 +262,20 @@ struct ServeOpts<'a> {
     shutdown_timeout_ms: Option<u64>,
 }
 
+#[derive(Clone)]
+enum LocalTarget {
+    ConfigFs(PathBuf),
+    Network {
+        bind: Option<String>,
+        peer: Option<String>,
+        mode: NegotiateMode,
+        rdma_dev: Option<String>,
+    },
+}
+
+#[derive(Clone)]
 struct LocalEndpoint {
-    path: PathBuf,
+    target: LocalTarget,
     controller: String,
 }
 
@@ -275,8 +316,36 @@ fn discover_configfs_endpoints(configfs: &Path) -> anyhow::Result<Vec<LocalEndpo
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(found
         .into_iter()
-        .map(|(controller, _, path)| LocalEndpoint { path, controller })
+        .map(|(controller, _, path)| LocalEndpoint {
+            target: LocalTarget::ConfigFs(path),
+            controller,
+        })
         .collect())
+}
+
+fn mode_for_backend(backend: Backend) -> NegotiateMode {
+    match backend {
+        Backend::Rdma => NegotiateMode::RdmaOnly,
+        Backend::Usb4Ip => NegotiateMode::Usb4IpOnly,
+        _ => NegotiateMode::Auto,
+    }
+}
+
+fn pick_usb4_backend(endpoint: &Path) -> Backend {
+    let busy_poll = std::fs::read_to_string(endpoint.join("busy_poll"))
+        .ok()
+        .is_some_and(|s| s.trim() == "1");
+    if busy_poll {
+        return Backend::Usb4BusyPoll;
+    }
+    let zero_mod = std::fs::read_to_string(endpoint.join("throttling"))
+        .ok()
+        .is_some_and(|s| s.trim() == "0");
+    if zero_mod && cfg!(all(target_os = "linux", feature = "uring")) {
+        Backend::Uring
+    } else {
+        Backend::Usb4
+    }
 }
 
 fn synthesize_two_node_cluster(epoch: u64, link_count: usize) -> anyhow::Result<Cluster> {
@@ -314,11 +383,15 @@ fn synthesize_two_node_cluster(epoch: u64, link_count: usize) -> anyhow::Result<
     Ok(cluster)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_serve_cluster(
     config: Option<&Path>,
     node: u32,
     backend: Backend,
-    endpoints: &[PathBuf],
+    endpoints: &[String],
+    peer: Option<&str>,
+    listen_port: u16,
+    rdma_device: Option<&str>,
     epoch: u64,
     configfs: &Path,
 ) -> anyhow::Result<(Cluster, Option<Vec<LocalEndpoint>>)> {
@@ -332,29 +405,191 @@ fn resolve_serve_cluster(
     let emulated = matches!(backend, Backend::Emulated | Backend::EmulatedUring);
     if emulated {
         anyhow::ensure!(
-            endpoints.is_empty(),
-            "--endpoint only applies to native USB4 backends"
+            endpoints.is_empty() && peer.is_none(),
+            "--endpoint and --peer only apply to native USB4 / network backends"
         );
         return Ok((synthesize_two_node_cluster(epoch, 1)?, None));
     }
+
+    if let Some(peer_spec) = peer {
+        let mode = mode_for_backend(backend);
+        let peer_addr = if matches!(parse_endpoint(peer_spec)?, EndpointSpec::Usb4Stream(_)) {
+            let (host, port) = usb4_ip::split_host_port(peer_spec, listen_port)?;
+            if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        } else {
+            match parse_endpoint(peer_spec)? {
+                EndpointSpec::Auto { addr, .. }
+                | EndpointSpec::Rdma { addr, .. }
+                | EndpointSpec::Usb4Ip { addr } => addr,
+                EndpointSpec::Usb4Stream(_) => unreachable!(),
+            }
+        };
+        let ep = LocalEndpoint {
+            target: LocalTarget::Network {
+                bind: (node == 0).then(|| format!("0.0.0.0:{listen_port}")),
+                peer: (node == 1).then_some(peer_addr),
+                mode,
+                rdma_dev: rdma_device.map(str::to_string),
+            },
+            controller: "usb4-ip0".into(),
+        };
+        let cluster = synthesize_two_node_cluster(epoch, 1)?;
+        return Ok((cluster, Some(vec![ep])));
+    }
+
     let local_endpoints: Vec<LocalEndpoint> = if !endpoints.is_empty() {
-        endpoints
-            .iter()
-            .map(|p| LocalEndpoint {
-                path: p.clone(),
-                controller: endpoint_controller_label(p),
-            })
-            .collect()
-    } else {
+        let mut out = Vec::with_capacity(endpoints.len());
+        for (idx, raw) in endpoints.iter().enumerate() {
+            match parse_endpoint(raw)? {
+                EndpointSpec::Usb4Stream(p) => {
+                    anyhow::ensure!(
+                        !matches!(backend, Backend::Rdma | Backend::Usb4Ip),
+                        "ConfigFS endpoint {} cannot be used with --backend {}",
+                        p.display(),
+                        backend.label()
+                    );
+                    out.push(LocalEndpoint {
+                        controller: endpoint_controller_label(&p),
+                        target: LocalTarget::ConfigFs(p),
+                    });
+                }
+                EndpointSpec::Auto { addr, rdma_dev } => {
+                    let mode = if matches!(backend, Backend::Rdma | Backend::Usb4Ip) {
+                        mode_for_backend(backend)
+                    } else {
+                        NegotiateMode::Auto
+                    };
+                    out.push(LocalEndpoint {
+                        controller: format!("net{idx}"),
+                        target: LocalTarget::Network {
+                            bind: (node == 0).then(|| addr.clone()),
+                            peer: (node == 1).then_some(addr),
+                            mode,
+                            rdma_dev: rdma_dev.or_else(|| rdma_device.map(str::to_string)),
+                        },
+                    });
+                }
+                EndpointSpec::Rdma { addr, rdma_dev } => out.push(LocalEndpoint {
+                    controller: format!("rdma{idx}"),
+                    target: LocalTarget::Network {
+                        bind: (node == 0).then(|| addr.clone()),
+                        peer: (node == 1).then_some(addr),
+                        mode: NegotiateMode::RdmaOnly,
+                        rdma_dev: rdma_dev.or_else(|| rdma_device.map(str::to_string)),
+                    },
+                }),
+                EndpointSpec::Usb4Ip { addr } => out.push(LocalEndpoint {
+                    controller: format!("ip{idx}"),
+                    target: LocalTarget::Network {
+                        bind: (node == 0).then(|| addr.clone()),
+                        peer: (node == 1).then_some(addr),
+                        mode: NegotiateMode::Usb4IpOnly,
+                        rdma_dev: None,
+                    },
+                }),
+            }
+        }
+        out
+    } else if !matches!(backend, Backend::Rdma | Backend::Usb4Ip) {
         let discovered = discover_configfs_endpoints(configfs)?;
-        anyhow::ensure!(
-            !discovered.is_empty(),
-            "no provisioned USB4STREAM endpoints found; run 'usb4-rdma-ctl init --apply', pass --endpoint, or pass --config"
-        );
-        discovered
+        if !discovered.is_empty() {
+            discovered
+        } else if matches!(backend, Backend::Auto) {
+            discover_auto_network_endpoints(node, epoch, listen_port, rdma_device, backend)?
+        } else {
+            anyhow::bail!(
+                "no provisioned USB4STREAM endpoints found; run 'usb4-rdma-ctl init --apply', pass --endpoint, or pass --config"
+            );
+        }
+    } else {
+        discover_auto_network_endpoints(node, epoch, listen_port, rdma_device, backend)?
     };
     let cluster = synthesize_two_node_cluster(epoch, local_endpoints.len())?;
     Ok((cluster, Some(local_endpoints)))
+}
+
+fn discover_auto_network_endpoints(
+    node: u32,
+    epoch: u64,
+    listen_port: u16,
+    rdma_device: Option<&str>,
+    backend: Backend,
+) -> anyhow::Result<Vec<LocalEndpoint>> {
+    let ifaces = usb4_ip::discover_interfaces();
+    let has_up_iface = ifaces
+        .iter()
+        .any(|i| i.up && (!i.ipv4.is_empty() || !i.ipv6.is_empty()));
+    let has_rdma = !usb4_stream_hal::rdma_verbs::discover_rdma_devices()
+        .devices
+        .is_empty();
+    if !has_up_iface && !has_rdma {
+        anyhow::bail!(
+            "no active USB4STREAM endpoints, USB4-IP interfaces, or RDMA devices found; run `usb4-rdma-ctl doctor`, pass `--peer <host>`, `--endpoint`, or `--emulated-dir`"
+        );
+    }
+    let (peer_ip, peer_port) = usb4_ip::discover_peer_beacon(
+        epoch,
+        node,
+        listen_port,
+        usb4_ip::DEFAULT_DISCOVERY_PORT,
+        Duration::from_secs(10),
+    )
+    .context(
+        "auto-discover peer over USB4-IP UDP beacon (pass `--peer <host>` to connect directly)",
+    )?;
+    let peer_addr = match peer_ip {
+        std::net::IpAddr::V4(v4) => format!("{v4}:{peer_port}"),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{peer_port}"),
+    };
+    Ok(vec![LocalEndpoint {
+        controller: "usb4-auto0".into(),
+        target: LocalTarget::Network {
+            bind: (node == 0).then(|| format!("0.0.0.0:{listen_port}")),
+            peer: (node == 1).then_some(peer_addr),
+            mode: mode_for_backend(backend),
+            rdma_dev: rdma_device.map(str::to_string),
+        },
+    }])
+}
+
+fn resolve_effective_backend(
+    backend: Backend,
+    c: &Cluster,
+    node: u32,
+    local_endpoints: Option<&[LocalEndpoint]>,
+) -> Backend {
+    if !matches!(backend, Backend::Auto) {
+        return backend;
+    }
+    if let Some(eps) = local_endpoints {
+        if let Some(first) = eps.first()
+            && eps
+                .iter()
+                .all(|ep| matches!(ep.target, LocalTarget::ConfigFs(_)))
+            && let LocalTarget::ConfigFs(ref path) = first.target
+        {
+            return pick_usb4_backend(path);
+        }
+        return Backend::Auto;
+    }
+    for l in &c.links {
+        let local_ep = if l.a == node {
+            &l.endpoint_a
+        } else if l.b == node {
+            &l.endpoint_b
+        } else {
+            continue;
+        };
+        if let Ok(EndpointSpec::Usb4Stream(path)) = parse_endpoint(local_ep) {
+            return pick_usb4_backend(&path);
+        }
+        break;
+    }
+    Backend::Auto
 }
 
 fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
@@ -365,6 +600,9 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         backend,
         emulated_dir,
         endpoints,
+        peer,
+        listen_port,
+        rdma_device,
         epoch,
         configfs,
         max_mr_bytes,
@@ -385,11 +623,28 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     } = opts;
     let socket = resolve_socket(socket);
     let backend = resolve_backend(backend, emulated_dir)?;
-    let (default_spin_us, default_probe_us, default_threaded) = backend.defaults();
+    lifecycle::install()?;
+    let (c, local_endpoints) = resolve_serve_cluster(
+        config,
+        node,
+        backend,
+        endpoints,
+        peer,
+        listen_port,
+        rdma_device,
+        epoch,
+        configfs,
+    )?;
+    let effective_backend =
+        resolve_effective_backend(backend, &c, node, local_endpoints.as_deref());
+    let (default_spin_us, default_probe_us, default_threaded) = effective_backend.defaults();
     let spin_us = spin_us.unwrap_or(default_spin_us);
     let active_probe_us = active_probe_us.unwrap_or(default_probe_us);
     let threaded = threaded.unwrap_or(default_threaded);
-    let pin_cores = pin_cores.unwrap_or(matches!(backend, Backend::Usb4 | Backend::Usb4BusyPoll));
+    let pin_cores = pin_cores.unwrap_or(matches!(
+        effective_backend,
+        Backend::Usb4 | Backend::Usb4BusyPoll
+    ));
     let ccd_cores = if pin_cores {
         usb4_stream_hal::affinity::ccd_physical_cores()
     } else {
@@ -398,9 +653,6 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     if let Some(&core0) = ccd_cores.first() {
         usb4_stream_hal::affinity::pin_current_thread(core0);
     }
-    lifecycle::install()?;
-    let (c, local_endpoints) =
-        resolve_serve_cluster(config, node, backend, endpoints, epoch, configfs)?;
     let stop_barrier = shutdown_fd
         .map(|fd| {
             lifecycle::ShutdownBarrier::from_inherited_fd(
@@ -420,16 +672,27 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         backend,
         emulated_dir,
         local_endpoints.as_deref(),
+        rdma_device,
         sqpoll,
         threaded,
         spin_us,
         rx_cap,
         &ccd_cores,
     )?;
+    for (idx, link) in links.iter().enumerate() {
+        let caps = link.capabilities();
+        eprintln!(
+            "usb4-rdma link[{idx}] peer={} transport={} speed_mbps={}",
+            caps.peer,
+            caps.transport_kind.label(),
+            caps.speed_mbps
+        );
+    }
     let effective_dma_latency = if allow_cstates {
         None
     } else {
-        cpu_dma_latency_us.or_else(|| matches!(backend, Backend::Usb4BusyPoll).then_some(0))
+        cpu_dma_latency_us
+            .or_else(|| matches!(effective_backend, Backend::Usb4BusyPoll).then_some(0))
     };
     let _dma_latency_guard = if let Some(us) = effective_dma_latency {
         match usb4_stream_hal::power::CpuDmaLatencyGuard::acquire(us) {
@@ -558,6 +821,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
 #[derive(Clone, Copy)]
 struct LinkRuntime {
     backend: Backend,
+    #[cfg_attr(not(all(target_os = "linux", feature = "uring")), allow(dead_code))]
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
@@ -571,6 +835,7 @@ fn open_links(
     backend: Backend,
     dir: Option<&Path>,
     local_endpoints: Option<&[LocalEndpoint]>,
+    rdma_device: Option<&str>,
     sqpoll: bool,
     threaded: bool,
     spin_us: u64,
@@ -592,52 +857,174 @@ fn open_links(
     let mut out: Vec<Box<dyn StreamTransport>> = Vec::new();
     let mut local_idx = 0usize;
     for l in &c.links {
-        let (peer, cfg_endpoint, cfg_controller) = if l.a == node {
-            (l.b, &l.endpoint_a, &l.controller_a)
+        let (peer, cfg_local_ep, cfg_remote_ep, cfg_controller, is_listener) = if l.a == node {
+            (l.b, &l.endpoint_a, &l.endpoint_b, &l.controller_a, true)
         } else if l.b == node {
-            (l.a, &l.endpoint_b, &l.controller_b)
+            (l.a, &l.endpoint_b, &l.endpoint_a, &l.controller_b, false)
         } else {
             continue;
         };
-        let (endpoint_str, controller): (String, &str) = if let Some(eps) = local_endpoints {
+        let emulated = matches!(backend, Backend::Emulated | Backend::EmulatedUring);
+        let pin_core =
+            (!ccd_cores.is_empty()).then(|| ccd_cores[(1 + out.len()) % ccd_cores.len()]);
+        if emulated {
+            use sha2::{Digest, Sha256};
+            let group = u64::from_le_bytes(
+                Sha256::digest(cfg_controller.as_bytes())[..8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let caps = LinkCapabilities {
+                peer,
+                speed_mbps: l.speed_mbps,
+                controller_group: group,
+                transport_kind: TransportKind::Emulated,
+                kernel_copies: false,
+                fixed_buffers: matches!(backend, Backend::Uring | Backend::EmulatedUring),
+                sqpoll,
+                zero_copy_dma: false,
+            };
+            out.push(open_emulated_link(c, node, l, dir, caps, rt)?);
+            continue;
+        }
+
+        let local_ep = if let Some(eps) = local_endpoints {
             let ep = eps
                 .get(local_idx)
                 .ok_or_else(|| anyhow::anyhow!("local endpoint count mismatch"))?;
             local_idx += 1;
-            (
-                ep.path.to_string_lossy().into_owned(),
-                ep.controller.as_str(),
-            )
+            ep.clone()
         } else {
-            (cfg_endpoint.clone(), cfg_controller.as_str())
+            match parse_endpoint(cfg_local_ep)? {
+                EndpointSpec::Usb4Stream(path) => LocalEndpoint {
+                    target: LocalTarget::ConfigFs(path),
+                    controller: cfg_controller.clone(),
+                },
+                EndpointSpec::Auto { addr, rdma_dev } => {
+                    let remote_addr = match parse_endpoint(cfg_remote_ep)? {
+                        EndpointSpec::Auto { addr: ra, .. }
+                        | EndpointSpec::Rdma { addr: ra, .. }
+                        | EndpointSpec::Usb4Ip { addr: ra } => ra,
+                        EndpointSpec::Usb4Stream(_) => {
+                            anyhow::bail!("cannot mix ConfigFS and network URI on link {}", l.id)
+                        }
+                    };
+                    let mode = if matches!(backend, Backend::Rdma | Backend::Usb4Ip) {
+                        mode_for_backend(backend)
+                    } else {
+                        NegotiateMode::Auto
+                    };
+                    LocalEndpoint {
+                        target: LocalTarget::Network {
+                            bind: Some(addr),
+                            peer: (!is_listener).then_some(remote_addr),
+                            mode,
+                            rdma_dev: rdma_dev.or_else(|| rdma_device.map(str::to_string)),
+                        },
+                        controller: cfg_controller.clone(),
+                    }
+                }
+                EndpointSpec::Rdma { addr, rdma_dev } => {
+                    let remote_addr = match parse_endpoint(cfg_remote_ep)? {
+                        EndpointSpec::Auto { addr: ra, .. }
+                        | EndpointSpec::Rdma { addr: ra, .. }
+                        | EndpointSpec::Usb4Ip { addr: ra } => ra,
+                        EndpointSpec::Usb4Stream(_) => {
+                            anyhow::bail!("cannot mix ConfigFS and network URI on link {}", l.id)
+                        }
+                    };
+                    LocalEndpoint {
+                        target: LocalTarget::Network {
+                            bind: Some(addr),
+                            peer: (!is_listener).then_some(remote_addr),
+                            mode: NegotiateMode::RdmaOnly,
+                            rdma_dev: rdma_dev.or_else(|| rdma_device.map(str::to_string)),
+                        },
+                        controller: cfg_controller.clone(),
+                    }
+                }
+                EndpointSpec::Usb4Ip { addr } => {
+                    let remote_addr = match parse_endpoint(cfg_remote_ep)? {
+                        EndpointSpec::Auto { addr: ra, .. }
+                        | EndpointSpec::Rdma { addr: ra, .. }
+                        | EndpointSpec::Usb4Ip { addr: ra } => ra,
+                        EndpointSpec::Usb4Stream(_) => {
+                            anyhow::bail!("cannot mix ConfigFS and network URI on link {}", l.id)
+                        }
+                    };
+                    LocalEndpoint {
+                        target: LocalTarget::Network {
+                            bind: Some(addr),
+                            peer: (!is_listener).then_some(remote_addr),
+                            mode: NegotiateMode::Usb4IpOnly,
+                            rdma_dev: None,
+                        },
+                        controller: cfg_controller.clone(),
+                    }
+                }
+            }
         };
+
         use sha2::{Digest, Sha256};
         let group = u64::from_le_bytes(
-            Sha256::digest(controller.as_bytes())[..8]
+            Sha256::digest(local_ep.controller.as_bytes())[..8]
                 .try_into()
                 .unwrap(),
         );
-        let emulated = matches!(backend, Backend::Emulated | Backend::EmulatedUring);
-        let caps = LinkCapabilities {
+        let base_caps = LinkCapabilities {
             peer,
             speed_mbps: l.speed_mbps,
             controller_group: group,
-            transport_kind: if emulated {
-                TransportKind::Emulated
-            } else {
-                TransportKind::Usb4Stream
-            },
-            kernel_copies: !emulated,
-            fixed_buffers: matches!(backend, Backend::Uring | Backend::EmulatedUring),
+            transport_kind: TransportKind::Usb4Stream,
+            kernel_copies: true,
+            fixed_buffers: matches!(backend, Backend::Uring),
             sqpoll,
             zero_copy_dma: false,
         };
-        let pin_core =
-            (!ccd_cores.is_empty()).then(|| ccd_cores[(1 + out.len()) % ccd_cores.len()]);
-        let link = if emulated {
-            open_emulated_link(c, node, l, dir, caps, rt)?
-        } else {
-            open_native_link(c, &endpoint_str, caps, rt, pin_core)?
+        let link = match local_ep.target {
+            LocalTarget::ConfigFs(ep_path) => {
+                let eff_backend = if matches!(backend, Backend::Auto) {
+                    pick_usb4_backend(&ep_path)
+                } else {
+                    backend
+                };
+                let mut eff_rt = rt;
+                eff_rt.backend = eff_backend;
+                let mut caps = base_caps;
+                caps.fixed_buffers = matches!(eff_backend, Backend::Uring);
+                let ep_str = ep_path.to_string_lossy();
+                open_native_link(c, &ep_str, caps, eff_rt, pin_core)?
+            }
+            LocalTarget::Network {
+                bind,
+                peer: remote_peer,
+                mode,
+                rdma_dev,
+            } => {
+                let timeout = Duration::from_millis(c.timeout_ms);
+                let stream = usb4_ip::connect_tcp_peer(
+                    bind.as_deref(),
+                    remote_peer.as_deref(),
+                    remote_peer.is_none(),
+                    timeout,
+                )
+                .with_context(|| format!("connect network link {}", l.id))?;
+                let mut transport = negotiate_over_tcp(
+                    stream,
+                    mode,
+                    rdma_dev.as_deref(),
+                    base_caps,
+                    rt.rx_cap,
+                    timeout,
+                )?;
+                if rt.threaded {
+                    transport = Box::new(
+                        usb4_stream_hal::threaded::ThreadedLink::spawn(transport, rt.spin_us)?
+                            .with_receive_capacity(rt.rx_cap),
+                    );
+                }
+                transport
+            }
         };
         out.push(link);
     }
@@ -662,7 +1049,7 @@ fn open_emulated_link(
     let path = dir.join(format!("link-{}.sock", l.id));
     let stream = usb4_sim::unix::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
     let transport: Box<dyn StreamTransport> = if matches!(rt.backend, Backend::EmulatedUring) {
-        #[cfg(feature = "uring")]
+        #[cfg(all(target_os = "linux", feature = "uring"))]
         {
             let fd = std::os::fd::OwnedFd::from(stream);
             Box::new(
@@ -674,9 +1061,9 @@ fn open_emulated_link(
                 .with_receive_capacity(rt.rx_cap),
             )
         }
-        #[cfg(not(feature = "uring"))]
+        #[cfg(not(all(target_os = "linux", feature = "uring")))]
         {
-            anyhow::bail!("emulated-uring requires the uring feature");
+            anyhow::bail!("emulated-uring requires Linux with the uring feature");
         }
     } else {
         let fd = std::os::fd::OwnedFd::from(stream);
@@ -710,7 +1097,7 @@ fn open_native_link(
 ) -> anyhow::Result<Box<dyn StreamTransport>> {
     let device = native_device(Path::new(endpoint), Path::new("/dev"), rt.backend)?;
     if matches!(rt.backend, Backend::Uring) {
-        #[cfg(feature = "uring")]
+        #[cfg(all(target_os = "linux", feature = "uring"))]
         {
             let link = usb4_stream_hal::uring::UringLink::open(&device, caps, rt.sqpoll)
                 .with_context(|| {
@@ -726,9 +1113,9 @@ fn open_native_link(
             }
             Ok(transport)
         }
-        #[cfg(not(feature = "uring"))]
+        #[cfg(not(all(target_os = "linux", feature = "uring")))]
         {
-            anyhow::bail!("uring backend requires the uring feature");
+            anyhow::bail!("uring backend requires Linux with the uring feature");
         }
     } else if rt.threaded {
         let file = usb4_stream_hal::stream::open_device(&device)
@@ -798,13 +1185,26 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
         assert_eq!(
             resolve_backend(cli.backend, cli.emulated_dir.as_deref()).unwrap(),
-            Backend::Uring
+            Backend::Auto
         );
-        let cli = Cli::try_parse_from(args.into_iter().chain(["--backend", "usb4"])).unwrap();
+        let cli = Cli::try_parse_from(args.iter().copied().chain(["--backend", "usb4"])).unwrap();
         assert_eq!(
             resolve_backend(cli.backend, cli.emulated_dir.as_deref()).unwrap(),
             Backend::Usb4
         );
+        for (flag, expected) in [
+            ("uring", Backend::Uring),
+            ("rdma", Backend::Rdma),
+            ("thunderbolt-rdma", Backend::Rdma),
+            ("usb4-ip", Backend::Usb4Ip),
+            ("tcp", Backend::Usb4Ip),
+        ] {
+            let cli = Cli::try_parse_from(args.iter().copied().chain(["--backend", flag])).unwrap();
+            assert_eq!(
+                resolve_backend(cli.backend, cli.emulated_dir.as_deref()).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -853,6 +1253,9 @@ mod tests {
                 2,
                 Backend::Emulated,
                 &[],
+                None,
+                usb4_ip::DEFAULT_TCP_PORT,
+                None,
                 1,
                 Path::new("/nonexistent")
             )
@@ -864,11 +1267,36 @@ mod tests {
                 0,
                 Backend::Emulated,
                 &[],
+                None,
+                usb4_ip::DEFAULT_TCP_PORT,
+                None,
                 0,
                 Path::new("/nonexistent")
             )
             .is_err()
         );
+        let (peer_c, peer_eps) = resolve_serve_cluster(
+            None,
+            1,
+            Backend::Auto,
+            &[],
+            Some("169.254.1.1"),
+            19450,
+            None,
+            7,
+            Path::new("/nonexistent"),
+        )
+        .unwrap();
+        assert_eq!(peer_c.links.len(), 1);
+        assert!(matches!(
+            peer_eps.unwrap()[0].target,
+            LocalTarget::Network {
+                bind: None,
+                peer: Some(ref p),
+                mode: NegotiateMode::Auto,
+                ..
+            } if p == "169.254.1.1:19450"
+        ));
     }
 
     #[test]
@@ -897,9 +1325,12 @@ mod tests {
         let names: Vec<(&str, String)> = eps
             .iter()
             .map(|ep| {
+                let LocalTarget::ConfigFs(ref path) = ep.target else {
+                    unreachable!()
+                };
                 (
                     ep.controller.as_str(),
-                    ep.path.file_name().unwrap().to_string_lossy().into(),
+                    path.file_name().unwrap().to_string_lossy().into(),
                 )
             })
             .collect();

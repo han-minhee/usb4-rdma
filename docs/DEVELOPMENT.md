@@ -22,9 +22,12 @@ sh scripts/check.sh
 
 | Profile | Mechanism | Notes |
 | --- | --- | --- |
-| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | Default on Linux; `--sqpoll` opt-in |
+| `auto` | Automatic best-path selection | Default (`USB4STREAM` -> `Thunderbolt RDMA` -> `USB4-IP`) |
+| `uring` | Linux `io_uring` (`busy_poll=0`, `throttling=0`) | Fastest Linux `USB4STREAM` mode; `--sqpoll` opt-in |
 | `usb4` | Readiness polling (`busy_poll=0`) | Keeps endpoint moderation; `200 µs` spin, `100 µs` probe |
 | `usb4-busy-poll` | Kernel busy polling (`busy_poll=1`) | Per-link workers; `500 µs` spin, `50 µs` probe |
+| `rdma` (`thunderbolt-rdma`) | Dynamic `librdma.dylib` / `libibverbs` RC QP | Native macOS TB5 RDMA (`rdma_ctl enable`) with 2-MR ring |
+| `usb4-ip` (`tcp`) | Tuned TCP over `thunderbolt-net` / Thunderbolt Bridge | Cross-OS Linux ↔ macOS & fallback transport |
 | `emulated` / `emulated-uring` | Unix socket reactor | Software testing (`--emulated-dir` implies `emulated`) |
 
 Native operation requires `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, and `CONFIG_CONFIGFS_FS` (`usb4-rdma-ctl doctor`).

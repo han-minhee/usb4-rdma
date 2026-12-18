@@ -267,7 +267,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Result<()> {
-    let report = configfs::doctor(sysfs, configfs)?;
+    let mut report = configfs::doctor(sysfs, configfs)?;
+    if !cfg!(target_os = "linux") {
+        report.notes.clear();
+    }
     let two_lane_40g = report.links.iter().any(|link| {
         link.rx_lanes == Some(2)
             && link.tx_lanes == Some(2)
@@ -277,14 +280,50 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
     let usb4_v2_80g = report.links.iter().any(|link| {
         link.rx_gbps.is_some_and(|v| v >= 75.0) && link.tx_gbps.is_some_and(|v| v >= 75.0)
     });
-    let host_tuning = power::inspect_host_tuning(sysfs, configfs, &report.links, &report.services);
+    let usb4_ip_interfaces = usb4_stream_hal::usb4_ip::discover_interfaces();
+    let thunderbolt_rdma = usb4_stream_hal::rdma_verbs::discover_rdma_devices();
+    let has_active_rdma = thunderbolt_rdma.devices.iter().any(|d| d.port_active);
+    let has_up_usb4_ip = usb4_ip_interfaces
+        .iter()
+        .any(|i| i.up && (!i.ipv4.is_empty() || !i.ipv6.is_empty()));
+    let recommended_backend = if !report.services.is_empty() && cfg!(target_os = "linux") {
+        "usb4-stream"
+    } else if has_active_rdma {
+        "thunderbolt-rdma"
+    } else if has_up_usb4_ip {
+        "usb4-ip"
+    } else {
+        "emulated"
+    };
+
     let mut value = serde_json::to_value(report)?;
+    value["os"] = std::env::consts::OS.into();
+    value["recommended_backend"] = recommended_backend.into();
+    value["usb4_ip_interfaces"] = serde_json::to_value(&usb4_ip_interfaces)?;
+    value["thunderbolt_rdma"] = serde_json::to_value(&thunderbolt_rdma)?;
     value["two_lane_40g"] = two_lane_40g.into();
     value["usb4_v2_80g"] = usb4_v2_80g.into();
-    value["thunderbolt_net"] = serde_json::json!({
-        "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
-        "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
-    });
+    if cfg!(target_os = "linux") {
+        let host_tuning = power::inspect_host_tuning(
+            sysfs,
+            configfs,
+            &configfs::physical_links(sysfs)?,
+            &configfs::discover(sysfs)?,
+        );
+        value["thunderbolt_net"] = serde_json::json!({
+            "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
+            "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
+        });
+        value["oob_tun_available"] = Path::new("/dev/net/tun").exists().into();
+        value["host_tuning"] = serde_json::to_value(host_tuning)?;
+    } else {
+        value["oob_tun_available"] = false.into();
+        if !has_active_rdma && !usb4_ip_interfaces.is_empty() {
+            value["macos_rdma_hint"] = serde_json::json!(
+                "No active Thunderbolt RDMA ports detected; enable via `rdma_ctl enable` in macOS Recovery on Thunderbolt 5 Apple Silicon Macs, or use USB4-IP (`--backend auto` falls back automatically)."
+            );
+        }
+    }
     let memlock_limit_bytes = {
         // SAFETY: zero-initialized `libc::rlimit` is valid writable storage for `getrlimit`.
         let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -301,9 +340,7 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
             serde_json::Value::Null
         }
     };
-    value["oob_tun_available"] = Path::new("/dev/net/tun").exists().into();
     value["memlock_limit_bytes"] = memlock_limit_bytes;
-    value["host_tuning"] = serde_json::to_value(host_tuning)?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     anyhow::ensure!(
         !require_40g || two_lane_40g,
