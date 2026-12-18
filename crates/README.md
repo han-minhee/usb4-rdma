@@ -21,7 +21,7 @@ For physical links, follow the [two-host setup](https://github.com/han-minhee/us
 | `usb4-rdma-core` | Daemon IPC client, fabric runtime, and low-level interfaces |
 | `usb4-rdma-ctl` | Daemon (`usb4-rdmad`), endpoint management (`usb4-rdma-ctl`), and benchmarks |
 | `usb4-proto` | Portable wire codec and stream framing |
-| `usb4-stream-hal` | USB4STREAM, bonded links, and optional Linux `uring` |
+| `usb4-stream-hal` | USB4STREAM, Thunderbolt RDMA, USB4-IP, bonded links, and optional Linux `uring` |
 | `usb4-sim` | In-memory and Unix-socket transports for tests |
 | `usb4-gpu-staging` | Host staging, `dma-buf` sync, UMA inspection, and lazy registration cache |
 | `usb4-ofi-provider` | OFI plugin (`native`, libfabric 2.7.0 or later) |

@@ -197,6 +197,10 @@ impl StreamTransport for StreamLink {
         self.raw_fd
     }
 
+    fn has_pending_tx(&self) -> bool {
+        self.tx_pos < self.tx_len
+    }
+
     fn can_submit_direct(&self) -> bool {
         !self.closed && self.pending.len() + self.completed.len() < self.tx_cap
     }

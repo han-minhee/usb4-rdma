@@ -706,8 +706,6 @@ fn bonded_three_node_chain_balances_all_links() {
 
 #[test]
 fn checksum_modes_fast_paths_and_dmabuf_registration() {
-    use std::os::fd::FromRawFd;
-
     for checksum_mode in ["header", "full"] {
         let cluster =
             TestCluster::spawn_with_extra(TWO_NODE_CFG, &[0, 1], &["--checksum", checksum_mode]);
@@ -734,22 +732,9 @@ fn checksum_modes_fast_paths_and_dmabuf_registration() {
             | AccessFlags::REMOTE_READ
             | AccessFlags::REMOTE_WRITE;
 
-        // Register a memfd via reg_mr_dmabuf (exercises ENOTTY fallback cleanly in emulation).
-        // SAFETY: static C string and valid memfd flags; FD checked below.
-        let raw_fd = unsafe {
-            libc::memfd_create(
-                c"u4rd-dmabuf-it".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            )
-        };
-        assert!(raw_fd >= 0);
-        // SAFETY: raw_fd is a newly created owned FD.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+        // Register a shared-memory FD via reg_mr_dmabuf (exercises ENOTTY fallback cleanly in emulation).
         let len = 128 * 1024;
-        // SAFETY: fd is live and len is positive.
-        let rc =
-            unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&fd), len as libc::off_t) };
-        assert_eq!(rc, 0);
+        let fd = usb4_stream_hal::os::create_shared_mem_fd(c"u4rd-dmabuf-it", len).unwrap();
         let dmabuf_mr1 = pd1.reg_mr_dmabuf(fd, len, all).unwrap();
         assert!(!dmabuf_mr1.is_dmabuf_synced());
 
@@ -830,4 +815,155 @@ fn checksum_modes_fast_paths_and_dmabuf_registration() {
         assert_eq!(monitor_json["max_hops"], 1);
         assert_eq!(monitor_json["link_count"], 1);
     }
+}
+
+#[test]
+fn auto_network_cluster_falls_back_to_usb4_ip_and_runs_rdma() {
+    use std::net::TcpListener;
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dir = std::env::temp_dir().join(format!(
+        "u4rd-auto-net-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("cluster.toml");
+    let cfg = format!(
+        r#"
+epoch = 777
+queue_depth = 16
+timeout_ms = 5000
+
+[[nodes]]
+id = 0
+name = "node0"
+
+[[nodes]]
+id = 1
+name = "node1"
+
+[[links]]
+id = "auto0"
+a = 0
+b = 1
+endpoint_a = "auto://127.0.0.1:{port}"
+endpoint_b = "auto://127.0.0.1:0"
+controller_a = "net0"
+controller_b = "net0"
+speed_mbps = 40000
+"#
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    let sock0 = dir.join("node0.sock");
+    let sock1 = dir.join("node1.sock");
+    let daemon_bin = env!("CARGO_BIN_EXE_usb4-rdmad");
+    let child0 = std::process::Command::new(daemon_bin)
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["--node", "0", "--socket"])
+        .arg(&sock0)
+        .args(["--backend", "auto"])
+        .spawn()
+        .unwrap();
+    let child1 = std::process::Command::new(daemon_bin)
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["--node", "1", "--socket"])
+        .arg(&sock1)
+        .args(["--backend", "auto"])
+        .spawn()
+        .unwrap();
+
+    struct Cleanup {
+        dir: std::path::PathBuf,
+        c0: std::process::Child,
+        c1: std::process::Child,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.c0.kill();
+            let _ = self.c1.kill();
+            let _ = self.c0.wait();
+            let _ = self.c1.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let mut guard = Cleanup {
+        dir: dir.clone(),
+        c0: child0,
+        c1: child1,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let open_ready = |sock: &std::path::Path,
+                      c0: &mut std::process::Child,
+                      c1: &mut std::process::Child|
+     -> Context {
+        loop {
+            if let Ok(ctx) = Context::open(sock)
+                && let Ok(stats) = ctx.stats()
+                && stats.ready
+            {
+                return ctx;
+            }
+            assert!(c0.try_wait().unwrap().is_none(), "node0 exited early");
+            assert!(c1.try_wait().unwrap().is_none(), "node1 exited early");
+            assert!(
+                Instant::now() < deadline,
+                "daemon at {} did not become ready",
+                sock.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let ctx0 = open_ready(&sock0, &mut guard.c0, &mut guard.c1);
+    let ctx1 = open_ready(&sock1, &mut guard.c0, &mut guard.c1);
+    assert!(ctx0.stats().unwrap().ready && ctx1.stats().unwrap().ready);
+
+    let pd0 = ctx0.alloc_pd();
+    let pd1 = ctx1.alloc_pd();
+    let cq0 = ctx0.create_cq().unwrap();
+    let cq1 = ctx1.create_cq().unwrap();
+    let listener1 = pd1.listen().unwrap();
+    let handle1 = listener1.handle();
+    let t = std::thread::spawn(move || {
+        let qp = listener1
+            .accept(&cq1, &cq1, Duration::from_secs(5))
+            .unwrap();
+        (qp, cq1)
+    });
+    let qp0 = pd0.connect(&handle1, &cq0, &cq0).unwrap();
+    let (_qp1, _cq1) = t.join().unwrap();
+
+    let all = AccessFlags::LOCAL_READ
+        | AccessFlags::LOCAL_WRITE
+        | AccessFlags::REMOTE_READ
+        | AccessFlags::REMOTE_WRITE;
+    let mr0 = pd0.alloc_mr(4096, all).unwrap();
+    let mr1 = pd1.alloc_mr(4096, all).unwrap();
+    let payload = b"auto-usb4-ip-roundtrip";
+    mr0.write_bytes(0, payload).unwrap();
+    qp0.post_rdma_write(1, &mr0, 0..payload.len(), mr1.rkey(), 64)
+        .unwrap();
+    let wc = cq0.poll_blocking(Duration::from_secs(5)).unwrap();
+    assert_eq!((wc.wr_id, wc.status), (1, WcStatus::Success));
+    let mut got = [0u8; 22];
+    mr1.read_bytes(64, &mut got).unwrap();
+    assert_eq!(&got, payload);
+
+    // Cleanly terminate via SIGTERM.
+    // SAFETY: valid child PIDs owned by `guard`.
+    unsafe {
+        libc::kill(guard.c0.id() as libc::pid_t, libc::SIGTERM);
+        libc::kill(guard.c1.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = guard.c0.wait();
+    let _ = guard.c1.wait();
 }

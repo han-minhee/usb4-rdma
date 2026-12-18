@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "USB4 stream, io_uring, and bonded link backends for usb4-rdma"
+description = "USB4 stream, Thunderbolt RDMA, USB4-IP, io_uring, and bonded link backends for usb4-rdma"
 
 [features]
 default = []
@@ -20,6 +20,7 @@ usb4-proto.workspace = true
 thiserror.workspace = true
 libc.workspace = true
 serde.workspace = true
+libloading.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7", optional = true }

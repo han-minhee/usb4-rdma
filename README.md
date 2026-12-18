@@ -3,7 +3,7 @@
 [![Latest tag](https://img.shields.io/github/v/tag/han-minhee/usb4-rdma)](https://github.com/han-minhee/usb4-rdma/tags)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Userspace RDMA over direct USB4 or Thunderbolt cables. One daemon per host owns the endpoints and stripes traffic across cables.
+Userspace RDMA over direct USB4 or Thunderbolt cables (Linux `USB4STREAM`, macOS Thunderbolt RDMA via `librdma`, and cross-OS `USB4-IP` with automatic best-path selection). One daemon per host owns the endpoints and stripes traffic across cables.
 
 ## Install v0.1.1
 

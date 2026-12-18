@@ -554,7 +554,14 @@ impl Fabric {
             hello.request = nonce;
             control.push_back(Packet::new(hello, &routes.digest)?);
             let speed_mbps = caps.speed_mbps.max(1) as u64;
-            let cost_scale_fp = ((1_000_000u128 << 20) / speed_mbps as u128).max(1) as u64;
+            let tier_num: u128 = match caps.transport_kind {
+                usb4_stream_hal::TransportKind::Usb4Ip => 2_000_000,
+                usb4_stream_hal::TransportKind::ThunderboltRdma
+                | usb4_stream_hal::TransportKind::Usb4Stream
+                | usb4_stream_hal::TransportKind::Emulated
+                | _ => 1_000_000,
+            };
+            let cost_scale_fp = ((tier_num << 20) / speed_mbps as u128).max(1) as u64;
             ports.push(Port {
                 peer,
                 cost_scale_fp,
@@ -596,29 +603,37 @@ impl Fabric {
         if ports.is_empty() {
             return Err(Error::Config("node has no links".into()));
         }
-        // Interleave controllers so even two-chunk transfers use distinct controllers.
+        // Interleave controllers and order higher-priority transports first so even
+        // single-message control and small transfers prefer native RDMA/USB4STREAM links.
         let mut peer_ports: FastMap<NodeId, Vec<usize>> =
             FastMap::with_capacity_and_hasher(16, Default::default());
-        let mut by_peer: BTreeMap<NodeId, Vec<(u64, usize)>> = BTreeMap::new();
+        let mut by_peer: BTreeMap<NodeId, Vec<(std::cmp::Reverse<u8>, u64, usize)>> =
+            BTreeMap::new();
         for (i, p) in ports.iter().enumerate() {
-            by_peer
-                .entry(p.peer)
-                .or_default()
-                .push((p.backend.capabilities().controller_group, i));
+            let caps = p.backend.capabilities();
+            by_peer.entry(p.peer).or_default().push((
+                std::cmp::Reverse(caps.transport_kind.priority()),
+                caps.controller_group,
+                i,
+            ));
         }
-        for (peer, entries) in by_peer {
-            let mut groups: Vec<(u64, VecDeque<usize>)> = Vec::new();
-            for (group, idx) in entries {
-                if let Some((_, q)) = groups.iter_mut().find(|(g, _)| *g == group) {
+        for (peer, mut entries) in by_peer {
+            entries.sort_by_key(|&(prio, group, idx)| (prio, group, idx));
+            let mut groups: Vec<(u8, u64, VecDeque<usize>)> = Vec::new();
+            for (prio, group, idx) in entries {
+                if let Some((_, _, q)) = groups
+                    .iter_mut()
+                    .find(|(p, g, _)| *p == prio.0 && *g == group)
+                {
                     q.push_back(idx);
                 } else {
-                    groups.push((group, VecDeque::from([idx])));
+                    groups.push((prio.0, group, VecDeque::from([idx])));
                 }
             }
-            let mut ordered = Vec::with_capacity(groups.iter().map(|(_, q)| q.len()).sum());
+            let mut ordered = Vec::with_capacity(groups.iter().map(|(_, _, q)| q.len()).sum());
             loop {
                 let mut pushed = false;
-                for (_, q) in &mut groups {
+                for (_, _, q) in &mut groups {
                     if let Some(idx) = q.pop_front() {
                         ordered.push(idx);
                         pushed = true;
@@ -817,6 +832,14 @@ impl Fabric {
         self.ports
             .iter()
             .filter_map(|p| p.backend.raw_fd())
+            .collect()
+    }
+
+    pub fn link_port_fds(&self) -> Vec<(usize, RawFd)> {
+        self.ports
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.backend.raw_fd().map(|fd| (idx, fd)))
             .collect()
     }
 
@@ -1113,6 +1136,12 @@ impl Fabric {
 
     pub fn has_pending_rx(&self) -> bool {
         self.ports.iter().any(|p| p.backend.has_pending_rx())
+    }
+
+    pub fn port_has_pending_tx(&self, index: usize) -> bool {
+        self.ports
+            .get(index)
+            .is_some_and(|p| p.backend.has_pending_tx())
     }
 
     pub fn drain_port_wake(&self, index: usize) {
@@ -2943,5 +2972,80 @@ mod tests {
         assert_eq!(bulk_delivered, 4);
         assert!(fabrics[1].forwarded > relay1_before);
         assert!(fabrics[3].forwarded > relay3_before);
+    }
+
+    #[test]
+    fn hybrid_transport_priority_orders_native_before_usb4_ip() {
+        let cluster = Cluster {
+            epoch: 99,
+            nodes: vec![
+                Node {
+                    id: 0,
+                    name: "n0".into(),
+                },
+                Node {
+                    id: 1,
+                    name: "n1".into(),
+                },
+            ],
+            links: vec![
+                Link {
+                    id: "ip0".into(),
+                    a: 0,
+                    b: 1,
+                    endpoint_a: "usb4-ip://127.0.0.1:19401".into(),
+                    endpoint_b: "usb4-ip://127.0.0.1:0".into(),
+                    controller_a: "ip".into(),
+                    controller_b: "ip".into(),
+                    speed_mbps: 40_000,
+                },
+                Link {
+                    id: "rdma0".into(),
+                    a: 0,
+                    b: 1,
+                    endpoint_a: "rdma://127.0.0.1:19402".into(),
+                    endpoint_b: "rdma://127.0.0.1:0".into(),
+                    controller_a: "rdma".into(),
+                    controller_b: "rdma".into(),
+                    speed_mbps: 40_000,
+                },
+            ],
+            queue_depth: 16,
+            timeout_ms: 2000,
+        };
+        let (sa0, _sb0) = UnixStream::pair().unwrap();
+        let (sa1, _sb1) = UnixStream::pair().unwrap();
+        let caps_ip = LinkCapabilities {
+            peer: 1,
+            speed_mbps: 40_000,
+            controller_group: 1,
+            transport_kind: TransportKind::Usb4Ip,
+            kernel_copies: true,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        };
+        let caps_rdma = LinkCapabilities {
+            peer: 1,
+            speed_mbps: 40_000,
+            controller_group: 2,
+            transport_kind: TransportKind::ThunderboltRdma,
+            kernel_copies: false,
+            fixed_buffers: true,
+            sqpoll: false,
+            zero_copy_dma: true,
+        };
+        let fabric = Fabric::new(
+            &cluster,
+            0,
+            vec![
+                Box::new(StreamLink::new(Box::new(sa0), caps_ip)),
+                Box::new(StreamLink::new(Box::new(sa1), caps_rdma)),
+            ],
+        )
+        .unwrap();
+        // Port 1 (ThunderboltRdma) must be ordered ahead of port 0 (Usb4Ip).
+        assert_eq!(fabric.route_table.peer_ports[&1], vec![1, 0]);
+        assert!(fabric.ports[1].cost_scale_fp < fabric.ports[0].cost_scale_fp);
     }
 }

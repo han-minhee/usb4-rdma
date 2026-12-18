@@ -996,6 +996,7 @@ version = "0.1.1"
 dependencies = [
  "io-uring",
  "libc",
+ "libloading",
  "serde",
  "thiserror",
  "usb4-proto",

@@ -273,13 +273,14 @@ impl Service {
         report_failure: impl FnOnce(LinkFailure),
         stop_barrier: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
         // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
         unsafe {
             libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
         }
         let budget = Duration::from_micros(spin_us);
         let mut active = Instant::now();
-        let link_fds = self.fabric.link_fds();
+        let link_fds = self.fabric.link_port_fds();
         let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(1 + link_fds.len() + 32);
         let mut ctrlfds: Vec<libc::pollfd> = Vec::with_capacity(1 + 32);
         let mut force_fd_check = true;
@@ -383,10 +384,14 @@ impl Service {
                         revents: 0,
                     });
                     let link_start = pollfds.len();
-                    for &fd in &link_fds {
+                    for &(port_idx, fd) in &link_fds {
+                        let mut events = libc::POLLIN;
+                        if self.fabric.port_has_pending_tx(port_idx) {
+                            events |= libc::POLLOUT;
+                        }
                         pollfds.push(libc::pollfd {
                             fd,
-                            events: libc::POLLIN,
+                            events,
                             revents: 0,
                         });
                     }
@@ -447,25 +452,15 @@ impl Service {
                         } else {
                             Duration::from_micros(25)
                         };
-                        let ts = libc::timespec {
-                            tv_sec: delay.as_secs() as libc::time_t,
-                            tv_nsec: delay.subsec_nanos() as libc::c_long,
-                        };
-                        // SAFETY: pollfds and ts are valid initialized structs; sigmask is null.
-                        unsafe {
-                            libc::ppoll(
-                                pollfds.as_mut_ptr(),
-                                pollfds.len() as _,
-                                &ts,
-                                std::ptr::null(),
-                            )
-                        }
+                        usb4_stream_hal::os::wait_fds(&mut pollfds, delay)?
                     };
                     self.fabric.set_consumer_sleeping(false);
                     if ready > 0 {
-                        for (k, pfd) in pollfds[link_start..link_end].iter().enumerate() {
+                        for (&(port_idx, _), pfd) in
+                            link_fds.iter().zip(&pollfds[link_start..link_end])
+                        {
                             if pfd.revents & libc::POLLIN != 0 {
-                                self.fabric.drain_port_wake(k);
+                                self.fabric.drain_port_wake(port_idx);
                             }
                         }
                     }

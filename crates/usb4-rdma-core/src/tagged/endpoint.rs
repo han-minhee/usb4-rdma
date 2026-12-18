@@ -7,13 +7,14 @@ use crate::{
     AccessFlags, CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
     host_memory::HostMemory,
 };
+#[cfg(target_os = "linux")]
+use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
 use std::{
     collections::VecDeque,
     io,
     os::{
         fd::AsRawFd,
-        linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixListener, UnixStream},
+        unix::net::{UnixListener, UnixStream},
     },
     path::Path,
     time::{Duration, Instant},
@@ -209,8 +210,17 @@ impl Endpoint {
         let sdk_listener = pd.listen().map_err(sdk)?;
         let address = Address::new(sdk_listener.handle())?;
         let mine_node_id = address.handle()?.node_id;
-        let socket = SocketAddr::from_abstract_name(address.abstract_name())?;
-        let local_listener = UnixListener::bind_addr(&socket)?;
+        #[cfg(target_os = "linux")]
+        let local_listener = {
+            let socket = SocketAddr::from_abstract_name(address.abstract_name())?;
+            UnixListener::bind_addr(&socket)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let local_listener = {
+            let path = local_socket_path(address);
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(&path)?
+        };
         local_listener.set_nonblocking(true)?;
         let last_local_accept = Instant::now()
             .checked_sub(Duration::from_millis(1))
@@ -661,9 +671,12 @@ impl Endpoint {
                 }
                 if self.address < addr {
                     if addr.handle()?.node_id == mine_node_id {
+                        #[cfg(target_os = "linux")]
                         let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(
                             addr.abstract_name(),
                         )?)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let socket = UnixStream::connect(local_socket_path(addr))?;
                         self.session(Transport::Unix(check_local(socket)?), Some(index))?;
                     } else {
                         let send = self.context.create_cq().map_err(sdk)?;
@@ -1197,27 +1210,22 @@ impl Endpoint {
     }
 }
 
-fn check_local(socket: UnixStream) -> io::Result<UnixStream> {
-    // SAFETY: SO_PEERCRED receives a fixed-size Linux credential structure
-    // from the live socket and does not retain the output pointer.
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: both output arguments point to initialized objects of the declared size.
-    if unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
+#[cfg(not(target_os = "linux"))]
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(local_socket_path(self.address));
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_socket_path(address: Address) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/{}.sock", address.abstract_name()))
+}
+
+fn check_local(socket: UnixStream) -> io::Result<UnixStream> {
+    let uid = usb4_stream_hal::os::peer_uid(socket.as_raw_fd())?;
     // SAFETY: geteuid has no preconditions.
-    if length as usize != size_of::<libc::ucred>() || credentials.uid != unsafe { libc::geteuid() }
-    {
+    if uid != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     socket.set_nonblocking(true)?;

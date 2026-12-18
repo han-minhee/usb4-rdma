@@ -1,0 +1,430 @@
+//! Endpoint specification parsing and automatic best-path transport negotiation.
+//!
+//! Supported endpoint specs in `cluster.toml` or `--endpoint`:
+//! - `auto://<host>[:<port>][?dev=<rdma_dev>]`: probes RDMA Verbs on both peers and
+//!   upgrades to [`TransportKind::ThunderboltRdma`] when both sides support it, otherwise
+//!   falls back seamlessly to [`TransportKind::Usb4Ip`].
+//! - `rdma://<host>[:<port>][?dev=<rdma_dev>]`: requires RDMA Verbs after TCP bootstrap.
+//! - `usb4-ip://<host>[:<port>]` or `tcp://<host>[:<port>]`: forces [`TransportKind::Usb4Ip`].
+//! - Any filesystem path (e.g. `/sys/kernel/config/thunderbolt/stream/...`): Linux `USB4STREAM`.
+
+use crate::{
+    LinkCapabilities, StreamTransport,
+    rdma_verbs::{RdmaPendingEndpoint, RdmaQpMetadata},
+    usb4_ip,
+};
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    path::PathBuf,
+    time::Duration,
+};
+use usb4_proto::{Error, Result};
+
+const NEG_MAGIC: [u8; 4] = *b"U4NK";
+const NEG_VERSION: u16 = 1;
+const NEG_BYTES: usize = 64;
+const COMMIT_OK: [u8; 4] = *b"U4OK";
+const COMMIT_FB: [u8; 4] = *b"U4FB";
+
+pub const CAP_TB_RDMA: u8 = 1 << 0;
+pub const CAP_IB_RDMA: u8 = 1 << 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointSpec {
+    Usb4Stream(PathBuf),
+    Auto {
+        addr: String,
+        rdma_dev: Option<String>,
+    },
+    Rdma {
+        addr: String,
+        rdma_dev: Option<String>,
+    },
+    Usb4Ip {
+        addr: String,
+    },
+}
+
+fn split_addr_and_dev(rest: &str) -> Result<(String, Option<String>)> {
+    let (addr, query) = match rest.split_once('?') {
+        Some((a, q)) => (a.trim(), Some(q.trim())),
+        None => (rest.trim(), None),
+    };
+    if addr.is_empty() {
+        return Err(Error::Config("empty endpoint host/address".into()));
+    }
+    let mut rdma_dev = None;
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "dev" && !v.is_empty() {
+                    rdma_dev = Some(v.to_string());
+                } else {
+                    return Err(Error::Config(format!(
+                        "unsupported endpoint query parameter '{pair}'"
+                    )));
+                }
+            } else {
+                return Err(Error::Config(format!(
+                    "invalid endpoint query parameter '{pair}'"
+                )));
+            }
+        }
+    }
+    Ok((addr.to_string(), rdma_dev))
+}
+
+/// Parse a link endpoint string into either a URI-based transport or a Linux ConfigFS path.
+pub fn parse_endpoint(raw: &str) -> Result<EndpointSpec> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("auto://") {
+        let (addr, rdma_dev) = split_addr_and_dev(rest)?;
+        return Ok(EndpointSpec::Auto { addr, rdma_dev });
+    }
+    if let Some(rest) = s.strip_prefix("rdma://") {
+        let (addr, rdma_dev) = split_addr_and_dev(rest)?;
+        return Ok(EndpointSpec::Rdma { addr, rdma_dev });
+    }
+    if let Some(rest) = s
+        .strip_prefix("usb4-ip://")
+        .or_else(|| s.strip_prefix("tcp://"))
+    {
+        let (addr, _) = split_addr_and_dev(rest)?;
+        return Ok(EndpointSpec::Usb4Ip { addr });
+    }
+    if s.is_empty() {
+        return Err(Error::Config("empty endpoint".into()));
+    }
+    Ok(EndpointSpec::Usb4Stream(PathBuf::from(s)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NegotiateMode {
+    Auto = 1,
+    RdmaOnly = 2,
+    Usb4IpOnly = 3,
+}
+
+impl NegotiateMode {
+    fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Auto),
+            2 => Ok(Self::RdmaOnly),
+            3 => Ok(Self::Usb4IpOnly),
+            _ => Err(Error::Protocol("invalid link negotiation mode")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkNegotiation {
+    pub mode: NegotiateMode,
+    pub flags: u8,
+    pub qpn: u32,
+    pub psn: u32,
+    pub lid: u16,
+    pub mtu: u8,
+    pub gid_index: u8,
+    pub gid: [u8; 16],
+    pub device_guid: u64,
+    pub speed_mbps: u32,
+}
+
+impl LinkNegotiation {
+    pub fn encode(self) -> [u8; NEG_BYTES] {
+        let mut b = [0u8; NEG_BYTES];
+        b[0..4].copy_from_slice(&NEG_MAGIC);
+        b[4..6].copy_from_slice(&NEG_VERSION.to_le_bytes());
+        b[6] = self.mode as u8;
+        b[7] = self.flags;
+        b[8..12].copy_from_slice(&self.qpn.to_le_bytes());
+        b[12..16].copy_from_slice(&self.psn.to_le_bytes());
+        b[16..18].copy_from_slice(&self.lid.to_le_bytes());
+        b[18] = self.mtu;
+        b[19] = self.gid_index;
+        b[20..36].copy_from_slice(&self.gid);
+        b[36..44].copy_from_slice(&self.device_guid.to_le_bytes());
+        b[44..48].copy_from_slice(&self.speed_mbps.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8; NEG_BYTES]) -> Result<Self> {
+        if b[0..4] != NEG_MAGIC {
+            return Err(Error::Protocol("invalid link negotiation magic"));
+        }
+        let version = u16::from_le_bytes(b[4..6].try_into().unwrap());
+        if version != NEG_VERSION {
+            return Err(Error::Protocol("unsupported link negotiation version"));
+        }
+        Ok(Self {
+            mode: NegotiateMode::from_u8(b[6])?,
+            flags: b[7],
+            qpn: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            psn: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            lid: u16::from_le_bytes(b[16..18].try_into().unwrap()),
+            mtu: b[18],
+            gid_index: b[19],
+            gid: b[20..36].try_into().unwrap(),
+            device_guid: u64::from_le_bytes(b[36..44].try_into().unwrap()),
+            speed_mbps: u32::from_le_bytes(b[44..48].try_into().unwrap()),
+        })
+    }
+
+    pub fn to_metadata(self) -> RdmaQpMetadata {
+        RdmaQpMetadata {
+            qpn: self.qpn,
+            psn: self.psn,
+            lid: self.lid,
+            mtu: self.mtu,
+            gid_index: self.gid_index,
+            gid: self.gid,
+            guid: self.device_guid,
+            is_thunderbolt: (self.flags & CAP_TB_RDMA) != 0,
+            speed_mbps: self.speed_mbps,
+        }
+    }
+}
+
+/// Exchange `U4NK` capabilities over `stream` and return the highest-priority compatible transport.
+///
+/// - If both peers have compatible RDMA Verbs devices and neither forced `Usb4IpOnly`,
+///   transitions both QPs to `RTS`, verifies `U4OK` on both sides, drops the bootstrap TCP
+///   stream, and returns [`RdmaVerbsLink`].
+/// - Otherwise (e.g. Linux ↔ macOS, or macOS without `rdma_ctl enable`), drops any prepared
+///   local QP and returns a tuned [`usb4_ip::open_link`] `StreamLink` over the already-open
+///   TCP stream (unless `RdmaOnly` was requested, in which case an explicit error is returned).
+pub fn negotiate_over_tcp(
+    mut stream: TcpStream,
+    mode: NegotiateMode,
+    rdma_dev: Option<&str>,
+    caps: LinkCapabilities,
+    rx_cap: usize,
+    timeout: Duration,
+) -> Result<Box<dyn StreamTransport>> {
+    let pending = match mode {
+        NegotiateMode::Usb4IpOnly => None,
+        NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare(rdma_dev, true)?),
+        NegotiateMode::Auto => RdmaPendingEndpoint::prepare(rdma_dev, true).ok(),
+    };
+
+    let local_neg = match &pending {
+        Some(p) => {
+            let m = p.local_metadata();
+            LinkNegotiation {
+                mode,
+                flags: if m.is_thunderbolt {
+                    CAP_TB_RDMA
+                } else {
+                    CAP_IB_RDMA
+                },
+                qpn: m.qpn,
+                psn: m.psn,
+                lid: m.lid,
+                mtu: m.mtu,
+                gid_index: m.gid_index,
+                gid: m.gid,
+                device_guid: m.guid,
+                speed_mbps: m.speed_mbps,
+            }
+        }
+        None => LinkNegotiation {
+            mode,
+            flags: 0,
+            qpn: 0,
+            psn: 0,
+            lid: 0,
+            mtu: 0,
+            gid_index: 0,
+            gid: [0; 16],
+            device_guid: 0,
+            speed_mbps: caps.speed_mbps,
+        },
+    };
+
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
+
+    let out_bytes = local_neg.encode();
+    stream.write_all(&out_bytes)?;
+    stream.flush()?;
+
+    let mut in_bytes = [0u8; NEG_BYTES];
+    stream.read_exact(&mut in_bytes)?;
+    let peer_neg = LinkNegotiation::decode(&in_bytes)?;
+
+    let compatible_rdma = (local_neg.flags & peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0
+        && mode != NegotiateMode::Usb4IpOnly
+        && peer_neg.mode != NegotiateMode::Usb4IpOnly;
+
+    if compatible_rdma && let Some(p) = pending {
+        let local_rdma = p.connect(&peer_neg.to_metadata(), caps, rx_cap);
+        let commit_out = if local_rdma.is_ok() {
+            COMMIT_OK
+        } else {
+            COMMIT_FB
+        };
+        stream.write_all(&commit_out)?;
+        stream.flush()?;
+        let mut commit_in = [0u8; 4];
+        stream.read_exact(&mut commit_in)?;
+        if let Ok(link) = local_rdma
+            && commit_in == COMMIT_OK
+        {
+            drop(stream);
+            return Ok(Box::new(link));
+        }
+        if mode == NegotiateMode::RdmaOnly {
+            return Err(Error::Config(
+                "RDMA QP transition failed on local or remote peer".into(),
+            ));
+        }
+    } else if mode == NegotiateMode::RdmaOnly {
+        return Err(Error::Config(
+            "peer does not support compatible RDMA verbs transport".into(),
+        ));
+    }
+
+    Ok(Box::new(usb4_ip::open_link(stream, caps, rx_cap)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransportKind;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_endpoint_uris_and_legacy_paths() {
+        assert_eq!(
+            parse_endpoint("auto://169.254.1.2:19400?dev=rdma_en1").unwrap(),
+            EndpointSpec::Auto {
+                addr: "169.254.1.2:19400".into(),
+                rdma_dev: Some("rdma_en1".into()),
+            }
+        );
+        assert_eq!(
+            parse_endpoint("rdma://[fe80::1%en1]:19400").unwrap(),
+            EndpointSpec::Rdma {
+                addr: "[fe80::1%en1]:19400".into(),
+                rdma_dev: None,
+            }
+        );
+        assert_eq!(
+            parse_endpoint("usb4-ip://169.254.1.2:19400").unwrap(),
+            EndpointSpec::Usb4Ip {
+                addr: "169.254.1.2:19400".into(),
+            }
+        );
+        assert_eq!(
+            parse_endpoint("tcp://10.0.0.1").unwrap(),
+            EndpointSpec::Usb4Ip {
+                addr: "10.0.0.1".into(),
+            }
+        );
+        assert_eq!(
+            parse_endpoint("/sys/kernel/config/thunderbolt/stream/0-1.0/u4rd").unwrap(),
+            EndpointSpec::Usb4Stream(PathBuf::from(
+                "/sys/kernel/config/thunderbolt/stream/0-1.0/u4rd"
+            ))
+        );
+        assert!(parse_endpoint("auto://?dev=x").is_err());
+        assert!(parse_endpoint("auto://127.0.0.1:1?foo=bar").is_err());
+    }
+
+    #[test]
+    fn negotiation_frame_round_trip() {
+        let orig = LinkNegotiation {
+            mode: NegotiateMode::Auto,
+            flags: CAP_TB_RDMA,
+            qpn: 0x1234,
+            psn: 0x5678,
+            lid: 9,
+            mtu: 5,
+            gid_index: 1,
+            gid: [0xAB; 16],
+            device_guid: 0xDEAD_BEEF_CAFE_BABE,
+            speed_mbps: 80_000,
+        };
+        let decoded = LinkNegotiation::decode(&orig.encode()).unwrap();
+        assert_eq!(decoded, orig);
+    }
+
+    #[test]
+    fn auto_negotiation_falls_back_cleanly_to_usb4_ip_and_rejects_rdma_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let caps = |peer| LinkCapabilities {
+            peer,
+            speed_mbps: 40_000,
+            controller_group: 0,
+            transport_kind: TransportKind::Usb4Ip,
+            kernel_copies: true,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        };
+
+        // 1. Auto <-> Usb4IpOnly falls back to Usb4Ip cleanly even if one side could probe RDMA.
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            negotiate_over_tcp(
+                s,
+                NegotiateMode::Usb4IpOnly,
+                None,
+                caps(0),
+                16,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        });
+        let cli_s = TcpStream::connect(addr).unwrap();
+        let cli_link = negotiate_over_tcp(
+            cli_s,
+            NegotiateMode::Auto,
+            None,
+            caps(1),
+            16,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let srv_link = srv.join().unwrap();
+        assert_eq!(
+            cli_link.capabilities().transport_kind,
+            TransportKind::Usb4Ip
+        );
+        assert_eq!(
+            srv_link.capabilities().transport_kind,
+            TransportKind::Usb4Ip
+        );
+
+        // 2. RdmaOnly fails with explicit error when peer is Usb4IpOnly (or lacks RDMA).
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = std::thread::spawn(move || {
+            let (s, _) = listener2.accept().unwrap();
+            let _ = negotiate_over_tcp(
+                s,
+                NegotiateMode::Usb4IpOnly,
+                None,
+                caps(0),
+                16,
+                Duration::from_secs(3),
+            );
+        });
+        let cli_s2 = TcpStream::connect(addr2).unwrap();
+        let res = negotiate_over_tcp(
+            cli_s2,
+            NegotiateMode::RdmaOnly,
+            None,
+            caps(1),
+            16,
+            Duration::from_secs(3),
+        );
+        assert!(res.is_err());
+        let _ = srv2.join();
+    }
+}

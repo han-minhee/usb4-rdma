@@ -6,7 +6,7 @@ Each host runs one `usb4-rdmad` process that owns the USB4STREAM endpoints. Appl
 | --- | --- |
 | `usb4-rdma` | Public Rust SDK for messaging and one-sided operations |
 | `usb4-proto` | Portable little-endian wire frames, borrowed header validation, CRC32, reassembly, and pooled packet storage |
-| `usb4-stream-hal` | `StreamTransport`, ConfigFS and sysfs, device claims, kernel busy-poll workers, and fixed-buffer `io_uring` |
+| `usb4-stream-hal` | `StreamTransport`, `USB4STREAM` ConfigFS/`io_uring`, macOS Thunderbolt RDMA (`librdma`), `USB4-IP` (`thunderbolt-net` / Thunderbolt Bridge), and `auto://` negotiation |
 | `usb4-rdma-core` | Fabric routing, per-hop flow control, QP/CQ progress, memory protection, and same-user Unix IPC |
 | `usb4-sim` | Deterministic in-memory stream faults and Unix-socket emulation |
 | `usb4-gpu-staging` | Pinned CUDA, ROCm, and Level Zero copy buffers and a verified UMA mapping interface |

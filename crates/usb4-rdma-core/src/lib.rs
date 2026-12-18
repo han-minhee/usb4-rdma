@@ -1,7 +1,7 @@
 //! Virtual queue pairs, protected memory, and multi-rail progress over USB4 streams.
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("usb4-rdma requires eventfd and memfd host interfaces");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("usb4-rdma requires Linux or macOS host interfaces");
 
 pub mod config;
 pub(crate) mod fast_hash;

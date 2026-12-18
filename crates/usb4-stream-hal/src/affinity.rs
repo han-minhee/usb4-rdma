@@ -73,6 +73,7 @@ pub fn ccd_physical_cores() -> Vec<usize> {
 
 /// Best-effort pin of the calling OS thread onto `cpu`; silently ignores cgroup/permission restrictions.
 pub fn pin_current_thread(cpu: usize) {
+    #[cfg(target_os = "linux")]
     // SAFETY: zeroed cpu_set_t is valid for CPU_ZERO/CPU_SET on Linux.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -82,6 +83,8 @@ pub fn pin_current_thread(cpu: usize) {
             let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu;
 }
 
 #[cfg(test)]
