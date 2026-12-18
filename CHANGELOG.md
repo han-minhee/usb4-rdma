@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.2] - 2026-12-18
+
+### Highlights
+
+- **macOS host & SDK portability**: Ported `usb4-proto`, `usb4-stream-hal`, `usb4-sim`, `usb4-rdma-core`, `usb4-rdma`, `usb4-rdma-ctl`, `usb4-llama-rpc`, and `usb4-gpu-staging` to macOS arm64 using cross-platform wake channels, unlinked temp shared memory, `getpeereid` credentials, and microsecond `select`/`poll` fallbacks behind the v2 IPC contract.
+- **USB4-IP transport & discovery**: Added `usb4_ip` (`thunderbolt-net` and macOS `Thunderbolt Bridge` / `Thunderbolt N` discovery with carrier-aware `up` checks, `TCP_NODELAY`, scoped IPv6 `%ifname` resolution, `U4DP` UDP peer beacons, and `POLLOUT` TX wakeup in `Service`).
+- **macOS Thunderbolt RDMA / `libibverbs` backend**: Added dynamic `librdma.dylib` / `libibverbs.so.1` loading (`IBV_TRANSPORT_THUNDERBOLT = 100`, 2-MR TX/RX slab pools, and `RESET -> INIT -> RTR -> RTS` QP setup) with SDK ABI layout tests against macOS `infiniband/verbs.h`.
+- **Automatic best-path selection (`--backend auto`)**: Made `--backend auto` the daemon default (`USB4STREAM` on Linux ConfigFS hosts with tuned defaults preserved, `Thunderbolt RDMA` between enabled peers, and `USB4-IP` cross-OS/fallback via `U4NK` handshake), extended `usb4-rdma-ctl doctor` with `os`, `recommended_backend`, `usb4_ip_interfaces`, and `thunderbolt_rdma` status, and consolidated workspace fabric/bench helpers and documentation styling.
+
+### Compatibility & Qualification Notes
+
+- Marked `usb4_stream_hal::TransportKind` as `#[non_exhaustive]` to match `0.1.1` public enum hardening.
+- Wire protocol and daemon IPC versions remain `v2`, and `--backend auto` is now the default for `usb4-rdmad` (`--backend rdma` rejects unsupported peers without silent downgrade).
+- Cross-OS `USB4-IP` (`gpu02 ↔ mac01`, `mac01 ↔ gpu01`) and Linux GPU-to-GPU (`gpu02 ↔ gpu01`) `auto` negotiation and `verify`/`bench` suites passed live; macOS `IBV_TRANSPORT_THUNDERBOLT` (`rdma_ctl enable`) and physical Linux ↔ macOS cable `USB4-IP` qualification remain experimental pending hardware attachment ([roadmap](docs/ROADMAP.md)).
+
 ## [0.1.1] - 2026-12-11
 
 ### Highlights
