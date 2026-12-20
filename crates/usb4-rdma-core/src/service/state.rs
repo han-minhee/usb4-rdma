@@ -1,16 +1,7 @@
 use crate::fast_hash::FastMap;
-use crate::ipc::*;
 use crate::mr_table::MrTable;
-use crate::oob::{OobConfig, OobDest, OobDevice, route_ipv4_packet};
-use crate::{
-    Error, Result,
-    protocol::{
-        CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind, TRANSPORT_FLAGS,
-    },
-    rdma::AccessFlags,
-    reassembly::mark_window_bitmap,
-};
-use crate::{Fabric, LinkFailure};
+use crate::oob::{OobConfig, OobDevice};
+use crate::protocol::FrameHeader;
 use std::{
     collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},

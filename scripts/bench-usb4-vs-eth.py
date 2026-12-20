@@ -369,7 +369,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         srv_cmd = (
             f"nohup {shlex.quote(remote_dir)}/usb4-rdma-ctl bench server "
             f"--bind {shlex.quote(args.eth_b)}:{args.port} "
-            f"--rdma-socket {shlex.quote(sock_b)} --once "
+            f"--socket {shlex.quote(sock_b)} --once "
             f">{shlex.quote(remote_dir)}/bench-server.log 2>&1 < /dev/null & echo $! > {shlex.quote(remote_dir)}/bench-server.pid"
         )
         ssh(args.host_b, srv_cmd)
@@ -379,7 +379,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cli_cmd = (
             f"{shlex.quote(remote_dir)}/usb4-rdma-ctl bench client "
             f"--peer {shlex.quote(args.eth_b)}:{args.port} "
-            f"--rdma-socket {shlex.quote(sock_a)} "
+            f"--socket {shlex.quote(sock_a)} "
             f"--suite {args.suite} --only {args.only} "
             f"--bw-total-bytes {args.bw_total_bytes} "
             f"--lat-sizes {shlex.quote(args.lat_sizes)} --bw-sizes {shlex.quote(args.bw_sizes)} "

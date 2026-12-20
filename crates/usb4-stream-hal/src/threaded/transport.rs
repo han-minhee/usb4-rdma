@@ -1,20 +1,12 @@
-use crate::os::{WakeChannel, drain_fd, wait_fds, wake_fd};
+use crate::os::{drain_fd, wake_fd};
 use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
 use std::{
-    cell::{Cell, UnsafeCell},
-    collections::VecDeque,
-    os::fd::{AsRawFd, RawFd},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
-    },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    os::fd::RawFd,
+    sync::atomic::{Ordering, fence},
 };
 use usb4_proto::{
     Error, Result,
-    framer::Framer,
-    protocol::{CHUNK, FrameHeader, HEADER, Kind, MAX_FRAME, Packet},
+    protocol::{CHUNK, FrameHeader, HEADER, Packet},
 };
 
 #[allow(unused_imports)]

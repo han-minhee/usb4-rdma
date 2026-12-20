@@ -12,7 +12,7 @@ usb4-rdma-ctl bench server --once
 usb4-rdma-ctl bench client -p <node1-ip>
 ```
 
-Both commands detect the local socket. Override it with `--socket` or `--rdma-socket`. The peer port defaults to `19400`. Use `--inflight <1..32>` to pipeline bandwidth operations. Sizes accept `K`, `M`, and `G` (e.g. `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
+Both commands detect the local socket. Override it with `--socket` (or `USB4_RDMA_SOCKET`). The peer port defaults to `19400`. Use `--inflight <1..32>` to pipeline bandwidth operations. Sizes accept `K`, `M`, and `G` (e.g. `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).
 
 For automated multi-cable provisioning and Ethernet vs. USB4 sweeps over SSH, use `scripts/bench-usb4-vs-eth.py` (`--artifacts-dir` defaults to `target/release`):
 

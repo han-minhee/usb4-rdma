@@ -8,20 +8,15 @@
 //! to guarantee zero per-packet heap allocation while staying well below Apple's
 //! early-driver memory-region ceiling.
 
-use crate::{
-    Event, FastPoll, LinkCapabilities, StreamTransport, TransportKind, memory::AlignedRegion,
-};
-use serde::Serialize;
+use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
 use std::{
-    ffi::{CStr, c_char, c_int, c_uint, c_void},
+    ffi::{c_int, c_void},
     os::fd::RawFd,
-    sync::Arc,
 };
 use usb4_proto::{
     Error, Result,
     protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
-use verbs_ffi::*;
 
 #[allow(unused_imports)]
 use super::discovery::*;

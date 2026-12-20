@@ -1,8 +1,7 @@
 use crate::{Error, NodeId, Result};
 use std::sync::Arc;
-use zerocopy::{
-    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian as le,
-};
+#[cfg(test)]
+use zerocopy::{FromBytes, IntoBytes};
 
 mod wire;
 #[allow(unused_imports)]

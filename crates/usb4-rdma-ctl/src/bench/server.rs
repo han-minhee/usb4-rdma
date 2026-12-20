@@ -1,21 +1,12 @@
-use anyhow::{Context as _, Result, ensure};
-use clap::{Subcommand, ValueEnum};
+use anyhow::{Result, ensure};
 use proto::{ControlReq, ControlResp, recv_json, send_json};
-use stats::{
-    AllReduceResult, BandwidthResult, BenchReport, DuplexTiming, IdleWakeResult, LatencyResult,
-    MixedResult, VerifyResult, print_report, summarize_latency,
-};
 use std::{
     io::{BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, TcpListener, TcpStream},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use usb4_rdma_core::{
-    AccessFlags, CompletionQueue, Context, EndpointHandle, Listener, OwnedMr, ProtectionDomain,
-    QueuePair, WcOpcode, WcStatus,
-};
+use usb4_rdma_core::{WcOpcode, WcStatus};
 
 #[allow(unused_imports)]
 use super::client::*;

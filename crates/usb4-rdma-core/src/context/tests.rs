@@ -1,4 +1,6 @@
 use super::*;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 #[test]
 fn default_socket_prefers_env_then_xdg_then_uid_tmp() {

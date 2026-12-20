@@ -1,19 +1,10 @@
 use crate::{
     Error, NodeId, Result,
-    config::Cluster,
     fast_hash::FastMap,
-    protocol::{
-        CHUNK, FLAG_EAGER, FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, Kind,
-        MAX_ROUTE_PATHS, MAX_VCS, Packet, PacketPool, TRANSPORT_FLAGS,
-    },
+    protocol::{CHUNK, FLAG_WITH_IMM, FrameHeader, MAX_ROUTE_PATHS, MAX_VCS, Packet},
 };
-pub use routes::{Route, Routes, USB4_MAX_ROUTERS};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    os::fd::RawFd,
-    time::{Duration, Instant},
-};
-use usb4_stream_hal::{Event, StreamTransport};
+use std::{collections::VecDeque, time::Instant};
+use usb4_stream_hal::StreamTransport;
 
 #[allow(unused_imports)]
 use super::*;

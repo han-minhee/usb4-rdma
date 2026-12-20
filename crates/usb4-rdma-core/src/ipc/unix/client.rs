@@ -1,22 +1,13 @@
 use super::*;
 use crate::rdma::AccessFlags;
 use std::{
-    cell::{Cell, UnsafeCell},
-    collections::VecDeque,
-    fs::File,
     io::{Read, Write},
-    marker::PhantomData,
-    mem::{size_of, zeroed},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{
-            fs::PermissionsExt,
-            net::{UnixListener, UnixStream},
-        },
+        fd::{AsRawFd, OwnedFd, RawFd},
+        unix::net::UnixStream,
     },
-    path::{Path, PathBuf},
-    ptr::NonNull,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    path::Path,
+    sync::atomic::{Ordering, fence},
     time::Duration,
 };
 

@@ -1,15 +1,11 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Subcommand, ValueEnum};
-use proto::{ControlReq, ControlResp, recv_json, send_json};
-use stats::{
-    AllReduceResult, BandwidthResult, BenchReport, DuplexTiming, IdleWakeResult, LatencyResult,
-    MixedResult, VerifyResult, print_report, summarize_latency,
-};
+use proto::{ControlResp, send_json};
+use stats::{AllReduceResult, BandwidthResult, DuplexTiming, LatencyResult, summarize_latency};
 use std::{
-    io::{BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    io::{Read, Write},
+    net::{IpAddr, TcpListener, TcpStream},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use usb4_rdma_core::{
@@ -69,7 +65,7 @@ pub(crate) enum Command {
         #[arg(short = 'b', long, default_value = "0.0.0.0:19400")]
         bind: String,
         /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
-        #[arg(short = 's', long, alias = "rdma-socket")]
+        #[arg(short = 's', long)]
         socket: Option<PathBuf>,
         /// Pre-allocated RDMA memory region size (accepts K/M/G suffixes).
         #[arg(long, default_value = "64M", value_parser = crate::parse_byte_size_usize, help_heading = "Tuning")]
@@ -84,7 +80,7 @@ pub(crate) enum Command {
         #[arg(short = 'p', long)]
         peer: String,
         /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
-        #[arg(short = 's', long, alias = "rdma-socket")]
+        #[arg(short = 's', long)]
         socket: Option<PathBuf>,
         /// Which benchmark suites to execute.
         #[arg(long, value_enum, default_value = "all")]

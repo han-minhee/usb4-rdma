@@ -1,7 +1,4 @@
-use crate::fast_hash::FastMap;
-use crate::ipc::*;
-use crate::mr_table::MrTable;
-use crate::oob::{OobConfig, OobDest, OobDevice, route_ipv4_packet};
+use crate::Fabric;
 use crate::{
     Error, Result,
     protocol::{
@@ -10,11 +7,7 @@ use crate::{
     rdma::AccessFlags,
     reassembly::mark_window_bitmap,
 };
-use crate::{Fabric, LinkFailure};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Instant};
 
 #[allow(unused_imports)]
 use super::state::*;

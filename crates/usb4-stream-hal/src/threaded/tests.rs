@@ -1,6 +1,11 @@
 use super::*;
 use crate::TransportKind;
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
+use std::time::{Duration, Instant};
+use usb4_proto::{
+    Error,
+    protocol::{FrameHeader, Kind},
+};
 
 fn test_caps(peer: u32) -> LinkCapabilities {
     LinkCapabilities {

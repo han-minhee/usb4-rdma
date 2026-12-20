@@ -3,8 +3,8 @@ use crate::{
     config::Cluster,
     fast_hash::FastMap,
     protocol::{
-        CHUNK, FLAG_EAGER, FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, Kind,
-        MAX_ROUTE_PATHS, MAX_VCS, Packet, PacketPool, TRANSPORT_FLAGS,
+        FLAG_EAGER, FLAG_HEADER_CRC, FrameHeader, Kind, MAX_ROUTE_PATHS, MAX_VCS, Packet,
+        PacketPool,
     },
 };
 pub use routes::{Route, Routes, USB4_MAX_ROUTERS};
@@ -60,8 +60,8 @@ pub struct Fabric {
     pub(super) pool: PacketPool,
     pub node: NodeId,
     pub routes: Routes,
-    pub(super) route_table: RouteTable,
-    pub(super) ports: Vec<Port>,
+    route_table: RouteTable,
+    ports: Vec<Port>,
     pub(super) depth: usize,
     pub(super) credit_threshold: usize,
     pub(super) delivered: VecDeque<(usize, Packet)>,

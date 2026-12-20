@@ -1,24 +1,8 @@
 //! Context, ProtectionDomain, CompletionQueue, and multi-window RDMA progress engine.
 
-use crate::fast_hash::FastMap;
 use crate::ipc::*;
-use crate::{
-    ChecksumMode, Error, Result,
-    protocol::{CHUNK, EAGER_INLINE_MAX},
-    rdma::{AccessFlags, DeviceAttr, EndpointHandle, WcOpcode, WcStatus, WorkCompletion},
-};
-use crate::{
-    mr::{BorrowedMr, OwnedMr},
-    qp::{ConnectionRequest, Listener, QueuePair},
-};
-use std::{
-    collections::VecDeque,
-    ffi::OsString,
-    os::fd::OwnedFd,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use crate::{ChecksumMode, rdma::WcOpcode};
+use std::time::{Duration, Instant};
 
 mod inner;
 #[allow(unused_imports)]

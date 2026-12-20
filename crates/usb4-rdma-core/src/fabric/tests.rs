@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Link, Node};
+use crate::protocol::{CHUNK, FLAG_WITH_IMM};
 use std::os::unix::net::UnixStream;
 use usb4_stream_hal::{LinkCapabilities, TransportKind, stream::StreamLink};
 

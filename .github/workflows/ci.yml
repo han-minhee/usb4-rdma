@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Linux workspace checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup show
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --exclude usb4-ofi-provider --all-targets --all-features -- -D warnings
+      - name: Check SDK docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p usb4-rdma
+      - name: Run workspace tests
+        run: |
+          umask 077
+          TMPDIR="$(mktemp -d)"
+          export TMPDIR
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cargo test --locked --workspace --exclude usb4-ofi-provider --all-features
+
+  macos-check:
+    name: macOS workspace check
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup show
+      - name: Check and lint macOS crates
+        run: |
+          cargo check --locked --workspace --exclude usb4-nccl-net --exclude usb4-ofi-provider --all-targets
+          cargo clippy --locked --workspace --exclude usb4-nccl-net --exclude usb4-ofi-provider --all-targets -- -D warnings
