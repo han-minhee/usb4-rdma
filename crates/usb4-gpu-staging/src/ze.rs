@@ -2,7 +2,7 @@
 
 use crate::{MAX_SLOT, MIN_SLOT};
 use libloading::Library;
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::OnceLock};
 use usb4_proto::{Error, Result};
 
 type Handle = *mut c_void;
@@ -11,6 +11,49 @@ type Free = unsafe extern "C" fn(Handle, Handle) -> u32;
 type Copy =
     unsafe extern "C" fn(Handle, Handle, *const c_void, usize, Handle, u32, *const Handle) -> u32;
 type Sync = unsafe extern "C" fn(Handle, u64) -> u32;
+
+struct ZeRuntime {
+    _library: Library,
+    alloc: Allocate,
+    free: Free,
+    copy: Copy,
+    sync: Sync,
+}
+
+static ZE_RUNTIME: OnceLock<std::result::Result<ZeRuntime, &'static str>> = OnceLock::new();
+
+fn ze_runtime() -> Result<&'static ZeRuntime> {
+    let loaded = ZE_RUNTIME.get_or_init(|| {
+        // SAFETY: the pinned library and symbol signatures use the Level Zero C ABI.
+        unsafe {
+            let library =
+                Library::new("libze_loader.so.1").map_err(|_| "Level Zero unavailable")?;
+            let alloc = *library
+                .get::<Allocate>(b"zeMemAllocHost\0")
+                .map_err(|_| "zeMemAllocHost unavailable")?;
+            let free = *library
+                .get::<Free>(b"zeMemFree\0")
+                .map_err(|_| "zeMemFree unavailable")?;
+            let copy = *library
+                .get::<Copy>(b"zeCommandListAppendMemoryCopy\0")
+                .map_err(|_| "Level Zero async copy unavailable")?;
+            let sync = *library
+                .get::<Sync>(b"zeCommandListHostSynchronize\0")
+                .map_err(|_| "Level Zero immediate-list synchronization unavailable")?;
+            Ok(ZeRuntime {
+                _library: library,
+                alloc,
+                free,
+                copy,
+                sync,
+            })
+        }
+    });
+    match loaded {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(Error::Protocol(msg)),
+    }
+}
 
 #[repr(C)]
 struct HostAlloc {
@@ -28,7 +71,6 @@ pub struct Slot {
     free: Free,
     copy: Copy,
     sync: Sync,
-    _runtime: Library,
 }
 
 impl Slot {
@@ -41,31 +83,16 @@ impl Slot {
         if context.is_null() || queue.is_null() || !(MIN_SLOT..=MAX_SLOT).contains(&size) {
             return Err(Error::InvalidArg("Level Zero staging slot"));
         }
-        // SAFETY: the pinned library and symbol signatures use the Level Zero C ABI.
+        let runtime = ze_runtime()?;
+        // SAFETY: `runtime` symbols remain loaded for the process lifetime and match the Level Zero ABI.
         unsafe {
-            let runtime = Library::new("libze_loader.so.1")
-                .map_err(|_| Error::Protocol("Level Zero unavailable"))?;
-            let alloc = *runtime
-                .get::<Allocate>(b"zeMemAllocHost\0")
-                .map_err(|_| Error::Protocol("zeMemAllocHost unavailable"))?;
-            let free = *runtime
-                .get::<Free>(b"zeMemFree\0")
-                .map_err(|_| Error::Protocol("zeMemFree unavailable"))?;
-            let copy = *runtime
-                .get::<Copy>(b"zeCommandListAppendMemoryCopy\0")
-                .map_err(|_| Error::Protocol("Level Zero async copy unavailable"))?;
-            let sync = *runtime
-                .get::<Sync>(b"zeCommandListHostSynchronize\0")
-                .map_err(|_| {
-                    Error::Protocol("Level Zero immediate-list synchronization unavailable")
-                })?;
             let desc = HostAlloc {
                 structure_type: 0x16,
                 next: ptr::null(),
                 flags: 0,
             };
             let mut host = ptr::null_mut();
-            if alloc(context, &desc, size, 64, &mut host) != 0 || host.is_null() {
+            if (runtime.alloc)(context, &desc, size, 64, &mut host) != 0 || host.is_null() {
                 return Err(Error::Exhausted);
             }
             ptr::write_bytes(host.cast::<u8>(), 0, size);
@@ -75,10 +102,9 @@ impl Slot {
                 host,
                 size,
                 pending: false,
-                free,
-                copy,
-                sync,
-                _runtime: runtime,
+                free: runtime.free,
+                copy: runtime.copy,
+                sync: runtime.sync,
             })
         }
     }

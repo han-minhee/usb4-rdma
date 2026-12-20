@@ -153,9 +153,9 @@ struct State {
 impl Drop for State {
     fn drop(&mut self) {
         #[cfg(any(feature = "rocm", feature = "cuda"))]
-        if let Some(hip) = self.hip.as_mut() {
-            let _ = hip.drain();
-        }
+        let drained = self.hip.as_mut().is_none_or(|hip| hip.drain().is_ok());
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+        let drained = true;
         let mut active_mrs = vec![0u64; self.mrs.capacity()];
         let count = self.mrs.active_ids(&mut active_mrs);
         for &mid in &active_mrs[..count] {
@@ -169,26 +169,36 @@ impl Drop for State {
             let _ = self.client.deregister_mr(mr_id);
         }
         if let Some(pool) = self.tx_stage.take() {
-            #[cfg(any(feature = "rocm", feature = "cuda"))]
-            if pool.registered_with_gpu
-                && let Some(hip) = self.hip.as_ref()
-                && let Some(ptr) = pool.region.as_mut_ptr()
-            {
-                // SAFETY: GPU streams were drained above and `pool.region` is still live.
-                unsafe { hip.unregister_host_buffer(ptr.cast()) };
+            if drained {
+                #[cfg(any(feature = "rocm", feature = "cuda"))]
+                if pool.registered_with_gpu
+                    && let Some(hip) = self.hip.as_ref()
+                    && let Some(ptr) = pool.region.as_mut_ptr()
+                {
+                    // SAFETY: GPU streams were drained above and `pool.region` is still live.
+                    unsafe { hip.unregister_host_buffer(ptr.cast()) };
+                }
+                let _ = self.client.deregister_mr(pool.mr_id);
+            } else {
+                // GPU stream drain failed; quarantine backing memory rather than unmapping under DMA.
+                std::mem::forget(pool);
             }
-            let _ = self.client.deregister_mr(pool.mr_id);
         }
         if let Some(pool) = self.rx_stage.take() {
-            #[cfg(any(feature = "rocm", feature = "cuda"))]
-            if pool.registered_with_gpu
-                && let Some(hip) = self.hip.as_ref()
-                && let Some(ptr) = pool.region.as_mut_ptr()
-            {
-                // SAFETY: GPU streams were drained above and `pool.region` is still live.
-                unsafe { hip.unregister_host_buffer(ptr.cast()) };
+            if drained {
+                #[cfg(any(feature = "rocm", feature = "cuda"))]
+                if pool.registered_with_gpu
+                    && let Some(hip) = self.hip.as_ref()
+                    && let Some(ptr) = pool.region.as_mut_ptr()
+                {
+                    // SAFETY: GPU streams were drained above and `pool.region` is still live.
+                    unsafe { hip.unregister_host_buffer(ptr.cast()) };
+                }
+                let _ = self.client.deregister_mr(pool.mr_id);
+            } else {
+                // GPU stream drain failed; quarantine backing memory rather than unmapping under DMA.
+                std::mem::forget(pool);
             }
-            let _ = self.client.deregister_mr(pool.mr_id);
         }
     }
 }
@@ -270,7 +280,7 @@ fn pointer(id: u64) -> *mut c_void {
 
 fn map_error(e: Error) -> c_int {
     match e {
-        Error::Stale | Error::Protocol(_) | Error::Exhausted => USAGE,
+        Error::Stale | Error::Exhausted => USAGE,
         _ => SYSTEM,
     }
 }
@@ -376,7 +386,7 @@ pub unsafe extern "C" fn finalize(ctx: *mut c_void) -> c_int {
         let mut state = STATE.get().ok_or(USAGE)?.lock().map_err(|_| INTERNAL)?;
         let s = state.as_mut().ok_or(USAGE)?;
         s.contexts.remove(id(ctx)).map_err(map_error)?;
-        if s.contexts.available() == s.contexts.capacity() {
+        if s.contexts.is_empty() {
             let retired = state.take();
             drop(state);
             drop(retired);
@@ -613,10 +623,11 @@ pub unsafe extern "C" fn accept(
                 return Ok(());
             }
             let d = s.client.finish(slot).map_err(map_error)?;
+            c.pending = None;
+            *s.comms.get_mut(cid).map_err(map_error)? = c;
             if d.status != STATUS_OK {
                 return Err(SYSTEM);
             }
-            c.pending = None;
         }
         if let Some(slot) = c.accept {
             if matches!(s.client.state(slot).map_err(map_error)?, COMPLETE | FAILED) {
@@ -625,6 +636,7 @@ pub unsafe extern "C" fn accept(
                 }
                 let d = s.client.finish(slot).map_err(map_error)?;
                 c.accept = None;
+                *s.comms.get_mut(cid).map_err(map_error)? = c;
                 if d.status != STATUS_OK {
                     return Err(SYSTEM);
                 }
@@ -968,6 +980,17 @@ impl State {
                         #[cfg(any(feature = "rocm", feature = "cuda"))]
                         self.hip.as_ref(),
                     );
+                    if self.tx_stage.is_none() && !self.dmabuf_cache.is_empty() {
+                        for (_, evicted_id) in self.dmabuf_cache.take_all() {
+                            let _ = self.client.deregister_mr(evicted_id);
+                        }
+                        self.tx_stage = StagePool::init(
+                            &mut self.client,
+                            AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+                            #[cfg(any(feature = "rocm", feature = "cuda"))]
+                            self.hip.as_ref(),
+                        );
+                    }
                     if self.tx_stage.is_none() {
                         self.stage_disabled = true;
                     }
@@ -978,6 +1001,17 @@ impl State {
                         #[cfg(any(feature = "rocm", feature = "cuda"))]
                         self.hip.as_ref(),
                     );
+                    if self.rx_stage.is_none() && !self.dmabuf_cache.is_empty() {
+                        for (_, evicted_id) in self.dmabuf_cache.take_all() {
+                            let _ = self.client.deregister_mr(evicted_id);
+                        }
+                        self.rx_stage = StagePool::init(
+                            &mut self.client,
+                            AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+                            #[cfg(any(feature = "rocm", feature = "cuda"))]
+                            self.hip.as_ref(),
+                        );
+                    }
                     if self.rx_stage.is_none() {
                         self.stage_disabled = true;
                     }
@@ -1065,14 +1099,13 @@ impl State {
         if send {
             let n = (b.total - b.offset).min(window);
             d.length = n as u32;
-            if mr.kind == 1 {
-                let payload = if n == 0 {
-                    &[]
-                } else {
-                    // SAFETY: valid_buffer checked this registered host subrange;
-                    // caller retains immutable send memory until test() completes.
-                    unsafe { std::slice::from_raw_parts((b.address + b.offset) as *const u8, n) }
-                };
+            if n == 0 {
+                b.slot = self.client.post(d, &[]).map_err(map_error)?;
+            } else if mr.kind == 1 {
+                // SAFETY: valid_buffer checked this registered host subrange;
+                // caller retains immutable send memory until test() completes.
+                let payload =
+                    unsafe { std::slice::from_raw_parts((b.address + b.offset) as *const u8, n) };
                 b.slot = self.client.post(d, payload).map_err(map_error)?;
             } else {
                 #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -1133,27 +1166,40 @@ impl State {
         }
         let comm = *self.comms.get(r.comm).map_err(map_error)?;
         let mut mutated = false;
-        for b in &mut r.buffers[..r.n] {
-            if b.h2d_flushing {
-                #[cfg(any(feature = "rocm", feature = "cuda"))]
-                {
-                    let Some(hip) = self.hip.as_mut() else {
-                        self.release_stage(false, b);
-                        return Err(USAGE);
-                    };
-                    let ready = if let Some(stage_idx) = b.stage_slot {
-                        match hip.poll_stage_h2d(stage_idx, rid) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                self.release_stage(false, b);
-                                return Err(map_error(e));
+        let step: std::result::Result<(), c_int> = (|| {
+            for b in &mut r.buffers[..r.n] {
+                if b.h2d_flushing {
+                    #[cfg(any(feature = "rocm", feature = "cuda"))]
+                    {
+                        let Some(hip) = self.hip.as_mut() else {
+                            self.release_stage(false, b);
+                            mutated = true;
+                            return Err(USAGE);
+                        };
+                        let ready = if let Some(stage_idx) = b.stage_slot {
+                            match hip.poll_stage_h2d(stage_idx, rid) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.release_stage(false, b);
+                                    mutated = true;
+                                    return Err(map_error(e));
+                                }
                             }
+                        } else {
+                            hip.rx_complete(rid, b.total <= 64 * 1024)
+                                .map_err(map_error)?
+                        };
+                        if ready {
+                            if b.stage_slot.is_some() {
+                                self.release_stage(false, b);
+                            }
+                            b.h2d_flushing = false;
+                            b.done = true;
+                            mutated = true;
                         }
-                    } else {
-                        hip.rx_complete(rid, b.total <= 64 * 1024)
-                            .map_err(map_error)?
-                    };
-                    if ready {
+                    }
+                    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                    {
                         if b.stage_slot.is_some() {
                             self.release_stage(false, b);
                         }
@@ -1161,230 +1207,128 @@ impl State {
                         b.done = true;
                         mutated = true;
                     }
+                    continue;
                 }
-                #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                {
-                    if b.stage_slot.is_some() {
-                        self.release_stage(false, b);
-                    }
-                    b.h2d_flushing = false;
-                    b.done = true;
-                    mutated = true;
-                }
-                continue;
-            }
-            if b.stage_d2h_pending {
-                let Some(stage_idx) = b.stage_slot else {
-                    return Err(INTERNAL);
-                };
-                #[cfg(any(feature = "rocm", feature = "cuda"))]
-                {
-                    let Some(hip) = self.hip.as_mut() else {
-                        self.release_stage(true, b);
-                        return Err(USAGE);
+                if b.stage_d2h_pending {
+                    let Some(stage_idx) = b.stage_slot else {
+                        return Err(INTERNAL);
                     };
-                    let ready = match hip.poll_stage_d2h(stage_idx, rid) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            self.release_stage(true, b);
-                            return Err(map_error(e));
-                        }
-                    };
-                    if !ready {
-                        continue;
-                    }
-                }
-                #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                {
-                    let _ = stage_idx;
-                }
-                b.stage_d2h_pending = false;
-                mutated = true;
-            }
-            let had_slot = b.slot.is_some();
-            let had_stage_slot = b.stage_slot.is_some();
-            self.post_buffer(rid, comm, r.send, b)?;
-            if b.slot.is_some() != had_slot || b.stage_slot.is_some() != had_stage_slot {
-                mutated = true;
-            }
-            let Some(slot) = b.slot else { continue };
-            match self.client.state(slot).map_err(map_error)? {
-                READY if !r.send => {
-                    let d = self.client.response(slot).map_err(map_error)?;
-                    d.validate().map_err(map_error)?;
-                    if d.total > b.capacity as u64
-                        || d.offset != b.offset as u64
-                        || d.length as usize > b.capacity - b.offset
+                    #[cfg(any(feature = "rocm", feature = "cuda"))]
                     {
-                        self.failed = true;
-                        return Err(SYSTEM);
-                    }
-                    let m = *self.mrs.get(b.mr).map_err(map_error)?;
-                    if m.kind == 1 {
-                        if d.length > 0 {
-                            let (payload, _) =
-                                self.client.ready_payload(slot).map_err(map_error)?;
-                            if payload.len() != d.length as usize {
-                                self.failed = true;
-                                return Err(SYSTEM);
+                        let Some(hip) = self.hip.as_mut() else {
+                            self.release_stage(true, b);
+                            mutated = true;
+                            return Err(USAGE);
+                        };
+                        let ready = match hip.poll_stage_d2h(stage_idx, rid) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.release_stage(true, b);
+                                mutated = true;
+                                return Err(map_error(e));
                             }
-                            // SAFETY: receive MR is writable and pinned by active refcount.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    payload.as_ptr(),
-                                    (b.address + b.offset) as *mut u8,
-                                    d.length as usize,
-                                );
-                            }
+                        };
+                        if !ready {
+                            continue;
                         }
-                    } else {
-                        #[cfg(any(feature = "rocm", feature = "cuda"))]
-                        {
-                            let Some(hip) = self.hip.as_mut() else {
-                                return Err(USAGE);
-                            };
-                            let (payload, _) =
-                                self.client.ready_payload(slot).map_err(map_error)?;
-                            if payload.len() != d.length as usize {
-                                self.failed = true;
-                                return Err(SYSTEM);
-                            }
-                            // SAFETY: request retains the registered device destination.
-                            if !unsafe {
-                                hip.launch_recv(
-                                    b.rx_seq % usb4_gpu_staging::STAGING_SLOTS,
-                                    rid,
-                                    b.address + b.offset,
-                                    payload,
-                                )
-                            }
-                            .map_err(map_error)?
-                            {
-                                continue;
-                            }
-                            b.rx_seq += 1;
-                        }
-                        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                        return Err(USAGE);
                     }
-                    b.offset += d.length as usize;
-                    b.total = d.total as usize;
-                    self.client.consume(slot).map_err(map_error)?;
-                    r.started = now;
+                    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                    {
+                        let _ = stage_idx;
+                    }
+                    b.stage_d2h_pending = false;
                     mutated = true;
                 }
-                COMPLETE => {
-                    r.started = now;
+                let had_slot = b.slot.is_some();
+                let had_stage_slot = b.stage_slot.is_some();
+                let post_res = self.post_buffer(rid, comm, r.send, b);
+                if b.slot.is_some() != had_slot || b.stage_slot.is_some() != had_stage_slot {
                     mutated = true;
-                    if b.dmabuf_direct {
-                        let d = self.client.finish(slot).map_err(map_error)?;
-                        b.slot = None;
-                        b.dmabuf_direct = false;
-                        if d.status != STATUS_OK {
+                }
+                post_res?;
+                let Some(slot) = b.slot else { continue };
+                match self.client.state(slot).map_err(map_error)? {
+                    READY if !r.send => {
+                        let d = self.client.response(slot).map_err(map_error)?;
+                        d.validate().map_err(map_error)?;
+                        if d.total > b.capacity as u64
+                            || d.offset != b.offset as u64
+                            || d.length as usize > b.capacity - b.offset
+                        {
                             self.failed = true;
                             return Err(SYSTEM);
                         }
-                        if r.send {
-                            b.offset = b.total;
-                            b.done = true;
-                        } else {
-                            let actual = d.total as usize;
-                            if actual > b.capacity {
-                                self.failed = true;
-                                return Err(SYSTEM);
-                            }
-                            b.offset = actual;
-                            b.total = actual;
-                            b.done = true;
-                        }
-                        continue;
-                    }
-                    if let Some(stage_idx) = b.stage_slot {
-                        let d = self.client.finish(slot).map_err(map_error)?;
-                        b.slot = None;
-                        if d.status != STATUS_OK {
-                            self.release_stage(r.send, b);
-                            self.failed = true;
-                            return Err(SYSTEM);
-                        }
-                        if r.send {
-                            self.release_stage(true, b);
-                            b.offset = b.total;
-                            b.done = true;
-                        } else {
-                            let actual = d.total as usize;
-                            if actual > b.capacity {
-                                self.release_stage(false, b);
-                                self.failed = true;
-                                return Err(SYSTEM);
-                            }
-                            let mr = *self.mrs.get(b.mr).map_err(map_error)?;
-                            if mr.kind == 2 {
-                                if actual == 0 {
-                                    self.release_stage(false, b);
-                                    b.offset = 0;
-                                    b.total = 0;
-                                    b.done = true;
-                                } else {
-                                    #[cfg(any(feature = "rocm", feature = "cuda"))]
-                                    {
-                                        let stage_ok = if let (Some(hip), Some(pool)) =
-                                            (self.hip.as_mut(), self.rx_stage.as_ref())
-                                        {
-                                            // SAFETY: `rx_stage` is live while `in_use[stage_idx]` and
-                                            // `b.address` is a validated writable device allocation.
-                                            unsafe {
-                                                hip.launch_stage_h2d(
-                                                    stage_idx,
-                                                    rid,
-                                                    b.address,
-                                                    pool.region
-                                                        .as_ptr()
-                                                        .add(stage_idx * STAGE_SLOT_BYTES)
-                                                        .cast(),
-                                                    actual,
-                                                )
-                                            }
-                                            .is_ok()
-                                        } else {
-                                            false
-                                        };
-                                        if !stage_ok {
-                                            self.release_stage(false, b);
-                                            self.failed = true;
-                                            return Err(SYSTEM);
-                                        }
-                                        b.offset = actual;
-                                        b.total = actual;
-                                        b.h2d_flushing = true;
-                                    }
-                                    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                                    {
-                                        self.release_stage(false, b);
-                                        self.failed = true;
-                                        return Err(USAGE);
-                                    }
+                        let m = *self.mrs.get(b.mr).map_err(map_error)?;
+                        if m.kind == 1 {
+                            if d.length > 0 {
+                                let (payload, _) =
+                                    self.client.ready_payload(slot).map_err(map_error)?;
+                                if payload.len() != d.length as usize {
+                                    self.failed = true;
+                                    return Err(SYSTEM);
                                 }
+                                // SAFETY: receive MR is writable and pinned by active refcount.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        payload.as_ptr(),
+                                        (b.address + b.offset) as *mut u8,
+                                        d.length as usize,
+                                    );
+                                }
+                            }
+                        } else {
+                            #[cfg(any(feature = "rocm", feature = "cuda"))]
+                            {
+                                let Some(hip) = self.hip.as_mut() else {
+                                    return Err(USAGE);
+                                };
+                                let (payload, _) =
+                                    self.client.ready_payload(slot).map_err(map_error)?;
+                                if payload.len() != d.length as usize {
+                                    self.failed = true;
+                                    return Err(SYSTEM);
+                                }
+                                // SAFETY: request retains the registered device destination.
+                                if !unsafe {
+                                    hip.launch_recv(
+                                        b.rx_seq % usb4_gpu_staging::STAGING_SLOTS,
+                                        rid,
+                                        b.address + b.offset,
+                                        payload,
+                                    )
+                                }
+                                .map_err(map_error)?
+                                {
+                                    continue;
+                                }
+                                b.rx_seq += 1;
+                            }
+                            #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                            return Err(USAGE);
+                        }
+                        b.offset += d.length as usize;
+                        b.total = d.total as usize;
+                        self.client.consume(slot).map_err(map_error)?;
+                        r.started = now;
+                        mutated = true;
+                    }
+                    COMPLETE => {
+                        if b.dmabuf_direct {
+                            r.started = now;
+                            mutated = true;
+                            let d = self.client.finish(slot).map_err(map_error)?;
+                            b.slot = None;
+                            b.dmabuf_direct = false;
+                            if d.status != STATUS_OK {
+                                self.failed = true;
+                                return Err(SYSTEM);
+                            }
+                            if r.send {
+                                b.offset = b.total;
+                                b.done = true;
                             } else {
-                                let copy_ok = self.rx_stage.as_ref().is_some_and(|pool| {
-                                    if actual == 0 {
-                                        true
-                                    } else {
-                                        // SAFETY: valid_buffer verified writable receive host range
-                                        // `[b.address .. b.address + b.capacity]` and `actual <= b.capacity`.
-                                        let dst = unsafe {
-                                            std::slice::from_raw_parts_mut(
-                                                b.address as *mut u8,
-                                                actual,
-                                            )
-                                        };
-                                        pool.region
-                                            .read_range(stage_idx * STAGE_SLOT_BYTES, dst)
-                                            .is_ok()
-                                    }
-                                });
-                                self.release_stage(false, b);
-                                if !copy_ok {
+                                let actual = d.total as usize;
+                                if actual > b.capacity {
                                     self.failed = true;
                                     return Err(SYSTEM);
                                 }
@@ -1392,112 +1336,218 @@ impl State {
                                 b.total = actual;
                                 b.done = true;
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    let m = *self.mrs.get(b.mr).map_err(map_error)?;
-                    if !r.send {
-                        let (payload, inline_d) =
-                            self.client.completed_payload(slot).map_err(map_error)?;
-                        if inline_d.flags & FLAG_IPC_INLINE_READY != 0 {
-                            if inline_d.total > b.capacity as u64
-                                || payload.len() > b.capacity - b.offset
-                            {
+                        if let Some(stage_idx) = b.stage_slot {
+                            r.started = now;
+                            mutated = true;
+                            let d = self.client.finish(slot).map_err(map_error)?;
+                            b.slot = None;
+                            if d.status != STATUS_OK {
+                                self.release_stage(r.send, b);
                                 self.failed = true;
                                 return Err(SYSTEM);
                             }
-                            if !payload.is_empty() {
-                                if m.kind == 1 {
-                                    // SAFETY: receive MR is writable and pinned by active refcount.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            payload.as_ptr(),
-                                            (b.address + b.offset) as *mut u8,
-                                            payload.len(),
-                                        );
+                            if r.send {
+                                self.release_stage(true, b);
+                                b.offset = b.total;
+                                b.done = true;
+                            } else {
+                                let actual = d.total as usize;
+                                if actual > b.capacity {
+                                    self.release_stage(false, b);
+                                    self.failed = true;
+                                    return Err(SYSTEM);
+                                }
+                                let mr = *self.mrs.get(b.mr).map_err(map_error)?;
+                                if mr.kind == 2 {
+                                    if actual == 0 {
+                                        self.release_stage(false, b);
+                                        b.offset = 0;
+                                        b.total = 0;
+                                        b.done = true;
+                                    } else {
+                                        #[cfg(any(feature = "rocm", feature = "cuda"))]
+                                        {
+                                            let stage_ok = if let (Some(hip), Some(pool)) =
+                                                (self.hip.as_mut(), self.rx_stage.as_ref())
+                                            {
+                                                // SAFETY: `rx_stage` is live while `in_use[stage_idx]` and
+                                                // `b.address` is a validated writable device allocation.
+                                                unsafe {
+                                                    hip.launch_stage_h2d(
+                                                        stage_idx,
+                                                        rid,
+                                                        b.address,
+                                                        pool.region
+                                                            .as_ptr()
+                                                            .add(stage_idx * STAGE_SLOT_BYTES)
+                                                            .cast(),
+                                                        actual,
+                                                    )
+                                                }
+                                                .is_ok()
+                                            } else {
+                                                false
+                                            };
+                                            if !stage_ok {
+                                                self.release_stage(false, b);
+                                                self.failed = true;
+                                                return Err(SYSTEM);
+                                            }
+                                            b.offset = actual;
+                                            b.total = actual;
+                                            b.h2d_flushing = true;
+                                        }
+                                        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                                        {
+                                            self.release_stage(false, b);
+                                            self.failed = true;
+                                            return Err(USAGE);
+                                        }
                                     }
                                 } else {
-                                    #[cfg(any(feature = "rocm", feature = "cuda"))]
-                                    {
-                                        let Some(hip) = self.hip.as_mut() else {
-                                            return Err(USAGE);
-                                        };
-                                        // SAFETY: request retains the registered device destination.
-                                        if !unsafe {
-                                            hip.launch_recv(
-                                                b.rx_seq % usb4_gpu_staging::STAGING_SLOTS,
-                                                rid,
-                                                b.address + b.offset,
-                                                payload,
-                                            )
+                                    let copy_ok = self.rx_stage.as_ref().is_some_and(|pool| {
+                                        if actual == 0 {
+                                            true
+                                        } else {
+                                            // SAFETY: valid_buffer verified writable receive host range
+                                            // `[b.address .. b.address + b.capacity]` and `actual <= b.capacity`.
+                                            let dst = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    b.address as *mut u8,
+                                                    actual,
+                                                )
+                                            };
+                                            pool.region
+                                                .read_range(stage_idx * STAGE_SLOT_BYTES, dst)
+                                                .is_ok()
                                         }
-                                        .map_err(map_error)?
-                                        {
-                                            continue;
-                                        }
-                                        b.rx_seq += 1;
+                                    });
+                                    self.release_stage(false, b);
+                                    if !copy_ok {
+                                        self.failed = true;
+                                        return Err(SYSTEM);
                                     }
-                                    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                                    return Err(USAGE);
+                                    b.offset = actual;
+                                    b.total = actual;
+                                    b.done = true;
                                 }
                             }
-                            b.offset += payload.len();
+                            continue;
                         }
-                    }
-                    let d = self.client.finish(slot).map_err(map_error)?;
-                    b.slot = None;
-                    if d.status != STATUS_OK {
-                        self.failed = true;
-                        return Err(SYSTEM);
-                    }
-                    if r.send {
-                        b.offset += d.length as usize;
-                        if b.offset == b.total {
-                            b.done = true;
+                        let m = *self.mrs.get(b.mr).map_err(map_error)?;
+                        if !r.send {
+                            let (payload, inline_d) =
+                                self.client.completed_payload(slot).map_err(map_error)?;
+                            if inline_d.flags & FLAG_IPC_INLINE_READY != 0 {
+                                if inline_d.total > b.capacity as u64
+                                    || payload.len() > b.capacity - b.offset
+                                {
+                                    self.failed = true;
+                                    return Err(SYSTEM);
+                                }
+                                if !payload.is_empty() {
+                                    if m.kind == 1 {
+                                        // SAFETY: receive MR is writable and pinned by active refcount.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                payload.as_ptr(),
+                                                (b.address + b.offset) as *mut u8,
+                                                payload.len(),
+                                            );
+                                        }
+                                    } else {
+                                        #[cfg(any(feature = "rocm", feature = "cuda"))]
+                                        {
+                                            let Some(hip) = self.hip.as_mut() else {
+                                                return Err(USAGE);
+                                            };
+                                            // SAFETY: request retains the registered device destination.
+                                            if !unsafe {
+                                                hip.launch_recv(
+                                                    b.rx_seq % usb4_gpu_staging::STAGING_SLOTS,
+                                                    rid,
+                                                    b.address + b.offset,
+                                                    payload,
+                                                )
+                                            }
+                                            .map_err(map_error)?
+                                            {
+                                                continue;
+                                            }
+                                            b.rx_seq += 1;
+                                        }
+                                        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                                        return Err(USAGE);
+                                    }
+                                }
+                                b.offset += payload.len();
+                            }
                         }
-                    } else {
-                        if b.offset != d.total as usize {
+                        r.started = now;
+                        mutated = true;
+                        let d = self.client.finish(slot).map_err(map_error)?;
+                        b.slot = None;
+                        if d.status != STATUS_OK {
                             self.failed = true;
                             return Err(SYSTEM);
                         }
-                        b.total = d.total as usize;
-                        #[cfg(any(feature = "rocm", feature = "cuda"))]
-                        {
-                            let m = *self.mrs.get(b.mr).map_err(map_error)?;
-                            if m.kind == 1 {
+                        if r.send {
+                            b.offset += d.length as usize;
+                            if b.offset == b.total {
                                 b.done = true;
-                            } else {
-                                let Some(hip) = self.hip.as_mut() else {
-                                    return Err(USAGE);
-                                };
-                                if hip
-                                    .rx_complete(rid, b.total <= 64 * 1024)
-                                    .map_err(map_error)?
-                                {
+                            }
+                        } else {
+                            if b.offset != d.total as usize {
+                                self.failed = true;
+                                return Err(SYSTEM);
+                            }
+                            b.total = d.total as usize;
+                            #[cfg(any(feature = "rocm", feature = "cuda"))]
+                            {
+                                let m = *self.mrs.get(b.mr).map_err(map_error)?;
+                                if m.kind == 1 {
                                     b.done = true;
                                 } else {
-                                    b.h2d_flushing = true;
+                                    let Some(hip) = self.hip.as_mut() else {
+                                        return Err(USAGE);
+                                    };
+                                    if hip
+                                        .rx_complete(rid, b.total <= 64 * 1024)
+                                        .map_err(map_error)?
+                                    {
+                                        b.done = true;
+                                    } else {
+                                        b.h2d_flushing = true;
+                                    }
                                 }
                             }
-                        }
-                        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-                        {
-                            b.done = true;
+                            #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+                            {
+                                b.done = true;
+                            }
                         }
                     }
+                    FAILED => {
+                        let _ = self.client.finish(slot);
+                        b.slot = None;
+                        self.release_stage(r.send, b);
+                        mutated = true;
+                        self.failed = true;
+                        return Err(SYSTEM);
+                    }
+                    _ => {}
                 }
-                FAILED => {
-                    let _ = self.client.finish(slot);
-                    self.release_stage(r.send, b);
-                    self.failed = true;
-                    return Err(SYSTEM);
-                }
-                _ => {}
+            }
+            Ok(())
+        })();
+        if mutated {
+            if let Ok(slot) = self.requests.get_mut(rid) {
+                *slot = r;
             }
         }
-        if mutated {
-            *self.requests.get_mut(rid).map_err(map_error)? = r;
-        }
+        step?;
         Ok(r)
     }
 }
@@ -1553,13 +1603,27 @@ pub unsafe extern "C" fn isend(
         c.inflight += 1;
         c.next_send += 1;
         *s.comms.get_mut(cid).map_err(map_error)? = c;
+        let now = Instant::now();
+        s.last_now = now;
+        if let Err(err) = s.progress(rid, now) {
+            if let Ok(mut removed) = s.requests.remove(rid) {
+                for b in &mut removed.buffers[..removed.n] {
+                    s.release_stage(true, b);
+                }
+            }
+            if let Ok(mr_entry) = s.mrs.get_mut(id(mr)) {
+                mr_entry.refs = mr_entry.refs.saturating_sub(1);
+            }
+            if let Ok(comm_entry) = s.comms.get_mut(cid) {
+                comm_entry.inflight = comm_entry.inflight.saturating_sub(1);
+                comm_entry.next_send = comm_entry.next_send.saturating_sub(1);
+            }
+            return Err(err);
+        }
         // SAFETY: opaque registry token written to validated output.
         unsafe {
             *out = pointer(rid);
         }
-        let now = Instant::now();
-        s.last_now = now;
-        s.progress(rid, now)?;
         Ok(())
     })
 }
@@ -1643,13 +1707,26 @@ pub unsafe extern "C" fn irecv(
         }
         c.inflight += 1;
         *s.comms.get_mut(cid).map_err(map_error)? = c;
+        let now = Instant::now();
+        s.last_now = now;
+        if let Err(err) = s.progress(rid, now) {
+            if let Ok(mut removed) = s.requests.remove(rid) {
+                for b in &mut removed.buffers[..removed.n] {
+                    s.release_stage(false, b);
+                    if let Ok(mr_entry) = s.mrs.get_mut(b.mr) {
+                        mr_entry.refs = mr_entry.refs.saturating_sub(1);
+                    }
+                }
+            }
+            if let Ok(comm_entry) = s.comms.get_mut(cid) {
+                comm_entry.inflight = comm_entry.inflight.saturating_sub(1);
+            }
+            return Err(err);
+        }
         // SAFETY: opaque token written to validated output.
         unsafe {
             *out = pointer(rid);
         }
-        let now = Instant::now();
-        s.last_now = now;
-        s.progress(rid, now)?;
         Ok(())
     })
 }
@@ -1730,19 +1807,31 @@ fn close(comm: *mut c_void, kind: CommKind) -> c_int {
     ffi(|| {
         let mut s = required()?;
         let cid = id(comm);
-        let c = *s.comms.get(cid).map_err(map_error)?;
-        if c.kind != kind || c.inflight != 0 || c.registrations != 0 || c.accept.is_some() {
+        let mut c = *s.comms.get(cid).map_err(map_error)?;
+        if c.kind != kind || c.inflight != 0 || c.registrations != 0 {
+            return Err(USAGE);
+        }
+        if kind != CommKind::Listen && c.accept.is_some() {
             return Err(USAGE);
         }
         let start = Instant::now();
-        if let Some(slot) = c.pending {
+        if let Some(slot) = c.pending.take() {
             while !matches!(s.client.state(slot).map_err(map_error)?, COMPLETE | FAILED) {
                 if start.elapsed() > Duration::from_secs(3) {
+                    s.failed = true;
                     return Err(SYSTEM);
                 }
+                s.client.alive().map_err(map_error)?;
                 std::thread::yield_now();
             }
             s.client.finish(slot).map_err(map_error)?;
+            *s.comms.get_mut(cid).map_err(map_error)? = c;
+        }
+        if let Some(slot) = c.accept.take() {
+            if matches!(s.client.state(slot).map_err(map_error)?, COMPLETE | FAILED) {
+                let _ = s.client.finish(slot);
+            }
+            *s.comms.get_mut(cid).map_err(map_error)? = c;
         }
         let d = Descriptor {
             op: OP_CLOSE,
@@ -1759,6 +1848,7 @@ fn close(comm: *mut c_void, kind: CommKind) -> c_int {
         let slot = s.client.post(d, &[]).map_err(map_error)?.ok_or(SYSTEM)?;
         while !matches!(s.client.state(slot).map_err(map_error)?, COMPLETE | FAILED) {
             if start.elapsed() > Duration::from_secs(3) {
+                s.failed = true;
                 return Err(SYSTEM);
             }
             s.client.alive().map_err(map_error)?;

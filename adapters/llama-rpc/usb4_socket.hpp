@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -25,26 +26,31 @@ public:
     static std::unique_ptr<Usb4Socket> bootstrap(int fd, bool server) {
         static constexpr std::array<uint8_t, 4> magic{'U', '4', 'R', '2'};
         std::array<uint8_t, magic.size() + USB4_RPC_HANDLE_BYTES> wire{};
-        const timeval timeout{30, 0};
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
-            return nullptr;
-        }
+#ifdef SO_NOSIGPIPE
+        const int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         Usb4RpcConnection *connection = nullptr;
         if (server) {
             using Listener = std::unique_ptr<Usb4RpcListener, decltype(&usb4_rpc_close_listener)>;
             Listener listener(usb4_rpc_listen(nullptr), usb4_rpc_close_listener);
             std::copy(magic.begin(), magic.end(), wire.begin());
             if (listener && usb4_rpc_listener_handle(listener.get(), wire.data() + magic.size()) &&
-                transfer(fd, wire.data(), wire.size(), true)) {
+                transfer(fd, wire.data(), wire.size(), true, deadline)) {
                 connection = usb4_rpc_accept(listener.get());
             }
-        } else if (transfer(fd, wire.data(), wire.size(), false) &&
+        } else if (transfer(fd, wire.data(), wire.size(), false, deadline) &&
                    std::equal(magic.begin(), magic.end(), wire.begin())) {
             connection = usb4_rpc_connect(nullptr, wire.data() + magic.size());
         }
         return connection ? std::unique_ptr<Usb4Socket>(new Usb4Socket(connection)) : nullptr;
     }
+
+    Usb4Socket(const Usb4Socket &) = delete;
+    Usb4Socket &operator=(const Usb4Socket &) = delete;
+    Usb4Socket(Usb4Socket &&) = delete;
+    Usb4Socket &operator=(Usb4Socket &&) = delete;
 
     ~Usb4Socket() {
         if (transaction) {
@@ -58,7 +64,12 @@ public:
         if (!acquire(guard)) {
             return false;
         }
-        return usb4_rpc_stage_send(transaction, static_cast<const uint8_t *>(data), size) || finish(false);
+        auto *active = transaction;
+        const auto *bytes = static_cast<const uint8_t *>(data);
+        guard.unlock();
+        const bool ok = usb4_rpc_stage_send(active, bytes, size);
+        guard.lock();
+        return ok || finish(false);
     }
 
     bool receive(void *data, size_t size) {
@@ -74,15 +85,49 @@ public:
         if (!wait(guard)) {
             return false;
         }
-        return !transaction || finish(usb4_rpc_flush(transaction));
+        if (!transaction) {
+            return true;
+        }
+        auto *active = transaction;
+        guard.unlock();
+        const bool ok = usb4_rpc_flush(active);
+        guard.lock();
+        return finish(ok);
     }
 
 private:
     explicit Usb4Socket(Usb4RpcConnection *conn) : connection(conn) {}
 
-    static bool transfer(int fd, uint8_t *data, size_t len, bool sending) {
+    static bool wait_fd(int fd, bool sending, std::chrono::steady_clock::time_point deadline) {
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = sending ? POLLOUT : POLLIN;
+            const int rc = ::poll(&pfd, 1, static_cast<int>(std::max<long long>(1, std::min<long long>(ms, 60000))));
+            if (rc < 0 && errno == EINTR) {
+                continue;
+            }
+            return rc > 0;
+        }
+    }
+
+    static bool transfer(int fd, uint8_t *data, size_t len, bool sending,
+                         std::chrono::steady_clock::time_point deadline) {
         while (len) {
-            const ssize_t result = sending ? ::send(fd, data, len, MSG_NOSIGNAL) : ::recv(fd, data, len, 0);
+            if (!wait_fd(fd, sending, deadline)) {
+                return false;
+            }
+#ifdef MSG_NOSIGNAL
+            const int send_flags = MSG_NOSIGNAL;
+#else
+            const int send_flags = 0;
+#endif
+            const ssize_t result = sending ? ::send(fd, data, len, send_flags) : ::recv(fd, data, len, 0);
             if (result < 0 && errno == EINTR) {
                 continue;
             }
@@ -113,11 +158,9 @@ private:
         if (failed || !transaction || owner == std::this_thread::get_id()) {
             return !failed;
         }
-        ++waiters;
         const bool ok = ready.wait_for(guard, std::chrono::seconds(30), [&] {
             return failed || !transaction || owner == std::this_thread::get_id();
         });
-        --waiters;
         return ok && !failed;
     }
 
@@ -127,9 +170,14 @@ private:
         }
         if (!transaction) {
             transaction = usb4_rpc_begin(connection);
+            if (!transaction) {
+                failed = true;
+                ready.notify_all();
+                return false;
+            }
             owner = std::this_thread::get_id();
         }
-        return transaction != nullptr;
+        return true;
     }
 
     bool finish(bool ok) {
@@ -145,6 +193,5 @@ private:
     std::mutex mutex;
     std::condition_variable ready;
     std::thread::id owner;
-    size_t waiters = 0;
     bool failed = false;
 };

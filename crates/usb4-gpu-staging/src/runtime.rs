@@ -3,12 +3,8 @@
 
 use crate::{MAX_SLOT, MIN_SLOT, STAGING_SLOTS};
 use libloading::Library;
-use std::{cell::Cell, ffi::c_void};
+use std::ffi::c_void;
 use usb4_proto::{Error, Result};
-
-thread_local! {
-    static CACHED_DEVICE: Cell<Option<i32>> = const { Cell::new(None) };
-}
 
 #[cfg(feature = "rocm")]
 type Init = unsafe extern "C" fn(u32) -> i32;
@@ -21,6 +17,7 @@ type CopyAsync = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *m
 type Record = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type SetDevice = unsafe extern "C" fn(i32) -> i32;
 type GetDevice = unsafe extern "C" fn(*mut i32) -> i32;
+type GetLastError = unsafe extern "C" fn() -> i32;
 type PointerAttributes = unsafe extern "C" fn(*mut PointerInfo, *const c_void) -> i32;
 type EventQuery = unsafe extern "C" fn(*mut c_void) -> i32;
 
@@ -45,7 +42,9 @@ struct Functions {
     free: Free,
     host_register: Option<HostRegister>,
     host_unregister: Option<HostUnregister>,
+    get_device: GetDevice,
     set_device: SetDevice,
+    get_last_error: Option<GetLastError>,
     pointer_attributes: PointerAttributes,
     stream_destroy: Free,
     stream_sync: Free,
@@ -109,10 +108,10 @@ impl Staging {
         if !(MIN_SLOT..=MAX_SLOT).contains(&slot_size) {
             return Err(Error::InvalidArg("GPU staging slot size"));
         }
-        let (library, prefix, host_alloc, host_free, host_flags, event_flags) = match runtime {
+        let (libraries, prefix, host_alloc, host_free, host_flags, event_flags) = match runtime {
             #[cfg(feature = "rocm")]
             Runtime::Rocm => (
-                "libamdhip64.so",
+                vec!["libamdhip64.so".to_owned()],
                 "hip",
                 "HostMalloc",
                 "HostFree",
@@ -120,13 +119,29 @@ impl Staging {
                 0x8000_0002,
             ),
             #[cfg(feature = "cuda")]
-            Runtime::Cuda => ("libcudart.so.13", "cuda", "HostAlloc", "FreeHost", 0, 2),
+            Runtime::Cuda => {
+                let libs = match std::env::var("USB4_CUDA_RUNTIME_LIB") {
+                    Ok(path) if !path.is_empty() => vec![path],
+                    _ => vec![
+                        "libcudart.so".to_owned(),
+                        "libcudart.so.13".to_owned(),
+                        "libcudart.so.12".to_owned(),
+                    ],
+                };
+                (libs, "cuda", "HostAlloc", "FreeHost", 0, 2)
+            }
         };
-        // SAFETY: dynamically loads the system ROCm HIP runtime only when explicitly enabled;
-        // function pointers are bound to the live `Library` and follow the ROCm HIP C ABI.
+        // SAFETY: dynamically loads the system GPU runtime only when explicitly enabled;
+        // function pointers are bound to the live `Library` and follow the vendor C ABI.
         unsafe {
-            let lib =
-                Library::new(library).map_err(|_| Error::Protocol("GPU runtime unavailable"))?;
+            let mut loaded = None;
+            for library in &libraries {
+                if let Ok(lib) = Library::new(library) {
+                    loaded = Some(lib);
+                    break;
+                }
+            }
+            let lib = loaded.ok_or(Error::Protocol("GPU runtime unavailable"))?;
             let symbol = |name: &[u8]| -> Result<*const c_void> {
                 Ok(*lib
                     .get::<*const c_void>(name)
@@ -147,7 +162,6 @@ impl Staging {
             let get_device = load!("GetDevice", GetDevice);
             let mut device = 0;
             check(get_device(&mut device))?;
-            CACHED_DEVICE.with(|c| c.set(Some(device)));
             let alloc = load!(host_alloc, HostAlloc);
             let stream_create = load!("StreamCreateWithFlags", Create);
             let event_create = load!("EventCreateWithFlags", Create);
@@ -159,7 +173,11 @@ impl Staging {
                 host_unregister: symbol(format!("{prefix}HostUnregister\0").as_bytes())
                     .ok()
                     .map(|p| std::mem::transmute::<*const c_void, HostUnregister>(p)),
+                get_device,
                 set_device: load!("SetDevice", SetDevice),
+                get_last_error: symbol(format!("{prefix}GetLastError\0").as_bytes())
+                    .ok()
+                    .map(|p| std::mem::transmute::<*const c_void, GetLastError>(p)),
                 pointer_attributes: load!("PointerGetAttributes", PointerAttributes),
                 stream_destroy: load!("StreamDestroy", Free),
                 stream_sync: load!("StreamSynchronize", Free),
@@ -236,7 +254,13 @@ impl Staging {
                 && matches!(attributes.memory_type, 2 | 3 | 11)
                 && attributes.device == self.device
         } else {
-            // Some HIP releases report InvalidValue for ordinary pageable system allocations.
+            // Some HIP/CUDA releases report InvalidValue for ordinary pageable system allocations.
+            if status == 1
+                && let Some(get_last_error) = self.f.get_last_error
+            {
+                // SAFETY: clears the sticky runtime error after the expected InvalidValue classification.
+                let _ = unsafe { get_last_error() };
+            }
             status == 1 || (status == 0 && matches!(attributes.memory_type, 0 | 1))
         };
         if !valid {
@@ -246,12 +270,14 @@ impl Staging {
     }
 
     fn ensure_device(&self) -> Result<()> {
-        if CACHED_DEVICE.with(|c| c.get()) == Some(self.device) {
-            return Ok(());
+        let mut current = -1;
+        // SAFETY: `get_device` and `set_device` belong to the live loaded GPU runtime library.
+        unsafe {
+            check((self.f.get_device)(&mut current))?;
+            if current != self.device {
+                check((self.f.set_device)(self.device))?;
+            }
         }
-        // SAFETY: `set_device` belongs to the live loaded GPU runtime library for `self.device`.
-        check(unsafe { (self.f.set_device)(self.device) })?;
-        CACHED_DEVICE.with(|c| c.set(Some(self.device)));
         Ok(())
     }
 
@@ -276,7 +302,6 @@ impl Staging {
         // SAFETY: synchronize only the streams owned by this staging pool.
         unsafe {
             check((self.f.set_device)(self.device))?;
-            CACHED_DEVICE.with(|c| c.set(Some(self.device)));
             let tx = (self.f.stream_sync)(self.tx_stream as *mut c_void);
             let rx = (self.f.stream_sync)(self.rx_stream as *mut c_void);
             check(tx)?;
@@ -339,6 +364,9 @@ impl Staging {
         if slot >= STAGE_EVENTS || dev_addr == 0 || host_dst.is_null() || length == 0 {
             return Err(Error::InvalidArg("GPU stage D2H range"));
         }
+        if self.stage_tx_pending[slot].is_some() {
+            return Err(Error::Exhausted);
+        }
         self.ensure_device()?;
         // SAFETY: caller guarantees live device/host ranges for `length` bytes on `tx_stream`.
         unsafe {
@@ -367,11 +395,17 @@ impl Staging {
             return Err(Error::Stale);
         }
         self.ensure_device()?;
-        if self.poll_event(self.stage_tx_events[slot], self.tx_stream)? {
-            self.stage_tx_pending[slot] = None;
-            return Ok(true);
+        match self.poll_event(self.stage_tx_events[slot], self.tx_stream) {
+            Ok(true) => {
+                self.stage_tx_pending[slot] = None;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(err) => {
+                self.stage_tx_pending[slot] = None;
+                Err(err)
+            }
         }
-        Ok(false)
     }
 
     /// Launch an asynchronous H2D copy directly from a host bulk stage slot into device memory.
@@ -388,6 +422,9 @@ impl Staging {
     ) -> Result<()> {
         if slot >= STAGE_EVENTS || dev_addr == 0 || host_src.is_null() || length == 0 {
             return Err(Error::InvalidArg("GPU stage H2D range"));
+        }
+        if self.stage_rx_pending[slot].is_some() {
+            return Err(Error::Exhausted);
         }
         self.ensure_device()?;
         // SAFETY: caller guarantees live host/device ranges for `length` bytes on `rx_stream`.
@@ -417,11 +454,17 @@ impl Staging {
             return Err(Error::Stale);
         }
         self.ensure_device()?;
-        if self.poll_event(self.stage_rx_events[slot], self.rx_stream)? {
-            self.stage_rx_pending[slot] = None;
-            return Ok(true);
+        match self.poll_event(self.stage_rx_events[slot], self.rx_stream) {
+            Ok(true) => {
+                self.stage_rx_pending[slot] = None;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(err) => {
+                self.stage_rx_pending[slot] = None;
+                Err(err)
+            }
         }
-        Ok(false)
     }
 
     fn launch_d2h(
@@ -496,15 +539,25 @@ impl Staging {
             1
         };
         for _ in 0..spins {
-            if self.tx_pending[slot].is_some_and(|p| p.ready)
-                || self.poll_event(self.tx_events[slot], self.tx_stream)?
-            {
-                self.tx_pending[slot]
-                    .as_mut()
-                    .expect("prepared staging slot")
-                    .ready = true;
+            if self.tx_pending[slot].is_some_and(|p| p.ready) {
                 self.active_tx = Some(slot);
                 return Ok(true);
+            }
+            match self.poll_event(self.tx_events[slot], self.tx_stream) {
+                Ok(true) => {
+                    self.tx_pending[slot]
+                        .as_mut()
+                        .expect("prepared staging slot")
+                        .ready = true;
+                    self.active_tx = Some(slot);
+                    return Ok(true);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.tx_pending[slot] = None;
+                    self.active_tx = None;
+                    return Err(err);
+                }
             }
             std::hint::spin_loop();
         }
@@ -564,10 +617,14 @@ impl Staging {
         }
         self.ensure_device()?;
         if self.rx_pending[slot_idx].is_some() {
-            if !self.poll_event(self.rx_events[slot_idx], self.rx_stream)? {
-                return Ok(false);
+            match self.poll_event(self.rx_events[slot_idx], self.rx_stream) {
+                Ok(true) => self.rx_pending[slot_idx] = None,
+                Ok(false) => return Ok(false),
+                Err(err) => {
+                    self.rx_pending[slot_idx] = None;
+                    return Err(err);
+                }
             }
-            self.rx_pending[slot_idx] = None;
         }
         // SAFETY: `rx_hosts[slot_idx]` is idle and `WINDOW` bytes; `address` is retained GPU target.
         unsafe {
@@ -607,10 +664,13 @@ impl Staging {
             let mut busy = false;
             for i in 0..STAGING_SLOTS {
                 if self.rx_pending[i].is_some_and(|p| p.request == request) {
-                    if self.poll_event(self.rx_events[i], self.rx_stream)? {
-                        self.rx_pending[i] = None;
-                    } else {
-                        busy = true;
+                    match self.poll_event(self.rx_events[i], self.rx_stream) {
+                        Ok(true) => self.rx_pending[i] = None,
+                        Ok(false) => busy = true,
+                        Err(err) => {
+                            self.rx_pending[i] = None;
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -636,7 +696,6 @@ impl Drop for Staging {
                 // Runtime ownership is uncertain. Leave pinned resources quarantined.
                 return;
             }
-            CACHED_DEVICE.with(|c| c.set(Some(self.device)));
             for event in self
                 .tx_events
                 .into_iter()

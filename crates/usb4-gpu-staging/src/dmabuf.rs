@@ -16,6 +16,9 @@ struct DmaBufSync {
 }
 
 fn sync_ioctl(fd: RawFd, flags: u64) -> std::io::Result<()> {
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
     #[cfg(target_os = "linux")]
     {
         let mut arg = DmaBufSync { flags };
@@ -62,13 +65,17 @@ pub fn dmabuf_size(fd: RawFd) -> std::io::Result<u64> {
     if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_size > 0 {
         return Ok(st.st_size as u64);
     }
+    // SAFETY: save current cursor before probing `SEEK_END` so callers see no offset change.
+    let saved = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
     // SAFETY: `lseek(SEEK_END)` queries the backing size when `st_size` is zero.
     let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+    if saved >= 0 {
+        // SAFETY: restore the previous cursor position.
+        let _ = unsafe { libc::lseek(fd, saved, libc::SEEK_SET) };
+    }
     if end < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: reset cursor back to offset zero.
-    let _ = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
     Ok(end as u64)
 }
 
