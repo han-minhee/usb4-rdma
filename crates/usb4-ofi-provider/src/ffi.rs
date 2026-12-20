@@ -29,9 +29,9 @@ fn run(handle: *mut Endpoint, f: impl FnOnce(&mut Endpoint) -> Result<(), i32>) 
     if handle.is_null() {
         return -BAD;
     }
-    // SAFETY: the FI_THREAD_DOMAIN shim serializes access and owns the boxed
-    // endpoint from successful open until close.
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the FI_THREAD_DOMAIN shim serializes access and owns the boxed
+        // endpoint from successful open until close.
         let endpoint = unsafe { &mut *handle };
         f(endpoint)
     }));

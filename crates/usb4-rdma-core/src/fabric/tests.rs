@@ -776,17 +776,17 @@ fn stalled_transit_vc_never_blocks_direct_vc() {
     assert_eq!(fabrics[1].ports[ingress_from_0].incoming_vc[1].len(), 4);
 }
 
-#[test]
-fn four_node_ring_ecmp_stripes_both_halves_without_deadlock() {
-    let c = Cluster {
+fn test_topology(edges: Vec<(NodeId, NodeId)>) -> Cluster {
+    let last = *edges.iter().flat_map(|(a, b)| [a, b]).max().unwrap();
+    Cluster {
         epoch: 14,
-        nodes: (0..4)
+        nodes: (0..=last)
             .map(|id| Node {
                 id,
                 name: format!("n{id}"),
             })
             .collect(),
-        links: vec![(0, 1), (1, 2), (2, 3), (3, 0)]
+        links: edges
             .into_iter()
             .enumerate()
             .map(|(i, (a, b))| Link {
@@ -802,7 +802,94 @@ fn four_node_ring_ecmp_stripes_both_halves_without_deadlock() {
             .collect(),
         queue_depth: 4,
         timeout_ms: 4000,
-    };
+    }
+}
+
+#[test]
+fn all_pairs_deliver_data_and_writes_under_credit_pressure() {
+    for edges in [
+        vec![(0, 1)],
+        vec![(0, 1), (0, 1)],
+        vec![(0, 1), (1, 2)],
+        vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+        vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+    ] {
+        let cluster = test_topology(edges);
+        let mut fabrics = build_cluster_fabrics(&cluster);
+        let n = fabrics.len() as u32;
+        let mut flows = (0..n)
+            .flat_map(|src| {
+                (0..n)
+                    .filter(move |&dst| src != dst)
+                    .map(move |dst| (src, dst, 0u64))
+            })
+            .collect::<Vec<_>>();
+        let mut seen = std::collections::BTreeSet::new();
+        let base = Instant::now();
+        // Each flow offers twice the queue depth. Retry only unaccepted frames.
+        for step in 0..1000 {
+            let now = base + Duration::from_millis(step);
+            for (src, dst, next) in &mut flows {
+                while *next < 8 {
+                    let kind = if *next % 2 == 0 {
+                        Kind::Data
+                    } else {
+                        Kind::RdmaWrite
+                    };
+                    let mut h = FrameHeader::control(kind, *src, *dst, cluster.epoch);
+                    h.connection = u64::from(*src * n + *dst) + 1;
+                    h.request = *next + 1;
+                    h.total = 4093;
+                    if !fabrics[*src as usize]
+                        .try_send_direct_at(h, 4093, now, &mut |buf| {
+                            buf.fill((h.connection * 8 + h.request) as u8);
+                            Ok(())
+                        })
+                        .unwrap()
+                    {
+                        break;
+                    }
+                    *next += 1;
+                }
+            }
+            for (id, fabric) in fabrics.iter_mut().enumerate() {
+                fabric
+                    .poll_and_deliver_at(now, |h, bytes| {
+                        assert_eq!(h.destination as usize, id);
+                        assert!(h.source < n && h.source != h.destination);
+                        assert!((1..=8).contains(&h.request));
+                        assert_eq!(
+                            h.kind,
+                            if h.request % 2 == 1 {
+                                Kind::Data
+                            } else {
+                                Kind::RdmaWrite
+                            }
+                        );
+                        assert_eq!(h.connection, u64::from(h.source * n + h.destination) + 1);
+                        assert_eq!(bytes.len(), 4093);
+                        assert!(
+                            bytes
+                                .iter()
+                                .all(|&b| b == (h.connection * 8 + h.request) as u8)
+                        );
+                        assert!(seen.insert((h.source, h.destination, h.request)));
+                        Ok(())
+                    })
+                    .unwrap();
+                fabric.flush_tx().unwrap();
+            }
+            if seen.len() == flows.len() * 8 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), flows.len() * 8, "links: {:?}", cluster.links);
+    }
+}
+
+#[test]
+fn four_node_ring_ecmp_stripes_both_halves_without_deadlock() {
+    let c = test_topology(vec![(0, 1), (1, 2), (2, 3), (3, 0)]);
     let mut fabrics = build_cluster_fabrics(&c);
     let base = Instant::now();
 
