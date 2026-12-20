@@ -2,7 +2,7 @@
   "llama_cpp_commit": "0a069810e605f3d5486bfea489164dba46647614",
   "llama_cpp_version": "1.1.1-dev, build 1",
   "tcp_source": "Unmodified ggml-org/llama.cpp",
-  "usb4_source": "Same upstream revision with usb4-rdma Wave 7 RDMA_WRITE_WITH_IMM + BorrowedMr adapter and usb4_socket.hpp thread-handoff fix",
+  "usb4_source": "Same upstream revision with usb4-rdma RDMA_WRITE_WITH_IMM + BorrowedMr adapter and usb4_socket.hpp thread-handoff fix",
   "build": "Release, GNU 13.3.0, ROCm 10.1, gfx1151, GGML_RPC=ON, GGML_RPC_RDMA=OFF",
   "hardware": "AMD Ryzen AI Max+ 395 / Radeon 8060S",
   "host_power_profile": "EPP=power, boost=0",
