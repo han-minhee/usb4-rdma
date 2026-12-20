@@ -158,7 +158,11 @@ impl Cluster {
             })
             .collect();
         let mut port_slots = vec![0usize; nodes];
-        let mut links = Vec::with_capacity(edges.len() * links_per_hop);
+        let total_links = edges
+            .len()
+            .checked_mul(links_per_hop)
+            .ok_or_else(|| Error::Config("too many links in topology".into()))?;
+        let mut links = Vec::with_capacity(total_links);
         for (a, b) in edges {
             for lane in 0..links_per_hop {
                 let slot_a = port_slots[a as usize];
@@ -195,12 +199,16 @@ impl Cluster {
     pub fn validate(&self) -> Result<()> {
         if self.nodes.len() < 2
             || self.nodes.len() > 64
+            || self.links.len() > 1024
             || self.epoch == 0
+            || self.epoch > i64::MAX as u64
             || !(2..=256).contains(&self.queue_depth)
-            || self.timeout_ms == 0
+            || self.timeout_ms < 4
+            || self.timeout_ms > i64::MAX as u64
         {
             return Err(Error::Config(
-                "nodes=2..64, epoch>0, queue=2..256, timeout>0 required".into(),
+                "nodes=2..64, links<=1024, 0<epoch<=i64::MAX, queue=2..256, 4<=timeout<=i64::MAX required"
+                    .into(),
             ));
         }
         let ids: BTreeSet<_> = self.nodes.iter().map(|n| n.id).collect();

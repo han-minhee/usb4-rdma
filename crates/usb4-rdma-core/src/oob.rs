@@ -169,10 +169,13 @@ impl TunDevice {
             if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) } < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            Ok(Self {
-                file,
-                name: ifname.to_string(),
-            })
+            let nul = req
+                .ifr_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(req.ifr_name.len());
+            let name = String::from_utf8_lossy(&req.ifr_name[..nul]).into_owned();
+            Ok(Self { file, name })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -214,11 +217,11 @@ impl TunDevice {
             let mut base_name = [0u8; 16];
             base_name[..self.name.len()].copy_from_slice(self.name.as_bytes());
 
-            let mut req = IfReqConfig {
-                ifr_name: base_name,
-                ifr_ifru: Ifru {
-                    addr: make_addr(ip),
-                },
+            // SAFETY: zero-initializing `IfReqConfig` ensures no uninitialized union padding bytes.
+            let mut req: IfReqConfig = unsafe { std::mem::zeroed() };
+            req.ifr_name = base_name;
+            req.ifr_ifru = Ifru {
+                addr: make_addr(ip),
             };
             // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCSIFADDR`.
             if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFADDR as libc::Ioctl, &mut req) }
@@ -227,6 +230,8 @@ impl TunDevice {
                 return Err(std::io::Error::last_os_error().into());
             }
 
+            // SAFETY: zeroing union clears trailing bytes before writing smaller union fields.
+            req.ifr_ifru = unsafe { std::mem::zeroed() };
             req.ifr_ifru = Ifru {
                 addr: make_addr([255, 255, 255, 0]),
             };
@@ -242,6 +247,8 @@ impl TunDevice {
                 return Err(std::io::Error::last_os_error().into());
             }
 
+            // SAFETY: zeroing union clears trailing bytes before writing `c_int`.
+            req.ifr_ifru = unsafe { std::mem::zeroed() };
             req.ifr_ifru = Ifru {
                 mtu: libc::c_int::from(mtu),
             };
@@ -252,6 +259,8 @@ impl TunDevice {
                 return Err(std::io::Error::last_os_error().into());
             }
 
+            // SAFETY: zeroing union before reading flags via `SIOCGIFFLAGS`.
+            req.ifr_ifru = unsafe { std::mem::zeroed() };
             // SAFETY: `sock` is a valid AF_INET socket and `req` is a 40-byte `ifreq` for `SIOCGIFFLAGS`.
             if unsafe {
                 libc::ioctl(
@@ -265,6 +274,8 @@ impl TunDevice {
             }
             // SAFETY: `SIOCGIFFLAGS` populated the `ifr_flags` union member.
             let flags = unsafe { req.ifr_ifru.flags };
+            // SAFETY: zeroing union clears trailing bytes before writing `c_short`.
+            req.ifr_ifru = unsafe { std::mem::zeroed() };
             req.ifr_ifru = Ifru {
                 flags: flags
                     | (libc::IFF_UP as libc::c_short)
@@ -309,17 +320,13 @@ impl OobDevice for TunDevice {
     fn try_read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
         #[cfg(target_os = "linux")]
         {
-            match self.file.read(buf) {
-                Ok(n) => Ok(Some(n)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    Ok(None)
+            loop {
+                match self.file.read(buf) {
+                    Ok(n) => return Ok(Some(n)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => Err(e.into()),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -332,17 +339,13 @@ impl OobDevice for TunDevice {
     fn try_write_packet(&mut self, pkt: &[u8]) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
-            match self.file.write(pkt) {
-                Ok(n) => Ok(n == pkt.len()),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    Ok(false)
+            loop {
+                match self.file.write(pkt) {
+                    Ok(n) => return Ok(n == pkt.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => Err(e.into()),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -392,32 +395,24 @@ impl OobDevice for DatagramOobDevice {
     }
 
     fn try_read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
-        match self.socket.recv(buf) {
-            Ok(n) => Ok(Some(n)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
+        loop {
+            match self.socket.recv(buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
     }
 
     fn try_write_packet(&mut self, pkt: &[u8]) -> Result<bool> {
-        match self.socket.send(pkt) {
-            Ok(n) => Ok(n == pkt.len()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(false)
+        loop {
+            match self.socket.send(pkt) {
+                Ok(n) => return Ok(n == pkt.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
     }
 }

@@ -128,11 +128,11 @@ enum Command {
         #[arg(long)]
         name: String,
         /// First remote stream service ID (e.g. `0-1.0`).
-        #[arg(long)]
-        left: String,
+        #[arg(long, required_unless_present = "teardown")]
+        left: Option<String>,
         /// Second remote stream service ID (e.g. `1-1.0`).
-        #[arg(long)]
-        right: String,
+        #[arg(long, required_unless_present = "teardown")]
+        right: Option<String>,
         /// Tear down existing coupling before recreating it (resets hop credits).
         #[arg(long)]
         reset: bool,
@@ -272,10 +272,11 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
         report.notes.clear();
     }
     let two_lane_40g = report.links.iter().any(|link| {
-        link.rx_lanes == Some(2)
-            && link.tx_lanes == Some(2)
-            && link.rx_gbps_per_lane == Some(20.0)
-            && link.tx_gbps_per_lane == Some(20.0)
+        link.rx_gbps.is_some_and(|v| v >= 40.0) && link.tx_gbps.is_some_and(|v| v >= 40.0)
+            || (link.rx_lanes == Some(2)
+                && link.tx_lanes == Some(2)
+                && link.rx_gbps_per_lane.is_some_and(|v| v >= 20.0)
+                && link.tx_gbps_per_lane.is_some_and(|v| v >= 20.0))
     });
     let usb4_v2_80g = report.links.iter().any(|link| {
         link.rx_gbps.is_some_and(|v| v >= 75.0) && link.tx_gbps.is_some_and(|v| v >= 75.0)
@@ -286,8 +287,11 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
     let has_up_usb4_ip = usb4_ip_interfaces
         .iter()
         .any(|i| i.up && (!i.ipv4.is_empty() || !i.ipv6.is_empty()));
-    let recommended_backend = if !report.services.is_empty() && cfg!(target_os = "linux") {
-        "usb4-stream"
+    let recommended_backend = if cfg!(target_os = "linux")
+        && report.configfs_available
+        && report.services.iter().any(|s| s.supported)
+    {
+        "usb4"
     } else if has_active_rdma {
         "thunderbolt-rdma"
     } else if has_up_usb4_ip {
@@ -296,7 +300,7 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
         "emulated"
     };
 
-    let mut value = serde_json::to_value(report)?;
+    let mut value = serde_json::to_value(&report)?;
     value["os"] = std::env::consts::OS.into();
     value["recommended_backend"] = recommended_backend.into();
     value["usb4_ip_interfaces"] = serde_json::to_value(&usb4_ip_interfaces)?;
@@ -304,12 +308,8 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
     value["two_lane_40g"] = two_lane_40g.into();
     value["usb4_v2_80g"] = usb4_v2_80g.into();
     if cfg!(target_os = "linux") {
-        let host_tuning = power::inspect_host_tuning(
-            sysfs,
-            configfs,
-            &configfs::physical_links(sysfs)?,
-            &configfs::discover(sysfs)?,
-        );
+        let host_tuning =
+            power::inspect_host_tuning(sysfs, configfs, &report.links, &report.services);
         value["thunderbolt_net"] = serde_json::json!({
             "module_loaded": Path::new("/sys/module/thunderbolt_net").is_dir(),
             "driver_registered": Path::new("/sys/bus/thunderbolt/drivers/thunderbolt-net").is_dir(),
@@ -324,27 +324,18 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
             );
         }
     }
-    let memlock_limit_bytes = {
-        // SAFETY: zero-initialized `libc::rlimit` is valid writable storage for `getrlimit`.
-        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-        // SAFETY: `rl` is a valid mutable `rlimit` struct for `RLIMIT_MEMLOCK`.
-        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0 {
-            let to_opt = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v);
-            let sufficient = rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur >= 8 * 1024 * 1024;
-            serde_json::json!({
-                "soft": to_opt(rl.rlim_cur),
-                "hard": to_opt(rl.rlim_max),
-                "sufficient_for_uring": sufficient,
-            })
-        } else {
-            serde_json::Value::Null
-        }
-    };
-    value["memlock_limit_bytes"] = memlock_limit_bytes;
+    let to_opt = |v: u64| (v != libc::RLIM_INFINITY).then_some(v);
+    let sufficient =
+        report.memlock_soft == libc::RLIM_INFINITY || report.memlock_soft >= 8 * 1024 * 1024;
+    value["memlock_limit_bytes"] = serde_json::json!({
+        "soft": to_opt(report.memlock_soft),
+        "hard": to_opt(report.memlock_hard),
+        "sufficient_for_uring": sufficient,
+    });
     println!("{}", serde_json::to_string_pretty(&value)?);
     anyhow::ensure!(
         !require_40g || two_lane_40g,
-        "no bidirectional 20 Gbit/s × 2 link observed"
+        "no bidirectional >= 40 Gbit/s link observed"
     );
     Ok(())
 }
@@ -365,8 +356,8 @@ struct InitOpts<'a> {
 
 struct CoupleOpts<'a> {
     name: String,
-    left: String,
-    right: String,
+    left: Option<String>,
+    right: Option<String>,
     reset: bool,
     teardown: bool,
     apply: bool,
@@ -518,20 +509,46 @@ fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
         apply,
         configfs,
     } = opts;
+    if teardown {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains('/')
+                && !name.contains('\\'),
+            "invalid USB4STREAM coupling name"
+        );
+        let report = serde_json::json!({
+            "name": name,
+            "reset": reset,
+            "teardown": true,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if apply {
+            let dir = configfs.join("coupling").join(&name);
+            let removed = if dir.exists() {
+                std::fs::remove_dir(&dir)?;
+                true
+            } else {
+                false
+            };
+            println!("coupling_removed={removed}");
+        } else {
+            println!("preview only; pass --apply to write Linux 7.5+ USB4STREAM coupling");
+        }
+        return Ok(());
+    }
+    let left = left.ok_or_else(|| anyhow::anyhow!("--left is required"))?;
+    let right = right.ok_or_else(|| anyhow::anyhow!("--right is required"))?;
     let c = configfs::Coupling { name, left, right };
     c.validate()?;
     let mut report = serde_json::to_value(&c)?;
     report["reset"] = reset.into();
-    report["teardown"] = teardown.into();
+    report["teardown"] = false.into();
     println!("{}", serde_json::to_string_pretty(&report)?);
     if apply {
-        if teardown {
-            let removed = c.teardown(configfs)?;
-            println!("coupling_removed={removed}");
-        } else {
-            let dir = c.apply(configfs, reset)?;
-            println!("coupling={}", dir.display());
-        }
+        let dir = c.apply(configfs, reset)?;
+        println!("coupling={}", dir.display());
     } else {
         println!("preview only; pass --apply to write Linux 7.5+ USB4STREAM coupling");
     }
@@ -621,7 +638,12 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
             .into();
     }
     println!("{report}");
-    anyhow::ensure!(d.status == 0 && d.flags == 1, "peer handshakes incomplete");
+    anyhow::ensure!(
+        d.status == 0,
+        "monitor request failed with status {}",
+        d.status
+    );
+    anyhow::ensure!(d.flags == 1, "peer handshakes incomplete");
     Ok(())
 }
 

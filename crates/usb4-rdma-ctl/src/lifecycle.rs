@@ -17,10 +17,17 @@ extern "C" fn stop(_: libc::c_int) {
 
 pub fn install() -> std::io::Result<()> {
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: static C-ABI handler remains live for the process lifetime and
-        // only stores to a lock-free AtomicBool. No borrowed memory is retained.
-        if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR
-        {
+        // SAFETY: zero-initialized `sigaction` with empty mask and `sa_flags = 0`;
+        // static C-ABI handler only stores to a lock-free AtomicBool.
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = stop as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        // SAFETY: `sa.sa_mask` is valid writable storage.
+        if unsafe { libc::sigemptyset(&mut sa.sa_mask) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `sa` is fully initialized for the duration of `sigaction`.
+        if unsafe { libc::sigaction(signal, &sa, std::ptr::null_mut()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
@@ -155,7 +162,9 @@ fn receive(
     let mut actual = [0; FRAME_BYTES];
     let mut offset = 0;
     transfer(deadline, |timeout| {
-        if let Err(err) = control.set_read_timeout(Some(timeout))
+        // On macOS, setting SO_RCVTIMEO on a peer-closed Unix socket returns EINVAL;
+        // let the subsequent read() report UnexpectedEof cleanly.
+        if let Err(err) = control.set_read_timeout(Some(timeout.max(Duration::from_micros(1))))
             && err.kind() != io::ErrorKind::InvalidInput
         {
             return Err(err);
@@ -182,7 +191,11 @@ fn receive(
 fn send(control: &mut UnixStream, frame: &[u8; FRAME_BYTES], deadline: Instant) -> io::Result<()> {
     let mut offset = 0;
     transfer(deadline, |timeout| {
-        control.set_write_timeout(Some(timeout))?;
+        if let Err(err) = control.set_write_timeout(Some(timeout.max(Duration::from_micros(1))))
+            && err.kind() != io::ErrorKind::InvalidInput
+        {
+            return Err(err);
+        }
         let len = control.write(&frame[offset..])?;
         if len == 0 {
             return Err(io::Error::new(

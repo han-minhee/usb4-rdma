@@ -124,6 +124,9 @@ impl OwnedMr {
     }
 
     pub fn as_mut_ptr(&self) -> Option<*mut u8> {
+        if !self.access.contains(AccessFlags::LOCAL_WRITE) {
+            return None;
+        }
         self.region.as_mut_ptr()
     }
 
@@ -134,11 +137,19 @@ impl OwnedMr {
 
     /// Bounds-checked copy out of the shared memory region.
     pub fn read_bytes(&self, offset: usize, out: &mut [u8]) -> Result<()> {
+        if !self.access.contains(AccessFlags::LOCAL_READ)
+            && !self.access.contains(AccessFlags::LOCAL_WRITE)
+        {
+            return Err(Error::AccessViolation);
+        }
         self.region.read_range(offset, out)
     }
 
     /// Bounds-checked copy into the shared memory region.
     pub fn write_bytes(&self, offset: usize, data: &[u8]) -> Result<()> {
+        if !self.access.contains(AccessFlags::LOCAL_WRITE) {
+            return Err(Error::AccessViolation);
+        }
         self.region.write_range(offset, data)
     }
 }
@@ -160,17 +171,22 @@ impl MrRef for OwnedMr {
         self.mr_id
     }
     fn read_local(&self, offset: usize, out: &mut [u8]) -> Result<()> {
-        self.region.read_range(offset, out)
+        self.read_bytes(offset, out)
     }
     fn write_local(&self, offset: usize, data: &[u8]) -> Result<()> {
-        self.region.write_range(offset, data)
+        self.write_bytes(offset, data)
     }
 }
 
 impl Drop for OwnedMr {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.ctx.lock() {
-            let _ = inner.client.deregister_mr(self.mr_id);
+            // Progress pending ops before deregistering so self-owned multi-window
+            // transfers do not block deferred deregistration while holding this mutex.
+            let _ = inner.drive_all();
+            if inner.client.deregister_mr(self.mr_id).is_err() && inner.client.control_poisoned() {
+                inner.fail_pending();
+            }
         }
     }
 }
@@ -180,11 +196,15 @@ impl Drop for OwnedMr {
 /// Requesting `REMOTE_READ` or `REMOTE_WRITE` fails closed with `Error::UnsupportedAccess`;
 /// use `ProtectionDomain::alloc_mr` or `reg_mr_fd` for remotely accessible RDMA regions.
 pub struct BorrowedMr {
-    ptr: usize,
+    ptr: *mut u8,
     len: usize,
     access: AccessFlags,
     lkey: u64,
 }
+
+// SAFETY: BorrowedMr is intentionally `!Sync` to prevent unsynchronized concurrent `&self`
+// mutation from safe Rust; moving ownership between threads matches caller guarantees.
+unsafe impl Send for BorrowedMr {}
 
 impl BorrowedMr {
     /// # Safety
@@ -199,6 +219,9 @@ impl BorrowedMr {
         if access.has_remote() {
             return Err(Error::UnsupportedAccess);
         }
+        if len > isize::MAX as usize {
+            return Err(Error::InvalidArg("borrowed MR length exceeds isize::MAX"));
+        }
         if len > 0 && ptr.is_null() {
             return Err(Error::InvalidArg("null pointer with nonzero length"));
         }
@@ -207,7 +230,7 @@ impl BorrowedMr {
             return Err(Error::InvalidArg("pointer range overflow"));
         }
         Ok(Self {
-            ptr: base,
+            ptr,
             len,
             access,
             lkey,
@@ -219,7 +242,7 @@ impl BorrowedMr {
     }
 
     pub fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr as *mut u8
+        self.ptr
     }
 }
 
@@ -240,6 +263,11 @@ impl MrRef for BorrowedMr {
         0
     }
     fn read_local(&self, offset: usize, out: &mut [u8]) -> Result<()> {
+        if !self.access.contains(AccessFlags::LOCAL_READ)
+            && !self.access.contains(AccessFlags::LOCAL_WRITE)
+        {
+            return Err(Error::AccessViolation);
+        }
         let end = offset
             .checked_add(out.len())
             .ok_or(Error::AccessViolation)?;
@@ -252,11 +280,7 @@ impl MrRef for BorrowedMr {
         // SAFETY: caller guaranteed `self.ptr..self.ptr + self.len` stays valid for the
         // lifetime of `BorrowedMr` and all active operations; bounds were checked above.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                (self.ptr as *const u8).add(offset),
-                out.as_mut_ptr(),
-                out.len(),
-            );
+            std::ptr::copy(self.ptr.add(offset), out.as_mut_ptr(), out.len());
         }
         Ok(())
     }
@@ -277,11 +301,7 @@ impl MrRef for BorrowedMr {
         // SAFETY: caller guaranteed writable range for the lifetime of `BorrowedMr` and
         // active operations; `LOCAL_WRITE` and bounds were checked above.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                (self.ptr as *mut u8).add(offset),
-                data.len(),
-            );
+            std::ptr::copy(data.as_ptr(), self.ptr.add(offset), data.len());
         }
         Ok(())
     }

@@ -201,7 +201,7 @@ fn try_add_to_cdg(cdg: &mut Cdg, nodes: &[NodeId]) -> bool {
         let e1 = (w[0], w[1]);
         let e2 = (w[1], w[2]);
         if e1 == e2 || cdg_can_reach(cdg, e2, e1) {
-            for (from, to) in added {
+            for (from, to) in added.into_iter().rev() {
                 if let Some(list) = cdg.get_mut(&from)
                     && list.last().copied() == Some(to)
                 {

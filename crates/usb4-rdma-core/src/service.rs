@@ -46,16 +46,55 @@ struct LocalClient {
     next_seq: u64,
     active_jobs: u64,
     pending_dereg_replies: VecDeque<u64>,
+    sorted_slots: [u8; SLOTS],
+    sorted_len: usize,
+    order_dirty: bool,
 }
 
 impl LocalClient {
     fn set_job(&mut self, si: usize, job: Option<Job>) {
-        if job.is_some() {
+        let was_some = self.jobs[si].is_some();
+        let is_some = job.is_some();
+        if is_some {
             self.active_jobs |= 1u64 << si;
         } else {
             self.active_jobs &= !(1u64 << si);
         }
         self.jobs[si] = job;
+        if was_some != is_some {
+            self.order_dirty = true;
+        }
+    }
+
+    fn sorted_active_slots(&mut self) -> &[u8] {
+        if self.order_dirty {
+            let mut order = [((0u8, 0u64, 0u64), 0u8); SLOTS];
+            let mut count = 0usize;
+            let mut m = self.active_jobs;
+            while m != 0 {
+                let si = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(job) = self.jobs[si] {
+                    let is_recv = u8::from(job.d.op == OP_RECV);
+                    let primary = if job.d.op == OP_RECV && job.d.request != 0 {
+                        job.d.request
+                    } else {
+                        job.seq
+                    };
+                    order[count] = ((is_recv, primary, job.seq), si as u8);
+                    count += 1;
+                }
+            }
+            if count > 1 {
+                order[..count].sort_unstable_by_key(|&(key, _)| key);
+            }
+            for (dst, &(_, si)) in self.sorted_slots[..count].iter_mut().zip(&order[..count]) {
+                *dst = si;
+            }
+            self.sorted_len = count;
+            self.order_dirty = false;
+        }
+        &self.sorted_slots[..self.sorted_len]
     }
 }
 
@@ -166,12 +205,13 @@ struct ServiceState {
     grants: FastMap<(u32, u64, u64, u64), FrameHeader>,
     acks: FastMap<(u32, u64, u64, u64), FrameHeader>,
     rdma_write_acks: FastMap<(u32, u64, u64), FrameHeader>,
-    rdma_errors: VecDeque<FrameHeader>,
+    rdma_errors: FastMap<(u32, u64, u64, u32), i32>,
     recv_index: FastMap<(u32, u64, u64), (usize, usize)>,
     read_index: FastMap<(u32, u64, u64), (usize, usize)>,
     write_index: FastMap<(u32, u64, u64), (usize, usize)>,
     inbound_writes: FastMap<(u32, u64, u64), InboundRdmaWrite>,
     failed_inbound_writes: VecDeque<(u32, u64, u64)>,
+    failed_inbound_set: FastMap<(u32, u64, u64), ()>,
     imm_notices: VecDeque<ImmNotice>,
     read_responders: VecDeque<ReadResponder>,
     outgoing: VecDeque<FrameHeader>,
@@ -213,7 +253,7 @@ impl Service {
                 grants: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 acks: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 rdma_write_acks: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
-                rdma_errors: VecDeque::with_capacity(LIMIT),
+                rdma_errors: FastMap::with_capacity_and_hasher(64, Default::default()),
                 recv_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 read_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 write_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
@@ -222,6 +262,7 @@ impl Service {
                     Default::default(),
                 ),
                 failed_inbound_writes: VecDeque::with_capacity(256),
+                failed_inbound_set: FastMap::with_capacity_and_hasher(256, Default::default()),
                 imm_notices: VecDeque::with_capacity(LIMIT),
                 read_responders: VecDeque::with_capacity(MAX_READ_RESPONDERS),
                 outgoing: VecDeque::with_capacity(LIMIT),
@@ -232,7 +273,11 @@ impl Service {
     }
 
     /// Attach an out-of-band IPv4 virtual interface (`usb4-oob0`) multiplexed over `Kind::OobPacket`.
-    pub fn with_oob(mut self, device: Box<dyn OobDevice>, config: OobConfig) -> Self {
+    pub fn with_oob(mut self, device: Box<dyn OobDevice>, mut config: OobConfig) -> Self {
+        let local = self.state.node;
+        config.peers.retain(|&p| p != local);
+        config.peers.sort_unstable();
+        config.peers.dedup();
         let scratch = vec![0u8; config.mtu.clamp(20, CHUNK)];
         self.state.oob = Some(OobState {
             device,
@@ -410,9 +455,13 @@ impl Service {
                     let ctrl_start = pollfds.len();
                     for &ci in &self.state.active_clients {
                         if let Some(c) = self.state.clients[ci].as_ref() {
+                            let mut events = libc::POLLIN;
+                            if c.ipc.has_pending_control_tx() {
+                                events |= libc::POLLOUT;
+                            }
                             pollfds.push(libc::pollfd {
                                 fd: c.ipc.raw_fd(),
-                                events: libc::POLLIN,
+                                events,
                                 revents: 0,
                             });
                         }
@@ -524,12 +573,18 @@ impl Service {
         if !self.state.read_responders.is_empty() {
             progress |= self.state.advance_read_responders(&mut self.fabric, now)?;
         }
+        let mut oob_failed = false;
         if self.fabric.ready()
             && let Some(oob) = self.state.oob.as_mut()
         {
             for _ in 0..16 {
-                let Ok(Some(n)) = oob.device.try_read_packet(&mut oob.scratch) else {
-                    break;
+                let n = match oob.device.try_read_packet(&mut oob.scratch) {
+                    Ok(Some(n)) => n,
+                    Ok(None) => break,
+                    Err(_) => {
+                        oob_failed = true;
+                        break;
+                    }
                 };
                 let Some(dest) =
                     route_ipv4_packet(&oob.scratch[..n], oob.config.prefix, oob.config.local_node)
@@ -539,6 +594,9 @@ impl Service {
                 let pkt = &oob.scratch[..n];
                 for &peer in &oob.config.peers {
                     if !matches!(dest, OobDest::Broadcast) && dest != OobDest::Node(peer) {
+                        continue;
+                    }
+                    if self.fabric.routes.routes(self.state.node, peer).is_err() {
                         continue;
                     }
                     let h = FrameHeader::control(
@@ -564,6 +622,9 @@ impl Service {
                 }
             }
         }
+        if oob_failed {
+            self.state.oob = None;
+        }
 
         if check_accept && let Some(ipc) = self.state.server.accept()? {
             if let Some(i) = self.state.clients.iter().position(Option::is_none) {
@@ -573,26 +634,41 @@ impl Service {
                     next_seq: 1,
                     active_jobs: 0,
                     pending_dereg_replies: VecDeque::new(),
+                    sorted_slots: [0; SLOTS],
+                    sorted_len: 0,
+                    order_dirty: false,
                 });
                 self.state.active_clients.push(i);
             }
             progress = true;
         }
 
-        let num_active = self.state.active_clients.len();
         let mut idx = 0;
-        while idx < num_active && idx < self.state.active_clients.len() {
+        while idx < self.state.active_clients.len() {
             let ci = self.state.active_clients[idx];
-            idx += 1;
             if self.state.clients[ci].is_none() {
+                idx += 1;
                 continue;
             }
-            if (ctrl_mask & (1u32 << ci)) != 0 {
-                let event = self.state.clients[ci]
+            if self.state.clients[ci]
+                .as_ref()
+                .is_some_and(|c| c.ipc.has_pending_control_tx())
+                && self.state.clients[ci]
                     .as_mut()
                     .unwrap()
                     .ipc
-                    .poll_control()?;
+                    .flush_control_replies()
+                    .is_err()
+            {
+                self.state.drop_client(ci)?;
+                progress = true;
+                continue;
+            }
+            if (ctrl_mask & (1u32 << ci)) != 0 {
+                let event = match self.state.clients[ci].as_mut().unwrap().ipc.poll_control() {
+                    Ok(ev) => ev,
+                    Err(_) => ControlEvent::Disconnected,
+                };
                 match event {
                     ControlEvent::None => {}
                     ControlEvent::Disconnected => {
@@ -629,11 +705,12 @@ impl Service {
                                 }
                             }
                             Ok(false) => {
-                                self.state.clients[ci]
-                                    .as_mut()
-                                    .unwrap()
-                                    .pending_dereg_replies
-                                    .push_back(mr_id);
+                                let c = self.state.clients[ci].as_mut().unwrap();
+                                if c.pending_dereg_replies.len() >= MAX_CLIENT_MRS {
+                                    self.state.drop_client(ci)?;
+                                    continue;
+                                }
+                                c.pending_dereg_replies.push_back(mr_id);
                             }
                             Err(_) => {
                                 let reply = ControlReply {
@@ -655,10 +732,20 @@ impl Service {
                 let _ = c.ipc.poll_doorbell();
                 c.ipc.take_posted_mask() & !c.active_jobs
             };
+            let mut dropped_client = false;
             while m != 0 {
                 let si = m.trailing_zeros() as usize;
                 m &= m - 1;
-                if let Some(mut d) = self.state.clients[ci].as_mut().unwrap().ipc.claim(si)? {
+                let claimed = match self.state.clients[ci].as_mut().unwrap().ipc.claim(si) {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        self.state.drop_client(ci)?;
+                        progress = true;
+                        dropped_client = true;
+                        break;
+                    }
+                };
+                if let Some(mut d) = claimed {
                     progress = true;
                     if d.op == OP_STATS {
                         let mut payload = Vec::new();
@@ -707,13 +794,15 @@ impl Service {
                             .publish(si, d, &payload, COMPLETE)?;
                     } else if d.op == OP_LISTEN {
                         if self.state.listeners.len() >= LIMIT {
-                            return Err(Error::Exhausted);
+                            self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                            continue;
                         }
                         if d.listener >> 32
                             != self.state.clients[ci].as_ref().unwrap().ipc.namespace
                             || self.state.listeners.contains_key(&d.listener)
                         {
-                            return Err(Error::Protocol("listener namespace"));
+                            self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                            continue;
                         }
                         self.state.listeners.insert(d.listener, ci);
                         self.state.clients[ci].as_mut().unwrap().ipc.publish(
@@ -724,6 +813,12 @@ impl Service {
                         )?;
                     } else {
                         if d.op == OP_CONNECT {
+                            if d.peer == self.state.node
+                                || self.fabric.routes.routes(self.state.node, d.peer).is_err()
+                            {
+                                self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                                continue;
+                            }
                             d.connection = self.state.next_id()?;
                             d.listener = d.total;
                         }
@@ -746,6 +841,9 @@ impl Service {
                         );
                     }
                 }
+            }
+            if !dropped_client {
+                idx += 1;
             }
         }
 
@@ -771,52 +869,50 @@ impl Service {
         let mut i = 0;
         while i < self.state.active_clients.len() {
             let ci = self.state.active_clients[i];
-            i += 1;
-            let Some(c) = self.state.clients[ci].as_ref() else {
+            let Some(c) = self.state.clients[ci].as_mut() else {
+                i += 1;
                 continue;
             };
             if c.active_jobs == 0 {
+                i += 1;
                 continue;
             }
+            let mut dropped_client = false;
             if c.active_jobs.is_power_of_two() {
                 let si = c.active_jobs.trailing_zeros() as usize;
                 if let Some(job) = c.jobs[si] {
-                    let (progressed, _) = self.step_job(ci, si, job, now, expire_inbound)?;
+                    let (progressed, dropped) = self.step_job(ci, si, job, now, expire_inbound)?;
                     progress |= progressed;
+                    dropped_client = dropped;
+                }
+                if !dropped_client {
+                    i += 1;
                 }
                 continue;
             }
-            // Process active jobs in deterministic submission order (`op.id` for `OP_RECV`,
+            // Process active jobs in cached deterministic submission order (`op.id` for `OP_RECV`,
             // daemon intake `seq` otherwise) so wrapped IPC slot indices never reorder receives.
-            let mut order = [((0u8, 0u64, 0u64), 0usize); SLOTS];
-            let mut count = 0;
-            let mut m = c.active_jobs;
-            while m != 0 {
-                let si = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if let Some(job) = c.jobs[si] {
-                    let is_recv = u8::from(job.d.op == OP_RECV);
-                    let primary = if job.d.op == OP_RECV && job.d.request != 0 {
-                        job.d.request
-                    } else {
-                        job.seq
-                    };
-                    order[count] = ((is_recv, primary, job.seq), si);
-                    count += 1;
-                }
-            }
-            if count > 1 {
-                order[..count].sort_unstable_by_key(|&(key, _)| key);
-            }
-            for &(_, si) in &order[..count] {
+            let mut local_slots = [0u8; SLOTS];
+            let count = {
+                let slice = c.sorted_active_slots();
+                let n = slice.len();
+                local_slots[..n].copy_from_slice(slice);
+                n
+            };
+            for &si_u8 in &local_slots[..count] {
+                let si = si_u8 as usize;
                 let Some(job) = self.state.clients[ci].as_ref().and_then(|c| c.jobs[si]) else {
                     continue;
                 };
                 let (progressed, dropped) = self.step_job(ci, si, job, now, expire_inbound)?;
                 progress |= progressed;
                 if dropped {
+                    dropped_client = true;
                     break;
                 }
+            }
+            if !dropped_client {
+                i += 1;
             }
         }
 
@@ -864,15 +960,20 @@ impl Service {
         let mut progress = false;
         let mut blocked = [0; 64];
         let mut blocked_count = 0;
+        let mut blocked_overflow = false;
         for _ in 0..outgoing.len() {
             let h = outgoing.pop_front().expect("bounded queue iteration");
-            if blocked[..blocked_count].contains(&h.destination) {
+            if blocked_overflow || blocked[..blocked_count].contains(&h.destination) {
                 outgoing.push_back(h);
             } else if fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
                 progress = true;
             } else {
-                blocked[blocked_count] = h.destination;
-                blocked_count += 1;
+                if blocked_count < blocked.len() {
+                    blocked[blocked_count] = h.destination;
+                    blocked_count += 1;
+                } else {
+                    blocked_overflow = true;
+                }
                 outgoing.push_back(h);
             }
         }
@@ -1326,10 +1427,16 @@ impl ServiceState {
     }
 
     fn record_failed_inbound_write(&mut self, key: (u32, u64, u64)) {
-        if self.failed_inbound_writes.len() == 256 {
-            self.failed_inbound_writes.pop_front();
+        if self.failed_inbound_set.contains_key(&key) {
+            return;
+        }
+        if self.failed_inbound_writes.len() == 256
+            && let Some(old) = self.failed_inbound_writes.pop_front()
+        {
+            self.failed_inbound_set.remove(&old);
         }
         self.failed_inbound_writes.push_back(key);
+        self.failed_inbound_set.insert(key, ());
     }
 
     fn fail_inbound_rdma_write(
@@ -1499,8 +1606,7 @@ impl ServiceState {
                     return Ok(());
                 };
                 let key = (h.source, h.connection, h.request);
-                if !self.failed_inbound_writes.is_empty()
-                    && self.failed_inbound_writes.contains(&key)
+                if !self.failed_inbound_set.is_empty() && self.failed_inbound_set.contains_key(&key)
                 {
                     return Ok(());
                 }
@@ -1620,6 +1726,18 @@ impl ServiceState {
             Kind::OobPacket => {
                 if !data.is_empty()
                     && let Some(oob) = self.oob.as_mut()
+                    && data.len() >= 20
+                    && data.len() <= oob.config.mtu
+                    && (data[0] >> 4) == 4
+                    && usize::from(data[0] & 0x0F) * 4 >= 20
+                    && usize::from(u16::from_be_bytes([data[2], data[3]])) == data.len()
+                    && let Ok(src_ip) = crate::oob::node_ipv4(oob.config.prefix, h.source)
+                    && let Ok(dst_ip) =
+                        crate::oob::node_ipv4(oob.config.prefix, oob.config.local_node)
+                    && data[12..16] == src_ip
+                    && (data[16..20] == dst_ip
+                        || (data[16..19] == oob.config.prefix && data[19] == 255)
+                        || data[16..20] == [255, 255, 255, 255])
                     && matches!(oob.device.try_write_packet(data), Ok(true))
                 {
                     oob.rx_packets = oob.rx_packets.saturating_add(1);
@@ -1745,8 +1863,13 @@ impl ServiceState {
             Kind::Error => {
                 let op_tag = h.flags & !TRANSPORT_FLAGS;
                 if matches!(op_tag, ERR_OP_RDMA_WRITE | ERR_OP_RDMA_READ | ERR_OP_SEND) {
-                    if self.connections.contains_key(&(h.source, h.connection)) {
-                        Self::push(&mut self.rdma_errors, h)?;
+                    if self.connections.contains_key(&(h.source, h.connection))
+                        && self.rdma_errors.len() < LIMIT
+                    {
+                        self.rdma_errors.insert(
+                            (h.source, h.connection, h.request, op_tag),
+                            h.aux as i64 as i32,
+                        );
                     }
                     return Ok(());
                 }
@@ -1795,14 +1918,11 @@ impl ServiceState {
         request: u64,
         op_tag: u32,
     ) -> Option<i32> {
-        let pos = self.rdma_errors.iter().position(|h| {
-            h.source == peer
-                && h.connection == connection
-                && h.request == request
-                && (h.flags & !TRANSPORT_FLAGS) == op_tag
-        })?;
-        let h = self.rdma_errors.remove(pos).unwrap();
-        Some(h.aux as i64 as i32)
+        if self.rdma_errors.is_empty() {
+            return None;
+        }
+        self.rdma_errors
+            .remove(&(peer, connection, request, op_tag))
     }
 
     fn advance(
@@ -1819,7 +1939,8 @@ impl ServiceState {
             OP_CONNECT => {
                 if j.phase == 0 {
                     if self.connections.len() >= LIMIT {
-                        return Err(Error::Exhausted);
+                        self.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                        return Ok(true);
                     }
                     self.control(Kind::Open, d)?;
                     self.connections.insert(
@@ -1840,7 +1961,12 @@ impl ServiceState {
                     self.complete(ci, si, d, STATUS_GENERAL_ERR)?;
                     return Ok(true);
                 }
-                if let Some(i) = self.opens.iter().position(|h| h.aux == d.listener) {
+                if self.connections.len() >= LIMIT {
+                    return Ok(false);
+                }
+                if let Some(i) = self.opens.iter().position(|h| {
+                    h.aux == d.listener && !self.connections.contains_key(&(h.source, h.connection))
+                }) {
                     let h = self.opens.remove(i).unwrap();
                     j.d.connection = h.connection;
                     j.d.peer = h.source;
@@ -1899,6 +2025,24 @@ impl ServiceState {
                 }
                 let window = d.length as usize;
                 if j.phase == 0 {
+                    if d.local_mr_id != 0 && !j.mr_pinned {
+                        if self
+                            .mrs
+                            .begin_local_transfer(
+                                ci,
+                                d.local_mr_id,
+                                d.local_offset,
+                                window as u64,
+                                AccessFlags::LOCAL_READ,
+                            )
+                            .is_err()
+                        {
+                            self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
+                            return Ok(true);
+                        }
+                        j.mr_pinned = true;
+                        self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+                    }
                     // Stream up to 64 chunks per tick directly to the remote MR (1 RTT, no RTS/Grant).
                     for _ in 0..64 {
                         let n = if window == 0 {
@@ -1993,6 +2137,23 @@ impl ServiceState {
                     return Ok(true);
                 }
                 if j.phase == 0 {
+                    if d.local_mr_id != 0 && !j.mr_pinned {
+                        if self
+                            .mrs
+                            .begin_local_transfer(
+                                ci,
+                                d.local_mr_id,
+                                d.local_offset,
+                                d.length as u64,
+                                AccessFlags::LOCAL_WRITE,
+                            )
+                            .is_err()
+                        {
+                            self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
+                            return Ok(true);
+                        }
+                        j.mr_pinned = true;
+                    }
                     let mut req =
                         FrameHeader::control(Kind::RdmaReadReq, self.node, d.peer, self.epoch);
                     req.connection = d.connection;
@@ -2030,12 +2191,23 @@ impl ServiceState {
                         self.listeners.remove(&d.listener);
                         self.opens.retain(|h| h.aux != d.listener);
                     }
+                    self.complete(ci, si, d, STATUS_OK)?;
                 } else {
-                    self.connections.remove(&(d.peer, d.connection));
-                    self.control(Kind::Close, d)?;
-                    self.purge_connection(d.peer, d.connection);
+                    match self.connections.get(&(d.peer, d.connection)) {
+                        Some(c) if c.client == ci => {
+                            self.connections.remove(&(d.peer, d.connection));
+                            self.control(Kind::Close, d)?;
+                            self.purge_connection(d.peer, d.connection);
+                            self.complete(ci, si, d, STATUS_OK)?;
+                        }
+                        Some(_) => {
+                            self.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                        }
+                        None => {
+                            self.complete(ci, si, d, STATUS_OK)?;
+                        }
+                    }
                 }
-                self.complete(ci, si, d, STATUS_OK)?;
                 return Ok(true);
             }
             _ => {
@@ -2050,9 +2222,10 @@ impl ServiceState {
     }
 
     fn purge_connection(&mut self, peer: u32, connection: u64) {
-        for q in [&mut self.opens, &mut self.rdma_errors] {
-            q.retain(|h| h.source != peer || h.connection != connection);
-        }
+        self.opens
+            .retain(|h| h.source != peer || h.connection != connection);
+        self.rdma_errors
+            .retain(|&(p, c, _, _), _| p != peer || c != connection);
         let mut rts_idx = 0;
         while rts_idx < self.rts.len() {
             if self.rts[rts_idx].header.source == peer
@@ -2078,8 +2251,23 @@ impl ServiceState {
             .retain(|&(p, c, _), _| p != peer || c != connection);
         self.inbound_writes
             .retain(|&(p, c, _), _| p != peer || c != connection);
+        self.failed_inbound_writes
+            .retain(|&(p, c, _)| p != peer || c != connection);
+        self.failed_inbound_set
+            .retain(|&(p, c, _), _| p != peer || c != connection);
         self.imm_notices
             .retain(|n| n.peer != peer || n.connection != connection);
+        let mut resp_idx = 0;
+        while resp_idx < self.read_responders.len() {
+            if self.read_responders[resp_idx].peer == peer
+                && self.read_responders[resp_idx].connection == connection
+            {
+                let resp = self.read_responders.remove(resp_idx).unwrap();
+                self.finish_read_responder(resp);
+            } else {
+                resp_idx += 1;
+            }
+        }
     }
 
     fn drop_client(&mut self, ci: usize) -> Result<()> {

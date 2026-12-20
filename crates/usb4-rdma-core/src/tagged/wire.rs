@@ -426,7 +426,9 @@ impl Link {
         send_tag: Option<u64>,
         fill: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        assert!(self.can_stage() && header.body <= self.payload_capacity());
+        if !(self.can_stage() && header.body <= self.payload_capacity()) {
+            return Err(invalid());
+        }
         let len = HEADER + header.body;
         match &mut self.transport {
             Transport::Unix(_) => {
@@ -720,12 +722,14 @@ impl Link {
                     if !usb.tx_in_flight.is_empty() {
                         let mut next_send_wc = send_wc;
                         while !usb.tx_in_flight.is_empty() {
-                            let Some(wc) = next_send_wc
-                                .take()
-                                .or_else(|| usb.send.poll_cached_one().ok().flatten())
-                            else {
-                                break;
+                            let next = match next_send_wc.take() {
+                                Some(wc) => wc,
+                                None => match usb.send.poll_cached_one().map_err(sdk)? {
+                                    Some(wc) => wc,
+                                    None => break,
+                                },
                             };
+                            let wc = next;
                             if wc.status != WcStatus::Success {
                                 return Err(invalid());
                             }
@@ -768,21 +772,28 @@ impl Link {
                         }
                     }
                     if !usb.peer_ready {
-                        let mut flag = [0u8; 8];
-                        usb.rx
-                            .read_bytes(READY_SLOT_OFFSET, &mut flag)
-                            .map_err(sdk)?;
-                        if u64::from_le_bytes(flag) == READY_MAGIC {
+                        // SAFETY: READY_SLOT_OFFSET is 8-byte aligned within `usb.rx`.
+                        let flag = unsafe {
+                            let ptr = usb
+                                .rx
+                                .as_ptr()
+                                .add(READY_SLOT_OFFSET)
+                                .cast::<std::sync::atomic::AtomicU64>();
+                            (*ptr).load(std::sync::atomic::Ordering::Acquire)
+                        };
+                        if flag == READY_MAGIC {
                             usb.peer_ready = true;
                         }
                     }
                     while self.ready.is_none() {
-                        let Some(wc) = first_recv_wc
-                            .take()
-                            .or_else(|| usb.recv.poll_cached_one().ok().flatten())
-                        else {
-                            break;
+                        let next = match first_recv_wc.take() {
+                            Some(wc) => wc,
+                            None => match usb.recv.poll_cached_one().map_err(sdk)? {
+                                Some(wc) => wc,
+                                None => break,
+                            },
                         };
+                        let wc = next;
                         usb.posted_imm_recvs = usb.posted_imm_recvs.saturating_sub(1);
                         if wc.status != WcStatus::Success
                             || wc.opcode != WcOpcode::RecvRdmaWithImm

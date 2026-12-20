@@ -73,6 +73,57 @@ pub(crate) enum LocalTarget {
     RawPtr { addr: usize },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InFlightSlots {
+    items: [(usize, usize, usize); PIPELINE_WINDOWS],
+    len: usize,
+}
+
+impl InFlightSlots {
+    pub(crate) const fn new() -> Self {
+        Self {
+            items: [(0, 0, 0); PIPELINE_WINDOWS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> (usize, usize, usize) {
+        self.items[idx]
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, item: (usize, usize, usize)) {
+        debug_assert!(self.len < PIPELINE_WINDOWS);
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, idx: usize) {
+        debug_assert!(idx < self.len);
+        for i in idx + 1..self.len {
+            self.items[i - 1] = self.items[i];
+        }
+        self.len -= 1;
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (usize, usize, usize)> {
+        self.items[..self.len].iter()
+    }
+}
+
 pub(crate) struct PendingOp {
     pub id: u64,
     pub wr_id: u64,
@@ -88,7 +139,7 @@ pub(crate) struct PendingOp {
     pub current_window: usize,
     pub wire_request: u64,
     pub slot: Option<usize>,
-    pub in_flight: VecDeque<(usize, usize, usize)>,
+    pub in_flight: InFlightSlots,
     pub posted_zero: bool,
     pub err_status: Option<i32>,
     pub started: Instant,
@@ -103,12 +154,13 @@ pub(crate) struct ContextInner {
     pub next_cq_id: u64,
     pub next_listener_low: u32,
     pub next_local_mr_key: u64,
-    pub next_wire_request: u64,
+    pub next_wire_request: u32,
     pub next_op_id: u64,
     pub cqs: FastMap<u64, VecDeque<WorkCompletion>>,
     pub qp_send_seq: FastMap<u64, u64>,
     pub qp_ordered_ops: FastMap<u64, VecDeque<(u64, bool)>>,
     pub ops: Vec<PendingOp>,
+    pub reap_slots: Vec<usize>,
     finished_ops: Vec<(u64, WorkCompletion)>,
     pub op_timeout: Duration,
 }
@@ -119,7 +171,7 @@ impl ContextInner {
         self.next_wire_request = low.wrapping_add(1).max(1);
         ((self.client.welcome.node as u64) << 48)
             | ((self.client.welcome.client & 0xFFFF) << 32)
-            | (low & 0xFFFF_FFFF)
+            | (low as u64)
     }
 
     pub fn push_wc(&mut self, cq_id: u64, wc: WorkCompletion) {
@@ -128,13 +180,18 @@ impl ContextInner {
         }
     }
 
-    pub fn enqueue_op(&mut self, op: PendingOp) -> Result<()> {
+    pub(crate) fn can_enqueue(&self) -> Result<()> {
         if self.failed {
             return Err(Error::Disconnected);
         }
         if self.ops.len() >= MAX_PENDING_OPS {
             return Err(Error::Exhausted);
         }
+        Ok(())
+    }
+
+    pub fn enqueue_op(&mut self, op: PendingOp) -> Result<()> {
+        self.can_enqueue()?;
         let id = op.id;
         let qp_id = op.qp_id;
         let ordered_send = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
@@ -162,19 +219,18 @@ impl ContextInner {
         }
         // Plain RDMA writes without immediate fence can pipeline up to 16 ops concurrently
         // behind no unfinished Send or WithImm barrier.
-        for (idx, &(qid, qbarrier)) in q.iter().take(16).enumerate() {
+        for &(qid, qbarrier) in q.iter().take(16) {
             if qid == op_id {
                 return true;
             }
             if qbarrier {
                 return false;
             }
-            let _ = idx;
         }
         false
     }
 
-    fn fail_pending(&mut self) {
+    pub(crate) fn fail_pending(&mut self) {
         self.failed = true;
         self.qp_ordered_ops.clear();
         let ops = std::mem::take(&mut self.ops);
@@ -194,10 +250,34 @@ impl ContextInner {
         }
     }
 
+    pub(crate) fn reap_abandoned_slots(&mut self) {
+        let mut i = 0;
+        while i < self.reap_slots.len() {
+            let slot = self.reap_slots[i];
+            match self.client.state(slot) {
+                Ok(COMPLETE | FAILED) => {
+                    let _ = self.client.finish(slot);
+                    self.reap_slots.swap_remove(i);
+                }
+                Ok(READY) => {
+                    let _ = self.client.consume(slot);
+                    i += 1;
+                }
+                Err(_) => {
+                    self.reap_slots.swap_remove(i);
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
     /// Drive all active operations across every QP/CQ so out-of-order polling never deadlocks.
     pub fn drive_all(&mut self) -> Result<()> {
         if self.failed {
             return Ok(());
+        }
+        if !self.reap_slots.is_empty() {
+            self.reap_abandoned_slots();
         }
         let now = if (self.poll_count & 31) == 0 {
             let t = Instant::now();
@@ -216,6 +296,7 @@ impl ContextInner {
         }
         let mut ops = std::mem::take(&mut self.ops);
         let mut finished = std::mem::take(&mut self.finished_ops);
+        let mut timed_out_mr_live = false;
         let result = (|| {
             for op in &mut ops {
                 let id = op.id;
@@ -231,6 +312,21 @@ impl ContextInner {
                 let completion = if !matches!(op.kind, OpKind::Recv { standing: true, .. })
                     && now.saturating_duration_since(op.started) > self.op_timeout
                 {
+                    if let Some(slot) = op.slot.take() {
+                        self.reap_slots.push(slot);
+                        if matches!(op.kind, OpKind::Recv { mr_id, .. } if mr_id != 0) {
+                            timed_out_mr_live = true;
+                        }
+                    }
+                    for &(slot, _, _) in op.in_flight.iter() {
+                        self.reap_slots.push(slot);
+                        if matches!(op.kind, OpKind::RdmaRead { .. })
+                            && matches!(op.target, LocalTarget::SharedMr { .. })
+                        {
+                            timed_out_mr_live = true;
+                        }
+                    }
+                    op.in_flight = InFlightSlots::new();
                     Some(WorkCompletion {
                         wr_id: op.wr_id,
                         status: WcStatus::TransportErr,
@@ -255,7 +351,7 @@ impl ContextInner {
         }
         for (id, wc) in finished.drain(..) {
             if let Some(pos) = ops.iter().position(|o| o.id == id) {
-                let op = ops.remove(pos);
+                let op = ops.swap_remove(pos);
                 self.push_wc(op.cq_id, wc);
                 if let Some(q) = self.qp_ordered_ops.get_mut(&op.qp_id) {
                     if let Some(qpos) = q.iter().position(|&(qid, _)| qid == id) {
@@ -271,7 +367,7 @@ impl ContextInner {
                                 o.id == queued_id && o.slot.is_none() && o.in_flight.is_empty()
                             }) {
                                 q.remove(i);
-                                let dependent = ops.remove(opos);
+                                let dependent = ops.swap_remove(opos);
                                 canceled_sends +=
                                     usize::from(matches!(dependent.kind, OpKind::Send { .. }));
                                 if let Some(cq) = self.cqs.get_mut(&dependent.cq_id) {
@@ -303,9 +399,16 @@ impl ContextInner {
         }
         self.ops = ops;
         self.finished_ops = finished;
-        if matches!(result, Err(Error::Io(_) | Error::Disconnected)) {
+        if timed_out_mr_live
+            || matches!(
+                result,
+                Err(Error::Io(_) | Error::Disconnected | Error::Protocol(_))
+            )
+        {
             self.fail_pending();
-            return Ok(());
+            if timed_out_mr_live || matches!(result, Err(Error::Io(_) | Error::Disconnected)) {
+                return Ok(());
+            }
         }
         result
     }
@@ -525,7 +628,7 @@ impl ContextInner {
             } => {
                 let mut i = 0;
                 while i < op.in_flight.len() {
-                    let (slot, _off, win) = op.in_flight[i];
+                    let (slot, _off, win) = op.in_flight.get(i);
                     if matches!(self.client.state(slot)?, COMPLETE | FAILED) {
                         let d = self.client.finish(slot)?;
                         op.in_flight.remove(i);
@@ -614,6 +717,9 @@ impl ContextInner {
                             }
                         }
                     };
+                    let rem_off = remote_offset
+                        .checked_add(op.cursor as u64)
+                        .ok_or(Error::InvalidArg("remote offset overflow"))?;
                     let d = Descriptor {
                         op: OP_RDMA_WRITE,
                         peer: op.peer,
@@ -623,7 +729,7 @@ impl ContextInner {
                         offset: 0,
                         total: win as u64,
                         rkey,
-                        remote_offset: remote_offset + op.cursor as u64,
+                        remote_offset: rem_off,
                         local_mr_id,
                         local_offset,
                         length: win as u32,
@@ -632,7 +738,7 @@ impl ContextInner {
                         ..Default::default()
                     };
                     if let Some(slot) = self.client.post(d, inline)? {
-                        op.in_flight.push_back((slot, op.cursor, win));
+                        op.in_flight.push((slot, op.cursor, win));
                         op.cursor += win;
                         if attach_imm || post_zero {
                             op.posted_zero = true;
@@ -650,7 +756,7 @@ impl ContextInner {
             } => {
                 let mut i = 0;
                 while i < op.in_flight.len() {
-                    let (slot, off, win) = op.in_flight[i];
+                    let (slot, off, win) = op.in_flight.get(i);
                     match self.client.state(slot)? {
                         READY => {
                             let (payload, _) = self.client.ready_payload(slot)?;
@@ -674,21 +780,28 @@ impl ContextInner {
                             i += 1;
                         }
                         COMPLETE | FAILED => {
-                            if self.client.state(slot)? == COMPLETE
+                            let state = self.client.state(slot)?;
+                            if state == COMPLETE
                                 && let LocalTarget::RawPtr { addr } = op.target
                             {
                                 let (payload, inline_d) = self.client.completed_payload(slot)?;
-                                if inline_d.flags & FLAG_IPC_INLINE_READY != 0
-                                    && win > 0
-                                    && payload.len() >= win
-                                {
-                                    // SAFETY: borrowed destination stays valid until completion.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            payload.as_ptr(),
-                                            (addr as *mut u8).add(off),
-                                            win,
-                                        );
+                                if inline_d.flags & FLAG_IPC_INLINE_READY != 0 {
+                                    if payload.len() != win {
+                                        let _ = self.client.finish(slot);
+                                        op.in_flight.remove(i);
+                                        return Err(Error::Protocol(
+                                            "RDMA read inline payload length mismatch",
+                                        ));
+                                    }
+                                    if win > 0 {
+                                        // SAFETY: borrowed destination stays valid until completion.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                payload.as_ptr(),
+                                                (addr as *mut u8).add(off),
+                                                win,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -747,6 +860,9 @@ impl ContextInner {
                         }
                         LocalTarget::RawPtr { .. } => (0, 0),
                     };
+                    let rem_off = remote_offset
+                        .checked_add(op.cursor as u64)
+                        .ok_or(Error::InvalidArg("remote offset overflow"))?;
                     let d = Descriptor {
                         op: OP_RDMA_READ,
                         peer: op.peer,
@@ -755,7 +871,7 @@ impl ContextInner {
                         offset: 0,
                         total: win as u64,
                         rkey,
-                        remote_offset: remote_offset + op.cursor as u64,
+                        remote_offset: rem_off,
                         local_mr_id,
                         local_offset,
                         length: win as u32,
@@ -767,7 +883,7 @@ impl ContextInner {
                         ..Default::default()
                     };
                     if let Some(slot) = self.client.post(d, &[])? {
-                        op.in_flight.push_back((slot, op.cursor, win));
+                        op.in_flight.push((slot, op.cursor, win));
                         op.cursor += win;
                         op.posted_zero = true;
                         op.started = now;
@@ -822,6 +938,7 @@ impl Context {
                 qp_send_seq: FastMap::with_capacity_and_hasher(8, Default::default()),
                 qp_ordered_ops: FastMap::with_capacity_and_hasher(8, Default::default()),
                 ops: Vec::with_capacity(MAX_PENDING_OPS),
+                reap_slots: Vec::new(),
                 finished_ops: Vec::with_capacity(MAX_PENDING_OPS),
                 op_timeout: DEFAULT_OP_TIMEOUT,
             })),
@@ -869,14 +986,23 @@ impl Context {
             )?
             .ok_or(Error::Exhausted)?;
         let start = Instant::now();
+        let mut last_alive = start;
         while !matches!(inner.client.state(slot)?, COMPLETE | FAILED) {
-            if start.elapsed() > Duration::from_secs(5) {
+            let now = Instant::now();
+            if now.saturating_duration_since(start) > Duration::from_secs(5) {
+                inner.reap_slots.push(slot);
                 return Err(Error::Timeout);
             }
-            inner.client.alive()?;
+            if now.saturating_duration_since(last_alive) >= Duration::from_millis(10) {
+                inner.client.alive()?;
+                last_alive = now;
+            }
             std::thread::yield_now();
         }
         let d = inner.client.finish(slot)?;
+        if d.status != STATUS_OK {
+            return Err(Error::RemoteError(d.status));
+        }
         let meta = unpack_stats_meta(d.rkey);
         Ok(FabricStats {
             node: inner.client.welcome.node,
@@ -1112,7 +1238,11 @@ impl CompletionQueue {
                 let res = (|| {
                     inner.drive_all()?;
                     let q = inner.cqs.get_mut(&self.id).ok_or(Error::Stale)?;
-                    Ok(q.pop_front())
+                    let wc = q.pop_front();
+                    if wc.is_none() && inner.failed {
+                        return Err(Error::Disconnected);
+                    }
+                    Ok(wc)
                 })();
                 match res {
                     Ok(Some(wc)) => {

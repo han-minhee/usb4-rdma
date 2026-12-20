@@ -18,13 +18,15 @@ pub struct MappedMr {
 
 pub struct MrTable {
     mrs: FastMap<(usize, u64), MappedMr>,
-    fast_mrs: Vec<Option<(usize, MappedMr)>>,
+    fast_mrs: Vec<Option<(usize, u64, MappedMr)>>,
+    fast_free: Vec<usize>,
     rkeys: FastMap<u64, (usize, u64)>,
     client_counts: FastMap<usize, usize>,
     last_rkey: Cell<Option<(u64, usize, u64)>>,
     total_mapped_bytes: usize,
     max_total_bytes: usize,
     next_mr_id: u64,
+    random: Option<std::fs::File>,
 }
 
 impl MrTable {
@@ -32,35 +34,43 @@ impl MrTable {
         Self {
             mrs: FastMap::with_capacity_and_hasher(64, Default::default()),
             fast_mrs: Vec::with_capacity(64),
+            fast_free: Vec::with_capacity(64),
             rkeys: FastMap::with_capacity_and_hasher(64, Default::default()),
             client_counts: FastMap::with_capacity_and_hasher(16, Default::default()),
             last_rkey: Cell::new(None),
             total_mapped_bytes: 0,
             max_total_bytes,
             next_mr_id: 1,
+            random: std::fs::File::open("/dev/urandom").ok(),
         }
     }
 
     #[inline]
+    fn fast_slot(mr_id: u64) -> Option<usize> {
+        let idx = (mr_id as usize) & (FAST_MR_CAP - 1);
+        (mr_id != 0 && idx < FAST_MR_CAP).then_some(idx)
+    }
+
+    #[inline]
     fn get_mr(&self, client: usize, mr_id: u64) -> Option<&MappedMr> {
-        let idx = mr_id as usize;
-        if idx < self.fast_mrs.len() {
-            return self.fast_mrs[idx]
-                .as_ref()
-                .filter(|(c, _)| *c == client)
-                .map(|(_, mr)| mr);
+        if let Some(idx) = Self::fast_slot(mr_id)
+            && let Some((c, id, mr)) = self.fast_mrs.get(idx).and_then(Option::as_ref)
+            && *c == client
+            && *id == mr_id
+        {
+            return Some(mr);
         }
         self.mrs.get(&(client, mr_id))
     }
 
     #[inline]
     fn get_mr_mut(&mut self, client: usize, mr_id: u64) -> Option<&mut MappedMr> {
-        let idx = mr_id as usize;
-        if idx < self.fast_mrs.len() {
-            return self.fast_mrs[idx]
-                .as_mut()
-                .filter(|(c, _)| *c == client)
-                .map(|(_, mr)| mr);
+        if let Some(idx) = Self::fast_slot(mr_id)
+            && let Some((c, id, mr)) = self.fast_mrs.get_mut(idx).and_then(Option::as_mut)
+            && *c == client
+            && *id == mr_id
+        {
+            return Some(mr);
         }
         self.mrs.get_mut(&(client, mr_id))
     }
@@ -77,8 +87,11 @@ impl MrTable {
         Some((owner, mr_id))
     }
 
-    fn gen_rkey(&self) -> Result<u64> {
-        let mut f = std::fs::File::open("/dev/urandom")?;
+    fn gen_rkey(&mut self) -> Result<u64> {
+        if self.random.is_none() {
+            self.random = Some(std::fs::File::open("/dev/urandom")?);
+        }
+        let f = self.random.as_mut().unwrap();
         for _ in 0..8 {
             let mut b = [0u8; 8];
             f.read_exact(&mut b)?;
@@ -137,8 +150,25 @@ impl MrTable {
         if new_total > self.max_total_bytes {
             return Err(Error::Exhausted);
         }
-        let mr_id = self.next_mr_id;
-        self.next_mr_id = mr_id.checked_add(1).ok_or(Error::Exhausted)?;
+        let gen_id = self.next_mr_id;
+        self.next_mr_id = gen_id.checked_add(1).ok_or(Error::Exhausted)?;
+        let slot = if let Some(free_idx) = self.fast_free.pop() {
+            Some(free_idx)
+        } else if self.fast_mrs.len() < FAST_MR_CAP - 1 {
+            let idx = self.fast_mrs.len();
+            self.fast_mrs.push(None);
+            Some(idx)
+        } else {
+            None
+        };
+        let mr_id = match slot {
+            Some(idx) => {
+                let id = (gen_id << 12) | (idx as u64);
+                debug_assert_ne!(id, 0);
+                id
+            }
+            None => (gen_id << 12) | 0xFFF,
+        };
         let rkey = if access.has_remote() {
             self.gen_rkey()?
         } else {
@@ -156,12 +186,8 @@ impl MrTable {
             active_ops: 0,
             pending_dereg: false,
         };
-        let idx = mr_id as usize;
-        if idx < FAST_MR_CAP {
-            if idx >= self.fast_mrs.len() {
-                self.fast_mrs.resize_with(idx + 1, || None);
-            }
-            self.fast_mrs[idx] = Some((client, mapped));
+        if let Some(idx) = slot {
+            self.fast_mrs[idx] = Some((client, mr_id, mapped));
         } else {
             self.mrs.insert((client, mr_id), mapped);
         }
@@ -174,6 +200,9 @@ impl MrTable {
         let Some(mr) = self.get_mr_mut(client, mr_id) else {
             return Err(Error::Stale);
         };
+        if mr.pending_dereg {
+            return Err(Error::Stale);
+        }
         if mr.rkey != 0 {
             let old_rkey = mr.rkey;
             mr.rkey = 0;
@@ -192,16 +221,15 @@ impl MrTable {
     }
 
     fn remove_now(&mut self, client: usize, mr_id: u64) {
-        let idx = mr_id as usize;
-        let removed = if idx < self.fast_mrs.len() {
-            if self.fast_mrs[idx]
-                .as_ref()
-                .is_some_and(|(c, _)| *c == client)
-            {
-                self.fast_mrs[idx].take().map(|(_, mr)| mr)
-            } else {
-                None
-            }
+        let removed = if let Some(idx) = Self::fast_slot(mr_id)
+            && self
+                .fast_mrs
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|(c, id, _)| *c == client && *id == mr_id)
+        {
+            self.fast_free.push(idx);
+            self.fast_mrs[idx].take().map(|(_, _, mr)| mr)
         } else {
             self.mrs.remove(&(client, mr_id))
         };
@@ -230,9 +258,11 @@ impl MrTable {
             .keys()
             .filter_map(|&(c, id)| (c == client).then_some(id))
             .collect();
-        for (idx, slot) in self.fast_mrs.iter().enumerate() {
-            if slot.as_ref().is_some_and(|(c, _)| *c == client) {
-                ids.push(idx as u64);
+        for slot in &self.fast_mrs {
+            if let Some((c, id, _)) = slot.as_ref()
+                && *c == client
+            {
+                ids.push(*id);
             }
         }
         for id in ids {
@@ -242,8 +272,9 @@ impl MrTable {
 
     pub fn read_local(&self, client: usize, mr_id: u64, offset: u64, out: &mut [u8]) -> Result<()> {
         let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
-        if !mr.access.contains(AccessFlags::LOCAL_READ)
-            && !mr.access.contains(AccessFlags::LOCAL_WRITE)
+        if mr.pending_dereg
+            || (!mr.access.contains(AccessFlags::LOCAL_READ)
+                && !mr.access.contains(AccessFlags::LOCAL_WRITE))
         {
             return Err(Error::AccessViolation);
         }
@@ -260,8 +291,14 @@ impl MrTable {
         access: AccessFlags,
     ) -> Result<()> {
         let mr = self.get_mr_mut(client, mr_id).ok_or(Error::Stale)?;
+        let allowed = if access == AccessFlags::LOCAL_READ {
+            mr.access.contains(AccessFlags::LOCAL_READ)
+                || mr.access.contains(AccessFlags::LOCAL_WRITE)
+        } else {
+            mr.access.contains(access)
+        };
         if mr.pending_dereg
-            || !mr.access.contains(access)
+            || !allowed
             || offset
                 .checked_add(length)
                 .is_none_or(|end| end > mr.region.len() as u64)
@@ -274,7 +311,7 @@ impl MrTable {
 
     pub fn write_local(&self, client: usize, mr_id: u64, offset: u64, data: &[u8]) -> Result<()> {
         let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
-        if !mr.access.contains(AccessFlags::LOCAL_WRITE) {
+        if mr.pending_dereg || !mr.access.contains(AccessFlags::LOCAL_WRITE) {
             return Err(Error::AccessViolation);
         }
         let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
@@ -299,6 +336,12 @@ impl MrTable {
         }
         let mr = self.get_mr(owner, mr_id).ok_or(Error::AccessViolation)?;
         if !mr.access.contains(AccessFlags::REMOTE_WRITE) {
+            return Err(Error::AccessViolation);
+        }
+        if chunk_offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > total)
+        {
             return Err(Error::AccessViolation);
         }
         let end_total = remote_offset
@@ -370,5 +413,39 @@ impl MrTable {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::mr::SharedRegion;
+
+    #[test]
+    fn mr_table_rejects_duplicate_dereg_and_validates_write_bounds() {
+        let mut table = MrTable::new(1024 * 1024);
+        let region = SharedRegion::allocate(4096).unwrap();
+        let access = AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_WRITE;
+        let (mr_id, rkey) = table.register_region(0, region, access).unwrap();
+        assert!(
+            table
+                .begin_local_transfer(0, mr_id, 0, 16, AccessFlags::LOCAL_READ)
+                .is_ok()
+        );
+        assert!(
+            table
+                .validate_and_write_remote(0, rkey, 0, 8, 4, &[1, 2, 3, 4, 5])
+                .is_err()
+        );
+        assert!(
+            table
+                .validate_and_write_remote(0, rkey, 0, 8, 4, &[1, 2, 3, 4])
+                .is_ok()
+        );
+        // Active op defers deregister; second deregister is rejected cleanly.
+        assert!(!table.deregister(0, mr_id).unwrap());
+        assert!(table.deregister(0, mr_id).is_err());
+        assert_eq!(table.end_operation(0, mr_id), Some(mr_id));
+        assert!(table.resolve_rkey(rkey).is_none());
     }
 }

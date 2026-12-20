@@ -1,19 +1,37 @@
 //! Fast non-cryptographic `FxHash` builder for bounded internal daemon lookup tables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 
 const K: u64 = 0x517c_c1b7_2722_0a95;
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FastBuildHasher;
+#[inline]
+fn process_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x7375_6234_7264_6d61u64))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FastBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: process_seed(),
+        }
+    }
+}
 
 impl BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FastHasher { hash: 0 }
+        FastHasher { hash: self.seed }
     }
 }
 
