@@ -794,7 +794,7 @@ mod tests {
                 "client",
                 "-p",
                 "198.51.100.2",
-                "--rdma-socket",
+                "--socket",
                 "n0.sock",
             ])
             .unwrap()

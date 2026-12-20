@@ -1,14 +1,9 @@
-use super::rma::{self, Job as RmaJob, PendingRmaReply, RMA_MAX_CHUNK, Request as RmaRequest};
-use super::wire::{
-    ADDRESS_BYTES, Address, EAGER_LIMIT, HELLO_BYTES, Header, Kind, Link, MAX_MESSAGE, Transport,
-    Usb, invalid, sdk,
-};
+use super::rma::{self, Job as RmaJob, PendingRmaReply};
+use super::wire::{Address, Header, Link};
 use crate::{
-    AccessFlags, CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
+    CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
     host_memory::HostMemory,
 };
-#[cfg(target_os = "linux")]
-use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
 use std::{
     collections::VecDeque,
     io,
@@ -16,7 +11,6 @@ use std::{
         fd::AsRawFd,
         unix::net::{UnixListener, UnixStream},
     },
-    path::Path,
     time::{Duration, Instant},
 };
 

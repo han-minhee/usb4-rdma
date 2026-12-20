@@ -229,7 +229,7 @@ def run_emulated_matrix(args, scenarios: list[str]) -> dict:
                 "server",
                 "--bind",
                 peer,
-                "--rdma-socket",
+                "--socket",
                 str(socks[1]),
                 "--mr-bytes",
                 str(args.mr_bytes),
@@ -250,7 +250,7 @@ def run_emulated_matrix(args, scenarios: list[str]) -> dict:
                     "client",
                     "--peer",
                     peer,
-                    "--rdma-socket",
+                    "--socket",
                     str(socks[0]),
                     "--mr-bytes",
                     str(args.mr_bytes),
@@ -603,7 +603,7 @@ def run_physical_matrix(args, scenarios: list[str]) -> dict:
             "-o",
             "StrictHostKeyChecking=yes",
             args.node1_ssh,
-            f"{shlex.quote(str(ctl1))} bench server --bind {shlex.quote(peer)} --rdma-socket {shlex.quote(sock1)} --mr-bytes {args.mr_bytes}",
+            f"{shlex.quote(str(ctl1))} bench server --bind {shlex.quote(peer)} --socket {shlex.quote(sock1)} --mr-bytes {args.mr_bytes}",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -616,7 +616,7 @@ def run_physical_matrix(args, scenarios: list[str]) -> dict:
             remote_json = f"/tmp/u4rd-matrix-{name}.json"
             cmd = (
                 f"{shlex.quote(str(ctl0))} bench client --peer {shlex.quote(peer)} "
-                f"--rdma-socket {shlex.quote(sock0)} --mr-bytes {args.mr_bytes} "
+                f"--socket {shlex.quote(sock0)} --mr-bytes {args.mr_bytes} "
                 f"--json {shlex.quote(remote_json)} {' '.join(shlex.quote(x) for x in extra)}"
             )
             ssh_cmd(args.node0_ssh, cmd)

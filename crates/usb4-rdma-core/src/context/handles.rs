@@ -1,7 +1,6 @@
 //! Context, ProtectionDomain, CompletionQueue, and multi-window RDMA progress engine.
 
 use crate::fast_hash::FastMap;
-use crate::ipc::*;
 use crate::{
     ChecksumMode, Error, Result,
     protocol::{CHUNK, EAGER_INLINE_MAX},

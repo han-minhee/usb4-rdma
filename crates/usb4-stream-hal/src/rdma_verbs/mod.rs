@@ -8,19 +8,11 @@
 //! to guarantee zero per-packet heap allocation while staying well below Apple's
 //! early-driver memory-region ceiling.
 
-use crate::{
-    Event, FastPoll, LinkCapabilities, StreamTransport, TransportKind, memory::AlignedRegion,
-};
-use serde::Serialize;
 use std::{
-    ffi::{CStr, c_char, c_int, c_uint, c_void},
-    os::fd::RawFd,
+    ffi::{c_char, c_int, c_uint, c_void},
     sync::Arc,
 };
-use usb4_proto::{
-    Error, Result,
-    protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
-};
+use usb4_proto::{Error, Result};
 use verbs_ffi::*;
 
 /// `#[repr(C)]` FFI matching `<infiniband/verbs.h>` (verified against macOS SDK `librdma.tbd`).

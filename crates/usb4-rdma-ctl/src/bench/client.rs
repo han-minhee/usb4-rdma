@@ -1,5 +1,4 @@
-use anyhow::{Context as _, Result, ensure};
-use clap::{Subcommand, ValueEnum};
+use anyhow::{Result, ensure};
 use proto::{ControlReq, ControlResp, recv_json, send_json};
 use stats::{
     AllReduceResult, BandwidthResult, BenchReport, DuplexTiming, IdleWakeResult, LatencyResult,
@@ -7,15 +6,12 @@ use stats::{
 };
 use std::{
     io::{BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use usb4_rdma_core::{
-    AccessFlags, CompletionQueue, Context, EndpointHandle, Listener, OwnedMr, ProtectionDomain,
-    QueuePair, WcOpcode, WcStatus,
-};
+use usb4_rdma_core::{AccessFlags, EndpointHandle, OwnedMr, WcOpcode, WcStatus};
 
 #[allow(unused_imports)]
 use super::helpers::*;

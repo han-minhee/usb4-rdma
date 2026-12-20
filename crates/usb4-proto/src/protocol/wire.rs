@@ -1,5 +1,4 @@
-use crate::{Error, NodeId, Result};
-use std::sync::Arc;
+use crate::{Error, Result};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian as le,
 };
@@ -91,13 +90,13 @@ pub(super) struct CompactRdmaImmWire {
     pub(super) crc: le::U32,
 }
 
-pub(super) const _: () = assert!(size_of::<WireHeader>() == HEADER);
+const _: () = assert!(size_of::<WireHeader>() == HEADER);
 
-pub(super) const _: () = assert!(size_of::<CompactShortWire>() == COMPACT_SHORT_HEADER);
+const _: () = assert!(size_of::<CompactShortWire>() == COMPACT_SHORT_HEADER);
 
-pub(super) const _: () = assert!(size_of::<CompactRdmaWire>() == COMPACT_RDMA_HEADER);
+const _: () = assert!(size_of::<CompactRdmaWire>() == COMPACT_RDMA_HEADER);
 
-pub(super) const _: () = assert!(size_of::<CompactRdmaImmWire>() == COMPACT_RDMA_IMM_HEADER);
+const _: () = assert!(size_of::<CompactRdmaImmWire>() == COMPACT_RDMA_IMM_HEADER);
 
 #[inline]
 pub(super) fn pack_conn(connection: u64) -> Option<u16> {

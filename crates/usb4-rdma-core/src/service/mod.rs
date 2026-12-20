@@ -4,11 +4,7 @@ use crate::mr_table::MrTable;
 use crate::oob::{OobConfig, OobDest, OobDevice, route_ipv4_packet};
 use crate::{
     Error, Result,
-    protocol::{
-        CHUNK, EAGER_INLINE_MAX, FLAG_EAGER, FLAG_WITH_IMM, FrameHeader, Kind, TRANSPORT_FLAGS,
-    },
-    rdma::AccessFlags,
-    reassembly::mark_window_bitmap,
+    protocol::{CHUNK, FrameHeader, Kind},
 };
 use crate::{Fabric, LinkFailure};
 use std::{
