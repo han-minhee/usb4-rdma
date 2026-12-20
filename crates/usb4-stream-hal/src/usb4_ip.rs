@@ -129,13 +129,16 @@ fn collect_ifaddrs() -> BTreeMap<String, IfAddrsInfo> {
                     // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
                     let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    let mask = if !ifa.ifa_netmask.is_null()
+                    let mask = if !ifa.ifa_netmask.is_null() {
                         // SAFETY: `ifa_netmask` is non-null and holds a `sockaddr`.
-                        && unsafe { (*ifa.ifa_netmask).sa_family } as libc::c_int == libc::AF_INET
-                    {
-                        // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
-                        let m = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
-                        Some(Ipv4Addr::from(u32::from_be(m.sin_addr.s_addr)))
+                        let mfam = unsafe { (*ifa.ifa_netmask).sa_family } as libc::c_int;
+                        if mfam == libc::AF_INET || (cfg!(not(target_os = "linux")) && mfam == 0) {
+                            // SAFETY: IPv4 `ifa_netmask` on Linux/macOS/BSD holds `sockaddr_in` layout.
+                            let m = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
+                            Some(Ipv4Addr::from(u32::from_be(m.sin_addr.s_addr)))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -258,6 +261,9 @@ pub fn split_host_port(spec: &str, default_port: u16) -> Result<(String, u16)> {
         let Some((host, after)) = rest.split_once(']') else {
             return Err(Error::Config(format!("invalid bracketed address: {spec}")));
         };
+        if host.is_empty() {
+            return Err(Error::Config(format!("empty host in: {spec}")));
+        }
         if after.is_empty() {
             return Ok((host.to_string(), default_port));
         }
@@ -272,6 +278,9 @@ pub fn split_host_port(spec: &str, default_port: u16) -> Result<(String, u16)> {
     if trimmed.matches(':').count() == 1
         && let Some((host, port_str)) = trimmed.split_once(':')
     {
+        if host.is_empty() {
+            return Err(Error::Config(format!("empty host in: {spec}")));
+        }
         let port = port_str
             .parse::<u16>()
             .map_err(|_| Error::Config(format!("invalid port in: {spec}")))?;
@@ -435,13 +444,14 @@ fn bind_raw_socket(fd: RawFd, addr: SocketAddr) -> io::Result<()> {
 
 fn connect_with_optional_bind(
     remote: SocketAddr,
-    local_ip: Option<IpAddr>,
+    local_addr: Option<SocketAddr>,
     step_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    if let Some(lip) = local_ip {
+    if let Some(mut laddr) = local_addr {
         let same_family =
-            (lip.is_ipv4() && remote.is_ipv4()) || (lip.is_ipv6() && remote.is_ipv6());
+            (laddr.is_ipv4() && remote.is_ipv4()) || (laddr.is_ipv6() && remote.is_ipv6());
         if same_family {
+            laddr.set_port(0);
             let domain = if remote.is_ipv4() {
                 libc::AF_INET
             } else {
@@ -456,7 +466,7 @@ fn connect_with_optional_bind(
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             // SAFETY: `fd` is live; set `FD_CLOEXEC`.
             let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-            bind_raw_socket(fd.as_raw_fd(), SocketAddr::new(lip, 0))?;
+            bind_raw_socket(fd.as_raw_fd(), laddr)?;
             let stream = TcpStream::from(fd);
             connect_raw_with_timeout(&stream, remote, step_timeout)?;
             return Ok(stream);
@@ -513,17 +523,24 @@ fn connect_raw_with_timeout(
         return Ok(());
     }
     let err = io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::EINPROGRESS) {
+    if !matches!(err.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) {
         return Err(err);
     }
+    let deadline = Instant::now() + timeout;
     let mut pfd = [libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLOUT,
         revents: 0,
     }];
-    let ready = crate::os::wait_fds(&mut pfd, timeout)?;
-    if ready <= 0 {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+        }
+        let ready = crate::os::wait_fds(&mut pfd, rem)?;
+        if ready > 0 {
+            break;
+        }
     }
     let mut so_err: libc::c_int = 0;
     let mut len = std::mem::size_of_val(&so_err) as libc::socklen_t;
@@ -589,6 +606,7 @@ pub fn connect_tcp_peer(
                     configure_tcp_socket(&stream)?;
                     return Ok(stream);
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         return Err(Error::Timeout);
@@ -602,10 +620,10 @@ pub fn connect_tcp_peer(
         let peer = peer_addr
             .ok_or_else(|| Error::Config("USB4-IP connector requires a peer address".into()))?;
         let peers = resolve_socket_addrs(peer, DEFAULT_TCP_PORT)?;
-        let local_ip = local_bind
+        let local_addr = local_bind
             .and_then(|s| resolve_socket_addrs(s, DEFAULT_TCP_PORT).ok())
-            .and_then(|v| v.first().map(SocketAddr::ip))
-            .filter(|ip| !ip.is_unspecified());
+            .and_then(|v| v.into_iter().next())
+            .filter(|addr| !addr.ip().is_unspecified());
         loop {
             for &remote in &peers {
                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -614,7 +632,7 @@ pub fn connect_tcp_peer(
                 }
                 match connect_with_optional_bind(
                     remote,
-                    local_ip,
+                    local_addr,
                     rem.min(Duration::from_millis(250)),
                 ) {
                     Ok(stream) => {
@@ -678,10 +696,7 @@ pub fn open_link(
     caps.zero_copy_dma = false;
     let io = TcpStreamIo::new(stream)?;
     let fd = io.as_raw_fd();
-    Ok(StreamLink::new(Box::new(io), caps)
-        .with_raw_fd(fd)
-        .with_tx_capacity(64)
-        .with_receive_capacity(rx_cap))
+    Ok(StreamLink::with_capacities(Box::new(io), caps, 64, rx_cap).with_raw_fd(fd))
 }
 
 fn encode_beacon(epoch: u64, node: NodeId, tcp_port: u16) -> [u8; BEACON_BYTES] {
@@ -782,30 +797,32 @@ pub fn discover_peer_beacon(
 
     let pkt = encode_beacon(epoch, local_node, local_tcp_port);
     let deadline = Instant::now() + timeout;
-    let mut last_send = Instant::now() - Duration::from_secs(1);
+    let mut last_send: Option<Instant> = None;
     let mut buf = [0u8; 64];
     loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(Error::Timeout);
         }
-        if now.duration_since(last_send) >= Duration::from_millis(100) {
+        if last_send.is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(100)) {
             for &dst in &targets {
                 let _ = sock.send_to(&pkt, dst);
             }
-            last_send = now;
+            last_send = Some(now);
         }
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if let Some((pe, pn, pport)) = decode_beacon(&buf[..n])
                     && pe == epoch
                     && pn != local_node
+                    && pport != 0
                 {
                     // Send one immediate response beacon so the peer also sees us right away.
                     let _ = sock.send_to(&pkt, SocketAddr::new(src.ip(), discovery_port));
                     return Ok((src.ip(), pport));
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
             }

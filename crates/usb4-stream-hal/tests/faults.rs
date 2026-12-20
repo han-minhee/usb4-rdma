@@ -8,13 +8,15 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "u4rd-fixture-{}-{}",
+            "u4rd-fixture-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&p).unwrap();
         Self(p)

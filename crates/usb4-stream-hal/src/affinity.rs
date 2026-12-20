@@ -11,10 +11,13 @@ pub fn parse_cpu_list(raw: &str) -> Vec<usize> {
         if let Some((a, b)) = part.split_once('-') {
             if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>())
                 && start <= end
+                && end < 65_536
             {
                 out.extend(start..=end);
             }
-        } else if let Ok(cpu) = part.parse::<usize>() {
+        } else if let Ok(cpu) = part.parse::<usize>()
+            && cpu < 65_536
+        {
             out.push(cpu);
         }
     }

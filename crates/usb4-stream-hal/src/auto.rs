@@ -90,6 +90,11 @@ pub fn parse_endpoint(raw: &str) -> Result<EndpointSpec> {
         .strip_prefix("usb4-ip://")
         .or_else(|| s.strip_prefix("tcp://"))
     {
+        if rest.contains('?') {
+            return Err(Error::Config(format!(
+                "query parameters are not supported for usb4-ip/tcp endpoint: {raw}"
+            )));
+        }
         let (addr, _) = split_addr_and_dev(rest)?;
         return Ok(EndpointSpec::Usb4Ip { addr });
     }
@@ -243,9 +248,18 @@ pub fn negotiate_over_tcp(
         },
     };
 
+    let deadline = std::time::Instant::now() + timeout;
+    let remaining = || -> Result<Duration> {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        Ok(rem)
+    };
+
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(remaining()?))?;
+    stream.set_write_timeout(Some(remaining()?))?;
     stream.set_nodelay(true)?;
 
     let out_bytes = local_neg.encode();
@@ -253,6 +267,7 @@ pub fn negotiate_over_tcp(
     stream.flush()?;
 
     let mut in_bytes = [0u8; NEG_BYTES];
+    stream.set_read_timeout(Some(remaining()?))?;
     stream.read_exact(&mut in_bytes)?;
     let peer_neg = LinkNegotiation::decode(&in_bytes)?;
 
@@ -267,10 +282,15 @@ pub fn negotiate_over_tcp(
         } else {
             COMMIT_FB
         };
+        stream.set_write_timeout(Some(remaining()?))?;
         stream.write_all(&commit_out)?;
         stream.flush()?;
         let mut commit_in = [0u8; 4];
+        stream.set_read_timeout(Some(remaining()?))?;
         stream.read_exact(&mut commit_in)?;
+        if commit_in != COMMIT_OK && commit_in != COMMIT_FB {
+            return Err(Error::Protocol("invalid RDMA negotiation commit token"));
+        }
         if let Ok(link) = local_rdma
             && commit_in == COMMIT_OK
         {
@@ -282,12 +302,17 @@ pub fn negotiate_over_tcp(
                 "RDMA QP transition failed on local or remote peer".into(),
             ));
         }
-    } else if mode == NegotiateMode::RdmaOnly {
-        return Err(Error::Config(
-            "peer does not support compatible RDMA verbs transport".into(),
-        ));
+    } else {
+        drop(pending);
+        if mode == NegotiateMode::RdmaOnly {
+            return Err(Error::Config(
+                "peer does not support compatible RDMA verbs transport".into(),
+            ));
+        }
     }
 
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
     Ok(Box::new(usb4_ip::open_link(stream, caps, rx_cap)?))
 }
 

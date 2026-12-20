@@ -111,11 +111,22 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
                 .map(|s| s.trim().to_string())
         };
         if read("key").as_deref() == Some("stream") {
-            let parent = p.canonicalize()?.parent().map(Path::to_path_buf);
+            let Ok(canonical) = p.canonicalize() else {
+                continue;
+            };
+            let parent = canonical.parent().map(Path::to_path_buf);
             let uuid = parent
                 .as_ref()
                 .and_then(|x| fs::read_to_string(x.join("unique_id")).ok())
                 .map(|s| s.trim().into());
+            let controller = canonical
+                .ancestors()
+                .find(|a| {
+                    a.file_name()
+                        .is_some_and(|s| s.to_string_lossy().starts_with("domain"))
+                })
+                .and_then(Path::parent)
+                .map(|p| p.display().to_string());
             out.push(Service {
                 name: p.file_name().unwrap().to_string_lossy().into(),
                 protocol: "stream".into(),
@@ -128,15 +139,7 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
                     .and_then(|p| fs::read_to_string(p.join("rx_speed")).ok())
                     .map(|s| s.trim().into()),
                 peer_uuid: uuid,
-                controller: p.canonicalize().ok().and_then(|p| {
-                    p.ancestors()
-                        .find(|a| {
-                            a.file_name()
-                                .is_some_and(|s| s.to_string_lossy().starts_with("domain"))
-                        })
-                        .and_then(Path::parent)
-                        .map(|p| p.display().to_string())
-                }),
+                controller,
             });
         }
     }
@@ -147,14 +150,19 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
 pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
     let services = discover(sysfs)?;
     let mut streams = Vec::new();
-    if configfs.exists() {
-        for group in fs::read_dir(configfs)? {
-            let g = group?.path();
+    if configfs.exists()
+        && let Ok(groups) = fs::read_dir(configfs)
+    {
+        for group in groups.flatten() {
+            let g = group.path();
             if !g.is_dir() {
                 continue;
             }
-            for e in fs::read_dir(g)? {
-                let p = e?.path();
+            let Ok(entries) = fs::read_dir(g) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
                 if p.join("index").is_file() {
                     let index = fs::read_to_string(p.join("index"))
                         .ok()
@@ -228,13 +236,22 @@ fn component(s: &str) -> bool {
     matches!(c.next(), Some(Component::Normal(_))) && c.next().is_none() && !s.is_empty()
 }
 
+fn safe_ascii_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl Provision {
     pub fn validate(&self) -> Result<()> {
         if !component(&self.service)
             || !component(&self.name)
+            || !safe_ascii_token(&self.service)
+            || !safe_ascii_token(&self.name)
+            || self.name.len() > 8
             || !self.service.contains('.')
-            || !(self.in_hopid == -1 || self.in_hopid >= 8)
-            || !(self.out_hopid == -1 || self.out_hopid >= 8)
+            || !(self.in_hopid == -1 || (8..=2047).contains(&self.in_hopid))
+            || !(self.out_hopid == -1 || (8..=2047).contains(&self.out_hopid))
             || !(32..=4096).contains(&self.ring_size)
             || self.throttling_ns > 16_776_960
         {
@@ -463,5 +480,30 @@ mod tests {
             .is_ok()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provision_validate_rejects_unsafe_names_and_hopids() {
+        let base = Provision {
+            service: "0-1.0".into(),
+            name: "u4rd".into(),
+            in_hopid: -1,
+            out_hopid: 8,
+            ring_size: 256,
+            throttling_ns: 0,
+        };
+        assert!(base.validate().is_ok());
+        let mut long_name = base.clone();
+        long_name.name = "toolongname".into();
+        assert!(long_name.validate().is_err());
+        let mut bad_char = base.clone();
+        bad_char.name = "bad$1".into();
+        assert!(bad_char.validate().is_err());
+        let mut bad_hop = base.clone();
+        bad_hop.in_hopid = 7;
+        assert!(bad_hop.validate().is_err());
+        let mut high_hop = base;
+        high_hop.out_hopid = 2048;
+        assert!(high_hop.validate().is_err());
     }
 }

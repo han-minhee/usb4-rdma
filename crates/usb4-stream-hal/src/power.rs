@@ -25,7 +25,7 @@ impl CpuDmaLatencyGuard {
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open("/dev/cpu_dma_latency")?;
-        file.write_all(&clamped.to_le_bytes())?;
+        file.write_all(&clamped.to_ne_bytes())?;
         file.flush()?;
         Ok(Self {
             _file: file,
