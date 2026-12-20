@@ -23,7 +23,6 @@ const TX_CAP: usize = 16;
 struct RegisteredBuffer {
     pointer: NonNull<u8>,
     size: usize,
-    _allocation: std::cell::UnsafeCell<Box<[u8]>>,
 }
 
 // SAFETY: the allocation may move between threads with its single reactor owner.
@@ -33,13 +32,9 @@ unsafe impl Sync for RegisteredBuffer {}
 
 impl RegisteredBuffer {
     fn new(size: usize) -> Arc<Self> {
-        let mut allocation = vec![0; size].into_boxed_slice();
-        let pointer = NonNull::new(allocation.as_mut_ptr()).expect("non-null allocation");
-        Arc::new(Self {
-            pointer,
-            size,
-            _allocation: std::cell::UnsafeCell::new(allocation),
-        })
+        let raw = Box::into_raw(vec![0u8; size].into_boxed_slice()).cast::<u8>();
+        let pointer = NonNull::new(raw).expect("non-null allocation");
+        Arc::new(Self { pointer, size })
     }
 
     unsafe fn bytes(&self) -> &[u8] {
@@ -57,9 +52,20 @@ impl RegisteredBuffer {
     }
 }
 
+impl Drop for RegisteredBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.pointer` and `self.size` come from `Box::into_raw(Box<[u8]>)` in `new`.
+        unsafe {
+            let slice = std::ptr::slice_from_raw_parts_mut(self.pointer.as_ptr(), self.size);
+            drop(Box::from_raw(slice));
+        }
+    }
+}
+
 pub struct UringLink {
     pool: PacketPool,
     ring: Option<IoUring>,
+    rings_enabled: bool,
     file: File,
     registered_fd: bool,
     tx: Option<Arc<RegisteredBuffer>>,
@@ -69,6 +75,7 @@ pub struct UringLink {
     tx_pos: usize,
     framer: Framer,
     active: [bool; 4],
+    cancel_sent: [bool; 4],
     leases: [Option<Arc<RegisteredBuffer>>; 2],
     wait: [bool; 2],
     next: u64,
@@ -77,6 +84,8 @@ pub struct UringLink {
     completed: VecDeque<(u64, usize)>,
     closing: bool,
     closed: bool,
+    closed_emitted: bool,
+    shutdown_attempted: bool,
 }
 
 impl UringLink {
@@ -106,23 +115,80 @@ impl UringLink {
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let ring = if sqpoll {
+        let (ring, rings_enabled) = if sqpoll {
             let mut builder = IoUring::builder();
             builder.setup_sqpoll(2000);
-            builder.build(64)?
+            (builder.build(64)?, true)
         } else {
+            // Create SINGLE_ISSUER | DEFER_TASKRUN rings disabled so UringLink remains Send
+            // and binds to its reactor thread lazily on first use.
             let mut single = IoUring::builder();
             single
                 .setup_single_issuer()
                 .setup_defer_taskrun()
-                .setup_taskrun_flag();
+                .setup_taskrun_flag()
+                .setup_r_disabled();
             match single.build(64) {
-                Ok(ring) => ring,
-                Err(_) => IoUring::builder().build(64)?,
+                Ok(ring) => (ring, false),
+                Err(_) => (IoUring::builder().build(64)?, true),
             }
         };
         let tx = RegisteredBuffer::new(MAX_FRAME * TX_CAP);
         let rx = RegisteredBuffer::new(MAX_FRAME * 8);
+        let registered_fd = if rings_enabled {
+            let iov = [
+                libc::iovec {
+                    iov_base: tx.pointer.as_ptr().cast(),
+                    iov_len: tx.size,
+                },
+                libc::iovec {
+                    iov_base: rx.pointer.as_ptr().cast(),
+                    iov_len: rx.size,
+                },
+            ];
+            // SAFETY: boxed allocations are stable and retained until every I/O is
+            // canceled/drained; quarantine in Drop preserves them on shutdown failure.
+            unsafe { ring.submitter().register_buffers(&iov) }?;
+            ring.submitter().register_files(&[file.as_raw_fd()]).is_ok()
+        } else {
+            false
+        };
+        caps.fixed_buffers = true;
+        caps.sqpoll = sqpoll;
+        Ok(Self {
+            pool: PacketPool::new(64),
+            ring: Some(ring),
+            rings_enabled,
+            file,
+            registered_fd,
+            tx: Some(tx),
+            rx: Some(rx),
+            caps,
+            tx_len: 0,
+            tx_pos: 0,
+            framer: Framer::default(),
+            active: [false; 4],
+            cancel_sent: [false; 4],
+            leases: [None, None],
+            wait: [false; 2],
+            next: 1,
+            head_written: 0,
+            pending: VecDeque::with_capacity(TX_CAP),
+            completed: VecDeque::with_capacity(TX_CAP),
+            closing: false,
+            closed: false,
+            closed_emitted: false,
+            shutdown_attempted: false,
+        })
+    }
+
+    fn ensure_enabled(&mut self) -> Result<()> {
+        if self.rings_enabled {
+            return Ok(());
+        }
+        let ring = self.ring.as_ref().ok_or(Error::Disconnected)?;
+        let tx = self.tx.as_ref().ok_or(Error::Disconnected)?;
+        let rx = self.rx.as_ref().ok_or(Error::Disconnected)?;
         let iov = [
             libc::iovec {
                 iov_base: tx.pointer.as_ptr().cast(),
@@ -133,33 +199,25 @@ impl UringLink {
                 iov_len: rx.size,
             },
         ];
-        // SAFETY: boxed allocations are stable and retained until every I/O is
-        // canceled/drained; quarantine in Drop preserves them on shutdown failure.
+        // SAFETY: allocations remain live and pinned until unregistered or quarantined in Drop.
         unsafe { ring.submitter().register_buffers(&iov) }?;
-        let registered_fd = ring.submitter().register_files(&[file.as_raw_fd()]).is_ok();
-        caps.fixed_buffers = true;
-        caps.sqpoll = sqpoll;
-        Ok(Self {
-            pool: PacketPool::new(64),
-            ring: Some(ring),
-            file,
-            registered_fd,
-            tx: Some(tx),
-            rx: Some(rx),
-            caps,
-            tx_len: 0,
-            tx_pos: 0,
-            framer: Framer::default(),
-            active: [false; 4],
-            leases: [None, None],
-            wait: [false; 2],
-            next: 1,
-            head_written: 0,
-            pending: VecDeque::with_capacity(TX_CAP),
-            completed: VecDeque::with_capacity(TX_CAP),
-            closing: false,
-            closed: false,
-        })
+        self.registered_fd = ring
+            .submitter()
+            .register_files(&[self.file.as_raw_fd()])
+            .is_ok();
+        ring.submitter().register_enable_rings()?;
+        self.rings_enabled = true;
+        Ok(())
+    }
+
+    fn submit_retry(ring: &IoUring) -> Result<()> {
+        loop {
+            match ring.submit() {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn has_tx_space(&mut self, needed: usize) -> bool {
@@ -277,7 +335,7 @@ impl UringLink {
             }
         }
         if pushed {
-            self.ring.as_ref().unwrap().submit()?;
+            Self::submit_retry(self.ring.as_ref().unwrap())?;
         }
         Ok(())
     }
@@ -288,7 +346,7 @@ impl UringLink {
         {
             let ring = self.ring.as_mut().ok_or(Error::Disconnected)?;
             if ring.submission().taskrun() {
-                ring.submit()?;
+                Self::submit_retry(ring)?;
             }
             for c in ring.completion() {
                 completions[n] = (c.user_data(), c.result());
@@ -308,6 +366,9 @@ impl UringLink {
                 self.leases[id as usize - 1].take();
             }
             if result == -libc::ECANCELED && self.closing {
+                continue;
+            }
+            if result == -libc::EINTR {
                 continue;
             }
             if result < 0 {
@@ -355,7 +416,22 @@ impl UringLink {
                 }
                 3 | 4 => {
                     self.wait[id as usize - 3] = false;
-                    if result & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) as i32 != 0 {
+                    let fatal = result & (libc::POLLERR | libc::POLLNVAL) as i32 != 0;
+                    let hup = if result & libc::POLLHUP as i32 != 0 {
+                        if result & libc::POLLIN as i32 == 0 {
+                            true
+                        } else {
+                            let mut avail: libc::c_int = 0;
+                            // SAFETY: self.file is a live owned fd and avail is a valid initialized c_int out-pointer.
+                            let rc = unsafe {
+                                libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD, &mut avail)
+                            };
+                            !(rc == 0 && avail > 0)
+                        }
+                    } else {
+                        false
+                    };
+                    if fatal || hup {
                         first_error.get_or_insert_with(|| {
                             std::io::Error::from_raw_os_error(libc::EPIPE).into()
                         });
@@ -377,6 +453,10 @@ impl StreamTransport for UringLink {
         Some(self.file.as_raw_fd())
     }
 
+    fn has_pending_tx(&self) -> bool {
+        self.tx_pos < self.tx_len || self.active[1] || self.active[3]
+    }
+
     fn can_submit_direct(&self) -> bool {
         !self.closing && !self.closed && self.pending.len() + self.completed.len() < TX_CAP
     }
@@ -390,6 +470,10 @@ impl StreamTransport for UringLink {
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
         if self.closing || self.closed {
             return Err(Error::Disconnected);
+        }
+        p.header.validate()?;
+        if p.header.length as usize != p.data().len() {
+            return Err(Error::Protocol("payload length changed"));
         }
         let needed = p.header.wire_len();
         if (p.header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed)
@@ -414,6 +498,7 @@ impl StreamTransport for UringLink {
         if self.closing || self.closed {
             return Err(Error::Disconnected);
         }
+        header.validate()?;
         let needed = header.wire_len();
         if (header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed) {
             return Ok(None);
@@ -443,7 +528,13 @@ impl StreamTransport for UringLink {
         &mut self,
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
     ) -> Result<FastPoll> {
+        self.ensure_enabled()?;
         self.drain()?;
+        if self.completed.len() >= TX_CAP
+            && let Some((id, bytes)) = self.completed.pop_front()
+        {
+            return Ok(FastPoll::Event(Event::Sent(id, bytes)));
+        }
         let frame = if self.active[0] {
             None
         } else {
@@ -467,6 +558,10 @@ impl StreamTransport for UringLink {
             if !self.framer.is_empty() {
                 return Err(Error::Protocol("EOF inside stream frame"));
             }
+            if self.closed_emitted {
+                return Ok(FastPoll::None);
+            }
+            self.closed_emitted = true;
             return Ok(FastPoll::Event(Event::Closed));
         }
         self.schedule()?;
@@ -477,6 +572,7 @@ impl StreamTransport for UringLink {
         if self.closing || self.closed {
             return Ok(());
         }
+        self.ensure_enabled()?;
         if self.tx_pos < self.tx_len && !self.active[1] && !self.active[3] && !self.wait[1] {
             let ptr = self.tx.as_ref().unwrap().pointer.as_ptr();
             // SAFETY: valid initialized TX range is retained until write completion.
@@ -494,7 +590,7 @@ impl StreamTransport for UringLink {
                     .user_data(2)
             };
             self.push(entry, 1)?;
-            self.ring.as_ref().unwrap().submit()?;
+            Self::submit_retry(self.ring.as_ref().unwrap())?;
         }
         Ok(())
     }
@@ -503,19 +599,27 @@ impl StreamTransport for UringLink {
         if self.ring.is_none() {
             return Ok(());
         }
-        if !self.closing {
-            self.closing = true;
-            for index in 0..4 {
-                if self.active[index] {
-                    let entry = opcode::AsyncCancel::new(index as u64 + 1)
-                        .build()
-                        .user_data(16 + index as u64);
-                    let ring = self.ring.as_mut().unwrap();
-                    // SAFETY: cancellation targets opaque user-data IDs of our own active entries.
-                    unsafe { ring.submission().push(&entry) }.map_err(|_| Error::Exhausted)?;
-                }
+        if !self.rings_enabled {
+            self.ring.take();
+            return Ok(());
+        }
+        self.shutdown_attempted = true;
+        self.closing = true;
+        let mut pushed_cancel = false;
+        for index in 0..4 {
+            if self.active[index] && !self.cancel_sent[index] {
+                let entry = opcode::AsyncCancel::new(index as u64 + 1)
+                    .build()
+                    .user_data(16 + index as u64);
+                let ring = self.ring.as_mut().unwrap();
+                // SAFETY: cancellation targets opaque user-data IDs of our own active entries.
+                unsafe { ring.submission().push(&entry) }.map_err(|_| Error::Exhausted)?;
+                self.cancel_sent[index] = true;
+                pushed_cancel = true;
             }
-            self.ring.as_ref().unwrap().submit()?;
+        }
+        if pushed_cancel {
+            Self::submit_retry(self.ring.as_ref().unwrap())?;
         }
         let start = Instant::now();
         let mut terminal = None;
@@ -543,7 +647,10 @@ impl StreamTransport for UringLink {
 
 impl Drop for UringLink {
     fn drop(&mut self) {
-        if self.shutdown().is_err() && self.ring.is_some() {
+        if !self.shutdown_attempted && self.ring.is_some() {
+            let _ = self.shutdown();
+        }
+        if self.ring.is_some() {
             // Kernel ownership is uncertain. Bounded per-link quarantine prevents
             // allocator reuse while outstanding operations may still access pages.
             if let Some(b) = self.tx.take() {

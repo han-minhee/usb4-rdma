@@ -8,6 +8,7 @@ use usb4_proto::{Error, Result};
 pub struct AlignedRegion {
     ptr: NonNull<u8>,
     layout: Layout,
+    length: usize,
 }
 
 impl AlignedRegion {
@@ -20,16 +21,38 @@ impl AlignedRegion {
         if page <= 0 {
             return Err(Error::Protocol("page size"));
         }
-        let layout =
-            Layout::from_size_align(length, page as usize).map_err(|_| Error::Exhausted)?;
-        // SAFETY: layout is nonzero and validated; ownership is retained until Drop.
+        let page = page as usize;
+        let rem = length % page;
+        let alloc_len = if rem == 0 {
+            length
+        } else {
+            length.checked_add(page - rem).ok_or(Error::Exhausted)?
+        };
+        let layout = Layout::from_size_align(alloc_len, page).map_err(|_| Error::Exhausted)?;
+        // SAFETY: layout is nonzero and page-rounded; ownership is retained until Drop.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(Error::Exhausted)?;
-        Ok(Self { ptr, layout })
+        Ok(Self {
+            ptr,
+            layout,
+            length,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub fn alloc_len(&self) -> usize {
+        self.layout.size()
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: allocation is initialized, uniquely borrowed, and lives with self.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.length) }
     }
 }
 
@@ -69,5 +92,17 @@ mod tests {
     fn unaligned_ranges() {
         assert!(contains(4096, 100, 4097, 3));
         assert!(!contains(4096, 100, usize::MAX, 2));
+    }
+
+    #[test]
+    fn aligned_region_rounds_allocation_to_page_size() {
+        let r = AlignedRegion::new(100).unwrap();
+        assert_eq!(r.len(), 100);
+        assert!(!r.is_empty());
+        assert!(r.alloc_len() >= r.len());
+        // SAFETY: querying platform page size via sysconf.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert_eq!(r.alloc_len() % page, 0);
+        assert!(AlignedRegion::new(0).is_err());
     }
 }

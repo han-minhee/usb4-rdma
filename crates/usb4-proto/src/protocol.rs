@@ -189,18 +189,15 @@ impl FrameHeader {
         if self.hops == 0 || self.hops > 64 {
             return Err(Error::Protocol("hop limit"));
         }
+        if (self.flags & FLAG_DIRECT) != 0 && (self.flags & (FLAG_PATH_MASK | FLAG_VC_MASK)) != 0 {
+            return Err(Error::Protocol("invalid direct routing flags"));
+        }
+        if self.virtual_channel() >= MAX_VCS {
+            return Err(Error::Protocol("invalid virtual channel"));
+        }
         if self.kind == Kind::Credit {
             let credit_vc = (self.flags & !TRANSPORT_FLAGS) as usize;
             if credit_vc >= MAX_VCS {
-                return Err(Error::Protocol("invalid virtual channel"));
-            }
-        } else {
-            if (self.flags & FLAG_DIRECT) != 0
-                && (self.flags & (FLAG_PATH_MASK | FLAG_VC_MASK)) != 0
-            {
-                return Err(Error::Protocol("invalid direct routing flags"));
-            }
-            if self.virtual_channel() >= MAX_VCS {
                 return Err(Error::Protocol("invalid virtual channel"));
             }
         }
@@ -242,15 +239,7 @@ impl FrameHeader {
 
     /// Encoded wire header length (`32`, `48`, `56`, or `104` bytes).
     pub fn wire_header_len(&self) -> usize {
-        if can_encode_compact_short(self) {
-            COMPACT_SHORT_HEADER
-        } else if can_encode_compact_rdma(self) {
-            COMPACT_RDMA_HEADER
-        } else if can_encode_compact_rdma_imm(self) {
-            COMPACT_RDMA_IMM_HEADER
-        } else {
-            HEADER
-        }
+        classify_wire_format(self).header_len()
     }
 
     /// Total encoded wire frame length (`wire_header_len() + length`).
@@ -283,7 +272,15 @@ pub struct PacketPool {
 impl PacketPool {
     pub fn new(capacity: usize) -> Self {
         Self {
-            pages: (0..capacity).map(|_| Arc::new([0; CHUNK])).collect(),
+            pages: (0..capacity)
+                .map(|_| {
+                    let boxed: Box<[u8; CHUNK]> = vec![0u8; CHUNK]
+                        .into_boxed_slice()
+                        .try_into()
+                        .expect("CHUNK-sized slice");
+                    Arc::from(boxed)
+                })
+                .collect(),
             cursor: 0,
         }
     }
@@ -378,12 +375,13 @@ impl Packet {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<usize> {
         header.validate()?;
-        let hdr_len = header.wire_header_len();
+        let fmt = classify_wire_format(header);
+        let hdr_len = fmt.header_len();
         let n = hdr_len + header.length as usize;
         if out.len() < n {
             return Err(Error::Protocol("output capacity"));
         }
-        let crc_offset = write_header(header, out);
+        let crc_offset = write_header_with_format(header, fmt, out);
         fill(&mut out[hdr_len..n])?;
         let crc_len = if (header.flags & FLAG_HEADER_CRC) != 0 {
             hdr_len
@@ -398,12 +396,13 @@ impl Packet {
     /// Encode header and write CRC32 in place over a caller-filled frame `frame[..hdr_len + header.length]`.
     pub fn encode_header_and_crc(frame: &mut [u8], header: &FrameHeader) -> Result<usize> {
         header.validate()?;
-        let hdr_len = header.wire_header_len();
+        let fmt = classify_wire_format(header);
+        let hdr_len = fmt.header_len();
         let n = hdr_len + header.length as usize;
         if frame.len() < n {
             return Err(Error::Protocol("output capacity"));
         }
-        let crc_offset = write_header(header, frame);
+        let crc_offset = write_header_with_format(header, fmt, frame);
         let crc_len = if (header.flags & FLAG_HEADER_CRC) != 0 {
             hdr_len
         } else {
@@ -422,7 +421,8 @@ impl Packet {
         header: &FrameHeader,
     ) -> Result<(usize, usize)> {
         header.validate()?;
-        let hdr_len = header.wire_header_len();
+        let fmt = classify_wire_format(header);
+        let hdr_len = fmt.header_len();
         let payload_len = header.length as usize;
         let end = payload_offset
             .checked_add(payload_len)
@@ -431,7 +431,7 @@ impl Packet {
             return Err(Error::Protocol("output capacity"));
         }
         let start = payload_offset - hdr_len;
-        let crc_offset = write_header(header, &mut frame[start..payload_offset]);
+        let crc_offset = write_header_with_format(header, fmt, &mut frame[start..payload_offset]);
         let wire_len = hdr_len + payload_len;
         let crc_len = if (header.flags & FLAG_HEADER_CRC) != 0 {
             hdr_len
@@ -674,86 +674,6 @@ fn unpack_transport_flags(flags_c: u8) -> u32 {
     out
 }
 
-fn can_encode_compact_short(h: &FrameHeader) -> bool {
-    if compact_common_ok(h).is_none() || h.rkey != 0 {
-        return false;
-    }
-    match h.kind {
-        Kind::Credit => {
-            (h.flags & !(COMPACT_TRANSPORT_FLAGS | 1)) == 0
-                && h.length == 0
-                && h.tag_or_imm == 0
-                && h.offset == 0
-                && h.total == 0
-                && h.remote_offset == 0
-                && h.aux <= u32::MAX as u64
-        }
-        Kind::RdmaWriteAck => {
-            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
-                && h.length == 0
-                && h.tag_or_imm == 0
-                && h.offset == 0
-                && h.total == 0
-                && h.remote_offset == 0
-                && h.aux <= u32::MAX as u64
-        }
-        Kind::Ack | Kind::Grant => {
-            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
-                && h.length == 0
-                && h.tag_or_imm == 0
-                && h.offset <= u32::MAX as u64
-                && h.total == 0
-                && h.remote_offset == 0
-                && h.aux <= u32::MAX as u64
-        }
-        Kind::Data => {
-            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
-                && h.tag_or_imm == 0
-                && h.offset <= u32::MAX as u64
-                && h.total <= u32::MAX as u64
-                && h.remote_offset == 0
-                && h.aux == 0
-        }
-        Kind::Rts => {
-            (h.flags & FLAG_EAGER) != 0
-                && (h.flags & !(COMPACT_TRANSPORT_FLAGS | FLAG_EAGER)) == 0
-                && h.offset == 0
-                && h.total == u64::from(h.length)
-                && h.aux == COMPACT_RTS_AUX
-                && h.tag_or_imm <= u32::MAX as u64
-                && h.remote_offset <= u32::MAX as u64
-        }
-        _ => false,
-    }
-}
-
-fn can_encode_compact_rdma(h: &FrameHeader) -> bool {
-    if compact_common_ok(h).is_none() {
-        return false;
-    }
-    matches!(
-        h.kind,
-        Kind::RdmaWrite | Kind::RdmaReadReq | Kind::RdmaReadResp
-    ) && (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
-        && h.tag_or_imm == 0
-        && h.offset <= u32::MAX as u64
-        && h.total <= u32::MAX as u64
-        && (h.aux == 0 || h.aux == h.total)
-}
-
-fn can_encode_compact_rdma_imm(h: &FrameHeader) -> bool {
-    if compact_common_ok(h).is_none() {
-        return false;
-    }
-    h.kind == Kind::RdmaWrite
-        && (h.flags & FLAG_WITH_IMM) != 0
-        && (h.flags & !(COMPACT_TRANSPORT_FLAGS | FLAG_WITH_IMM)) == 0
-        && h.offset <= u32::MAX as u64
-        && h.total <= u32::MAX as u64
-        && h.remote_offset <= u32::MAX as u64
-        && h.aux <= u32::MAX as u64
-}
-
 pub fn decode_header(bytes: &[u8]) -> Result<FrameHeader> {
     decode_header_with_len(bytes).map(|(h, _, _)| h)
 }
@@ -810,7 +730,7 @@ pub(crate) fn decode_header_with_len(bytes: &[u8]) -> Result<(FrameHeader, usize
             let f2 = u64::from(wire.f2.get());
             let (tag_or_imm, offset, total, remote_offset, aux) = match kind {
                 Kind::Credit => {
-                    if (wire.flags_c & COMPACT_FLAG_EAGER) != 0 || f1 != 0 {
+                    if (wire.flags_c & COMPACT_FLAG_EAGER) != 0 || f1 != 0 || req_client != 0 {
                         return Err(Error::Protocol("compact credit"));
                     }
                     if (wire.flags_c & COMPACT_FLAG_CREDIT_CLASS1) != 0 {
@@ -959,121 +879,243 @@ pub(crate) fn decode_header_with_len(bytes: &[u8]) -> Result<(FrameHeader, usize
     }
 }
 
-fn write_header(h: &FrameHeader, out: &mut [u8]) -> usize {
-    if can_encode_compact_short(h) {
-        let (epoch, conn_packed, len_and_client, req_low) =
-            compact_common_ok(h).expect("checked by can_encode_compact_short");
-        let mut flags_c = pack_transport_flags(h.flags);
-        let (f1, f2) = match h.kind {
-            Kind::Credit => {
-                if (h.flags & 1) != 0 {
-                    flags_c |= COMPACT_FLAG_CREDIT_CLASS1;
-                }
-                (0u32, h.aux as u32)
-            }
-            Kind::RdmaWriteAck => (0u32, h.aux as u32),
-            Kind::Ack | Kind::Grant => (h.offset as u32, h.aux as u32),
-            Kind::Data => (h.offset as u32, h.total as u32),
-            Kind::Rts => {
-                flags_c |= COMPACT_FLAG_EAGER;
-                (h.tag_or_imm as u32, h.remote_offset as u32)
-            }
-            _ => unreachable!(),
-        };
-        let wire = CompactShortWire {
-            magic: COMPACT_SHORT_MAGIC,
-            kind: h.kind as u8,
-            source: h.source as u8,
-            destination: h.destination as u8,
-            hops: h.hops as u8,
-            flags_c,
-            epoch: le::U16::new(epoch),
-            conn_packed: le::U16::new(conn_packed),
-            len_and_client: le::U32::new(len_and_client),
-            req_low: le::U32::new(req_low),
-            f1: le::U32::new(f1),
-            f2: le::U32::new(f2),
-            crc: le::U32::new(0),
-        };
-        out[..COMPACT_SHORT_HEADER].copy_from_slice(wire.as_bytes());
-        return COMPACT_SHORT_HEADER - 4;
-    }
-    if can_encode_compact_rdma(h) {
-        let (epoch, conn_packed, len_and_client, req_low) =
-            compact_common_ok(h).expect("checked by can_encode_compact_rdma");
-        let mut flags_c = pack_transport_flags(h.flags);
-        if h.aux != 0 && h.aux == h.total {
-            flags_c |= COMPACT_FLAG_AUX_EQ_TOTAL;
+#[derive(Clone, Copy)]
+struct CompactCommon {
+    epoch: u16,
+    conn_packed: u16,
+    len_and_client: u32,
+    req_low: u32,
+}
+
+#[derive(Clone, Copy)]
+enum WireFormat {
+    CompactShort(CompactCommon),
+    CompactRdma(CompactCommon),
+    CompactRdmaImm(CompactCommon),
+    Full,
+}
+
+impl WireFormat {
+    #[inline]
+    const fn header_len(self) -> usize {
+        match self {
+            Self::CompactShort(_) => COMPACT_SHORT_HEADER,
+            Self::CompactRdma(_) => COMPACT_RDMA_HEADER,
+            Self::CompactRdmaImm(_) => COMPACT_RDMA_IMM_HEADER,
+            Self::Full => HEADER,
         }
-        let wire = CompactRdmaWire {
-            magic: COMPACT_RDMA_MAGIC,
-            kind: h.kind as u8,
-            source: h.source as u8,
-            destination: h.destination as u8,
-            hops: h.hops as u8,
-            flags_c,
-            epoch: le::U16::new(epoch),
-            conn_packed: le::U16::new(conn_packed),
-            len_and_client: le::U32::new(len_and_client),
-            req_low: le::U32::new(req_low),
-            f1: le::U32::new(h.offset as u32),
-            f2: le::U32::new(h.total as u32),
-            rkey: le::U64::new(h.rkey),
-            remote_offset: le::U64::new(h.remote_offset),
-            crc: le::U32::new(0),
-        };
-        out[..COMPACT_RDMA_HEADER].copy_from_slice(wire.as_bytes());
-        return COMPACT_RDMA_HEADER - 4;
     }
-    if can_encode_compact_rdma_imm(h) {
-        let (epoch, conn_packed, len_and_client, req_low) =
-            compact_common_ok(h).expect("checked by can_encode_compact_rdma_imm");
-        let flags_c = pack_transport_flags(h.flags) | COMPACT_FLAG_WITH_IMM;
-        let wire = CompactRdmaImmWire {
-            magic: COMPACT_RDMA_IMM_MAGIC,
-            kind: h.kind as u8,
-            source: h.source as u8,
-            destination: h.destination as u8,
-            hops: h.hops as u8,
-            flags_c,
-            epoch: le::U16::new(epoch),
-            conn_packed: le::U16::new(conn_packed),
-            len_and_client: le::U32::new(len_and_client),
-            req_low: le::U32::new(req_low),
-            f1: le::U32::new(h.offset as u32),
-            f2: le::U32::new(h.total as u32),
-            rkey: le::U64::new(h.rkey),
-            remote_offset: le::U32::new(h.remote_offset as u32),
-            aux: le::U32::new(h.aux as u32),
-            tag_or_imm: le::U64::new(h.tag_or_imm),
-            crc: le::U32::new(0),
+}
+
+#[inline]
+fn classify_wire_format(h: &FrameHeader) -> WireFormat {
+    if let Some((epoch, conn_packed, len_and_client, req_low)) = compact_common_ok(h) {
+        let common = CompactCommon {
+            epoch,
+            conn_packed,
+            len_and_client,
+            req_low,
         };
-        out[..COMPACT_RDMA_IMM_HEADER].copy_from_slice(wire.as_bytes());
-        return COMPACT_RDMA_IMM_HEADER - 4;
+        if can_encode_compact_short_body(h) {
+            return WireFormat::CompactShort(common);
+        }
+        if can_encode_compact_rdma_body(h) {
+            return WireFormat::CompactRdma(common);
+        }
+        if can_encode_compact_rdma_imm_body(h) {
+            return WireFormat::CompactRdmaImm(common);
+        }
     }
-    let wire = WireHeader {
-        magic: MAGIC,
-        version: le::U16::new(VERSION),
-        kind: le::U16::new(h.kind as u16),
-        length: le::U32::new(h.length),
-        flags: le::U32::new(h.flags),
-        source: le::U32::new(h.source),
-        destination: le::U32::new(h.destination),
-        hops: le::U32::new(h.hops),
-        tag_or_imm: le::U32::new(h.tag_or_imm as u32),
-        epoch: le::U64::new(h.epoch),
-        connection: le::U64::new(h.connection),
-        request: le::U64::new(h.request),
-        offset: le::U64::new(h.offset),
-        total: le::U64::new(h.total),
-        rkey: le::U64::new(h.rkey),
-        remote_offset: le::U64::new(h.remote_offset),
-        aux: le::U64::new(h.aux),
-        crc: le::U32::new(0),
-        tag_high: le::U32::new((h.tag_or_imm >> 32) as u32),
-    };
-    out[..HEADER].copy_from_slice(wire.as_bytes());
-    96
+    WireFormat::Full
+}
+
+fn can_encode_compact_short_body(h: &FrameHeader) -> bool {
+    if h.rkey != 0 {
+        return false;
+    }
+    match h.kind {
+        Kind::Credit => {
+            (h.flags & !(COMPACT_TRANSPORT_FLAGS | 1)) == 0
+                && h.length == 0
+                && h.tag_or_imm == 0
+                && h.offset == 0
+                && h.total == 0
+                && h.remote_offset == 0
+                && h.aux <= u32::MAX as u64
+        }
+        Kind::RdmaWriteAck => {
+            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
+                && h.length == 0
+                && h.tag_or_imm == 0
+                && h.offset == 0
+                && h.total == 0
+                && h.remote_offset == 0
+                && h.aux <= u32::MAX as u64
+        }
+        Kind::Ack | Kind::Grant => {
+            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
+                && h.length == 0
+                && h.tag_or_imm == 0
+                && h.offset <= u32::MAX as u64
+                && h.total == 0
+                && h.remote_offset == 0
+                && h.aux <= u32::MAX as u64
+        }
+        Kind::Data => {
+            (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
+                && h.tag_or_imm == 0
+                && h.offset <= u32::MAX as u64
+                && h.total <= u32::MAX as u64
+                && h.remote_offset == 0
+                && h.aux == 0
+        }
+        Kind::Rts => {
+            (h.flags & FLAG_EAGER) != 0
+                && (h.flags & !(COMPACT_TRANSPORT_FLAGS | FLAG_EAGER)) == 0
+                && h.offset == 0
+                && h.total == u64::from(h.length)
+                && h.aux == COMPACT_RTS_AUX
+                && h.tag_or_imm <= u32::MAX as u64
+                && h.remote_offset <= u32::MAX as u64
+        }
+        _ => false,
+    }
+}
+
+fn can_encode_compact_rdma_body(h: &FrameHeader) -> bool {
+    matches!(
+        h.kind,
+        Kind::RdmaWrite | Kind::RdmaReadReq | Kind::RdmaReadResp
+    ) && (h.flags & !COMPACT_TRANSPORT_FLAGS) == 0
+        && h.tag_or_imm == 0
+        && h.offset <= u32::MAX as u64
+        && h.total <= u32::MAX as u64
+        && (h.aux == 0 || h.aux == h.total)
+}
+
+fn can_encode_compact_rdma_imm_body(h: &FrameHeader) -> bool {
+    h.kind == Kind::RdmaWrite
+        && (h.flags & FLAG_WITH_IMM) != 0
+        && (h.flags & !(COMPACT_TRANSPORT_FLAGS | FLAG_WITH_IMM)) == 0
+        && h.offset <= u32::MAX as u64
+        && h.total <= u32::MAX as u64
+        && h.remote_offset <= u32::MAX as u64
+        && h.aux <= u32::MAX as u64
+}
+
+fn write_header_with_format(h: &FrameHeader, fmt: WireFormat, out: &mut [u8]) -> usize {
+    match fmt {
+        WireFormat::CompactShort(c) => {
+            let mut flags_c = pack_transport_flags(h.flags);
+            let (f1, f2) = match h.kind {
+                Kind::Credit => {
+                    if (h.flags & 1) != 0 {
+                        flags_c |= COMPACT_FLAG_CREDIT_CLASS1;
+                    }
+                    (0u32, h.aux as u32)
+                }
+                Kind::RdmaWriteAck => (0u32, h.aux as u32),
+                Kind::Ack | Kind::Grant => (h.offset as u32, h.aux as u32),
+                Kind::Data => (h.offset as u32, h.total as u32),
+                Kind::Rts => {
+                    flags_c |= COMPACT_FLAG_EAGER;
+                    (h.tag_or_imm as u32, h.remote_offset as u32)
+                }
+                _ => unreachable!(),
+            };
+            let wire = CompactShortWire {
+                magic: COMPACT_SHORT_MAGIC,
+                kind: h.kind as u8,
+                source: h.source as u8,
+                destination: h.destination as u8,
+                hops: h.hops as u8,
+                flags_c,
+                epoch: le::U16::new(c.epoch),
+                conn_packed: le::U16::new(c.conn_packed),
+                len_and_client: le::U32::new(c.len_and_client),
+                req_low: le::U32::new(c.req_low),
+                f1: le::U32::new(f1),
+                f2: le::U32::new(f2),
+                crc: le::U32::new(0),
+            };
+            out[..COMPACT_SHORT_HEADER].copy_from_slice(wire.as_bytes());
+            COMPACT_SHORT_HEADER - 4
+        }
+        WireFormat::CompactRdma(c) => {
+            let mut flags_c = pack_transport_flags(h.flags);
+            if h.aux != 0 && h.aux == h.total {
+                flags_c |= COMPACT_FLAG_AUX_EQ_TOTAL;
+            }
+            let wire = CompactRdmaWire {
+                magic: COMPACT_RDMA_MAGIC,
+                kind: h.kind as u8,
+                source: h.source as u8,
+                destination: h.destination as u8,
+                hops: h.hops as u8,
+                flags_c,
+                epoch: le::U16::new(c.epoch),
+                conn_packed: le::U16::new(c.conn_packed),
+                len_and_client: le::U32::new(c.len_and_client),
+                req_low: le::U32::new(c.req_low),
+                f1: le::U32::new(h.offset as u32),
+                f2: le::U32::new(h.total as u32),
+                rkey: le::U64::new(h.rkey),
+                remote_offset: le::U64::new(h.remote_offset),
+                crc: le::U32::new(0),
+            };
+            out[..COMPACT_RDMA_HEADER].copy_from_slice(wire.as_bytes());
+            COMPACT_RDMA_HEADER - 4
+        }
+        WireFormat::CompactRdmaImm(c) => {
+            let flags_c = pack_transport_flags(h.flags) | COMPACT_FLAG_WITH_IMM;
+            let wire = CompactRdmaImmWire {
+                magic: COMPACT_RDMA_IMM_MAGIC,
+                kind: h.kind as u8,
+                source: h.source as u8,
+                destination: h.destination as u8,
+                hops: h.hops as u8,
+                flags_c,
+                epoch: le::U16::new(c.epoch),
+                conn_packed: le::U16::new(c.conn_packed),
+                len_and_client: le::U32::new(c.len_and_client),
+                req_low: le::U32::new(c.req_low),
+                f1: le::U32::new(h.offset as u32),
+                f2: le::U32::new(h.total as u32),
+                rkey: le::U64::new(h.rkey),
+                remote_offset: le::U32::new(h.remote_offset as u32),
+                aux: le::U32::new(h.aux as u32),
+                tag_or_imm: le::U64::new(h.tag_or_imm),
+                crc: le::U32::new(0),
+            };
+            out[..COMPACT_RDMA_IMM_HEADER].copy_from_slice(wire.as_bytes());
+            COMPACT_RDMA_IMM_HEADER - 4
+        }
+        WireFormat::Full => {
+            let wire = WireHeader {
+                magic: MAGIC,
+                version: le::U16::new(VERSION),
+                kind: le::U16::new(h.kind as u16),
+                length: le::U32::new(h.length),
+                flags: le::U32::new(h.flags),
+                source: le::U32::new(h.source),
+                destination: le::U32::new(h.destination),
+                hops: le::U32::new(h.hops),
+                tag_or_imm: le::U32::new(h.tag_or_imm as u32),
+                epoch: le::U64::new(h.epoch),
+                connection: le::U64::new(h.connection),
+                request: le::U64::new(h.request),
+                offset: le::U64::new(h.offset),
+                total: le::U64::new(h.total),
+                rkey: le::U64::new(h.rkey),
+                remote_offset: le::U64::new(h.remote_offset),
+                aux: le::U64::new(h.aux),
+                crc: le::U32::new(0),
+                tag_high: le::U32::new((h.tag_or_imm >> 32) as u32),
+            };
+            out[..HEADER].copy_from_slice(wire.as_bytes());
+            96
+        }
+    }
 }
 
 fn put32(b: &mut [u8], o: usize, v: u32) {
@@ -1358,5 +1400,26 @@ mod tests {
         credit.validate().unwrap();
         credit.flags = MAX_VCS as u32;
         assert!(credit.validate().is_err());
+        // Credit frame rejects FLAG_DIRECT and nonzero req_client on compact U4C.
+        credit.flags = FLAG_DIRECT | (1 << FLAG_PATH_SHIFT);
+        assert!(credit.validate().is_err());
+        let compact_credit = FrameHeader::control(Kind::Credit, 0, 1, 1);
+        let mut buf = [0u8; COMPACT_SHORT_HEADER];
+        assert_eq!(
+            write_header_with_format(
+                &compact_credit,
+                classify_wire_format(&compact_credit),
+                &mut buf,
+            ),
+            COMPACT_SHORT_HEADER - 4
+        );
+        // Set req_client = 1 in len_and_client (upper 12 bits) and recompute header CRC.
+        let mut wire = CompactShortWire::read_from_bytes(&buf).unwrap();
+        wire.len_and_client
+            .set(wire.len_and_client.get() | (1u32 << 20));
+        let raw = wire.as_mut_bytes();
+        let crc = crc32fast::hash(&raw[..COMPACT_SHORT_HEADER - 4]);
+        raw[COMPACT_SHORT_HEADER - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_header(raw).is_err());
     }
 }

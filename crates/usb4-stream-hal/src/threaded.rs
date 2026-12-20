@@ -163,6 +163,7 @@ struct DirectRings {
     worker_sleeping: AtomicBool,
     service_sleeping: AtomicBool,
     stop: AtomicBool,
+    closed: AtomicBool,
     error: AtomicBool,
     cause: Mutex<Option<Error>>,
     tx_wake: WakeChannel,
@@ -285,6 +286,7 @@ impl ThreadedLink {
             worker_sleeping: AtomicBool::new(false),
             service_sleeping: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             error: AtomicBool::new(false),
             cause: Mutex::new(None),
             tx_wake,
@@ -320,53 +322,82 @@ impl Drop for ThreadedLink {
     }
 }
 
-/// Block briefly on TX wake eventfd (and optional link FD) after the idle spin window expires.
-fn wait_for_work(
+struct WaitSpec<'a> {
     tx_wake: RawFd,
     link_fd: Option<RawFd>,
-    worker_sleeping: &AtomicBool,
-    tx_head: &AlignedIndex,
-    tx_tail: &AlignedIndex,
-    stop: &AtomicBool,
-) -> Result<bool> {
-    worker_sleeping.store(true, Ordering::SeqCst);
+    want_rx: bool,
+    want_tx: bool,
+    tx_blocked: bool,
+    worker_sleeping: &'a AtomicBool,
+    tx_head: &'a AlignedIndex,
+    tx_tail: &'a AlignedIndex,
+    stop: &'a AtomicBool,
+}
+
+enum WaitOutcome {
+    Idle,
+    Ready,
+    LinkReadable,
+}
+
+/// Block briefly on TX wake eventfd (and optional link FD) after the idle spin window expires.
+fn wait_for_work(spec: WaitSpec<'_>) -> Result<WaitOutcome> {
+    spec.worker_sleeping.store(true, Ordering::SeqCst);
     fence(Ordering::SeqCst);
-    if tx_head.val.load(Ordering::Acquire) != tx_tail.val.load(Ordering::Acquire)
-        || stop.load(Ordering::Acquire)
-    {
-        worker_sleeping.store(false, Ordering::Relaxed);
-        return Ok(true);
+    let has_new_tx = !spec.tx_blocked
+        && spec.tx_head.val.load(Ordering::Acquire) != spec.tx_tail.val.load(Ordering::Acquire);
+    if has_new_tx || spec.stop.load(Ordering::Acquire) {
+        spec.worker_sleeping.store(false, Ordering::Relaxed);
+        return Ok(WaitOutcome::Ready);
+    }
+    let mut link_events = 0;
+    if spec.want_rx {
+        link_events |= libc::POLLIN;
+    }
+    if spec.want_tx {
+        link_events |= libc::POLLOUT;
     }
     let mut fds = [
         libc::pollfd {
-            fd: tx_wake,
+            fd: spec.tx_wake,
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: link_fd.unwrap_or(-1),
-            events: libc::POLLIN,
+            fd: spec.link_fd.unwrap_or(-1),
+            events: link_events,
             revents: 0,
         },
     ];
-    let nfds = if link_fd.is_some() { 2 } else { 1 };
-    let timeout = if link_fd.is_some() {
+    let use_link = spec.link_fd.is_some() && link_events != 0;
+    let nfds = if use_link { 2 } else { 1 };
+    let timeout = if use_link {
         Duration::from_millis(10)
+    } else if spec.link_fd.is_some() {
+        Duration::from_millis(1)
     } else {
         Duration::from_micros(25)
     };
     let ready = wait_fds(&mut fds[..nfds], timeout)?;
-    worker_sleeping.store(false, Ordering::Release);
-    if ready > 0
-        && link_fd.is_some()
-        && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-    {
-        return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
+    spec.worker_sleeping.store(false, Ordering::Release);
+    if ready == 0 {
+        return Ok(WaitOutcome::Idle);
     }
-    if ready > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-        drain_fd(tx_wake);
+    if use_link {
+        let rev = fds[1].revents;
+        if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0
+            || ((rev & libc::POLLHUP) != 0 && (rev & libc::POLLIN) == 0)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
+        }
     }
-    Ok(ready > 0)
+    if (fds[0].revents & libc::POLLIN) != 0 {
+        drain_fd(spec.tx_wake);
+    }
+    if use_link && (fds[1].revents & libc::POLLIN) != 0 {
+        return Ok(WaitOutcome::LinkReadable);
+    }
+    Ok(WaitOutcome::Ready)
 }
 
 fn take_error(error: &AtomicBool, cause: &Mutex<Option<Error>>) -> Result<()> {
@@ -510,12 +541,21 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             }
             continue;
         }
+        let rx_full = r
+            .rx_tail
+            .val
+            .load(Ordering::Relaxed)
+            .wrapping_sub(r.rx_head.val.load(Ordering::Acquire))
+            >= RING_CAP;
+        let tx_pending = backend.has_pending_tx();
+        let tx_queued = tx_h != r.tx_tail.val.load(Ordering::Acquire);
         if spinning {
             idle_spins = idle_spins.wrapping_add(1);
             if (idle_spins & 31) != 0 || active.elapsed() < budget {
                 if !busy_poll {
                     // Brief backoff so IRQ-driven streams do not hammer kernel read() -> mutex_trylock.
-                    for _ in 0..4 {
+                    let iters = if idle_spins >= 16 { 32 } else { 8 };
+                    for _ in 0..iters {
                         std::hint::spin_loop();
                         if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
                             break;
@@ -530,16 +570,27 @@ fn worker_loop(backend: &mut dyn StreamTransport, r: &SharedRings, spin_us: u64)
             idle_spins = 0;
         }
 
-        if wait_for_work(
+        match wait_for_work(WaitSpec {
             tx_wake,
             link_fd,
-            &r.worker_sleeping,
-            &r.tx_head,
-            &r.tx_tail,
-            &r.stop,
-        )? {
-            active = Instant::now();
-            spinning = true;
+            want_rx: !rx_full,
+            want_tx: tx_pending || tx_queued,
+            tx_blocked: tx_pending && !backend.can_submit_direct(),
+            worker_sleeping: &r.worker_sleeping,
+            tx_head: &r.tx_head,
+            tx_tail: &r.tx_tail,
+            stop: &r.stop,
+        })? {
+            WaitOutcome::Idle => {}
+            WaitOutcome::Ready => {
+                active = Instant::now();
+                spinning = true;
+            }
+            WaitOutcome::LinkReadable => {
+                backend.drain_wake_fd();
+                active = Instant::now();
+                spinning = true;
+            }
         }
     }
     Ok(())
@@ -563,6 +614,7 @@ fn stream_worker_loop(
     let mut cur_slab: usize = 0;
     let mut rx_t = r.rx_tail.val.load(Ordering::Relaxed);
     let mut eof = false;
+    let mut tx_closed = false;
     let mut closed_pushed = false;
 
     while !r.stop.load(Ordering::Acquire) {
@@ -571,9 +623,10 @@ fn stream_worker_loop(
         // Encode just before write/writev to keep frames hot in L2.
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
         let tx_t = r.tx_tail.val.load(Ordering::Acquire);
+        let mut tx_blocked = false;
         let mut completed_bytes: u64 = 0;
         let mut tx_done_count = 0usize;
-        while tx_h != tx_t && tx_done_count < 4 {
+        while !tx_closed && tx_h != tx_t && tx_done_count < 4 {
             let count = tx_t.wrapping_sub(tx_h).min(TX_WRITEV_IOVS);
             let batch_end = tx_h.wrapping_add(count);
             while {
@@ -631,10 +684,15 @@ fn stream_worker_loop(
             }
             if n < 0 {
                 let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    tx_blocked = true;
+                    break;
+                }
+                if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                    tx_closed = true;
                     break;
                 }
                 return Err(err.into());
@@ -823,6 +881,7 @@ fn stream_worker_loop(
             }
         }
         if eof && !closed_pushed {
+            r.closed.store(true, Ordering::Release);
             let rx_h = r.rx_head.val.load(Ordering::Acquire);
             if rx_t.wrapping_sub(rx_h) < RING_CAP {
                 let idx = rx_t & (RING_CAP - 1);
@@ -842,14 +901,23 @@ fn stream_worker_loop(
                 wake_fd(rx_wake);
             }
         }
-        if eof && closed_pushed {
+        if eof && closed_pushed && (tx_closed || tx_h == r.tx_tail.val.load(Ordering::Acquire)) {
             break;
         }
+
+        let rx_full = rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) >= RING_CAP;
+        let slabs_full = RX_SLAB_BYTES - framer.end() < MAX_FRAME
+            && r.slab_live[(cur_slab + 1) % RX_SLAB_COUNT]
+                .val
+                .load(Ordering::Acquire)
+                != 0;
+        let want_rx = !eof && !rx_full && !slabs_full;
+        let want_tx = !tx_closed && tx_h != r.tx_tail.val.load(Ordering::Acquire);
 
         if progressed {
             idle_spins = 0;
             spinning = true;
-            if r.tx_tail.val.load(Ordering::Acquire) == tx_h {
+            if !want_tx {
                 active = Instant::now();
             }
             continue;
@@ -858,9 +926,10 @@ fn stream_worker_loop(
             idle_spins = idle_spins.wrapping_add(1);
             if (idle_spins & 31) != 0 || active.elapsed() < budget {
                 if poll_ready {
-                    for _ in 0..4 {
+                    let iters = if idle_spins >= 16 { 32 } else { 8 };
+                    for _ in 0..iters {
                         std::hint::spin_loop();
-                        if r.tx_tail.val.load(Ordering::Acquire) != tx_h {
+                        if !tx_blocked && r.tx_tail.val.load(Ordering::Acquire) != tx_h {
                             break;
                         }
                     }
@@ -876,16 +945,22 @@ fn stream_worker_loop(
             idle_spins = 0;
         }
 
-        if wait_for_work(
+        match wait_for_work(WaitSpec {
             tx_wake,
-            poll_ready.then_some(fd),
-            &r.worker_sleeping,
-            &r.tx_head,
-            &r.tx_tail,
-            &r.stop,
-        )? {
-            active = Instant::now();
-            spinning = true;
+            link_fd: poll_ready.then_some(fd),
+            want_rx,
+            want_tx,
+            tx_blocked,
+            worker_sleeping: &r.worker_sleeping,
+            tx_head: &r.tx_head,
+            tx_tail: &r.tx_tail,
+            stop: &r.stop,
+        })? {
+            WaitOutcome::Idle => {}
+            WaitOutcome::Ready | WaitOutcome::LinkReadable => {
+                active = Instant::now();
+                spinning = true;
+            }
         }
     }
     Ok(())
@@ -972,6 +1047,9 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
+        if p.header.length as usize != p.data().len() {
+            return Err(Error::Protocol("payload length changed"));
+        }
         self.try_submit_with(&p.header, &mut |out| {
             out.copy_from_slice(p.data());
             Ok(())
@@ -983,6 +1061,7 @@ impl StreamTransport for ThreadedLink {
         header: &FrameHeader,
         fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<Option<u64>> {
+        header.validate()?;
         let len = header.length as usize;
         if len > CHUNK {
             return Err(Error::Protocol("payload exceeds chunk"));
@@ -1021,6 +1100,9 @@ impl StreamTransport for ThreadedLink {
             }
             RingKind::Direct(r) => {
                 take_error(&r.error, &r.cause)?;
+                if r.closed.load(Ordering::Acquire) {
+                    return Err(Error::Disconnected);
+                }
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
                 if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
                     let h = r.tx_head.val.load(Ordering::Acquire);
@@ -1088,6 +1170,9 @@ impl StreamTransport for ThreadedLink {
             }
             RingKind::Direct(r) => {
                 take_error(&r.error, &r.cause)?;
+                if r.closed.load(Ordering::Acquire) {
+                    return Err(Error::Disconnected);
+                }
                 let h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if h == t {
@@ -1108,14 +1193,14 @@ impl StreamTransport for ThreadedLink {
                             )
                         };
                         let outcome = if on_rx(slot.header, payload)? {
-                            Ok(FastPoll::Delivered)
+                            FastPoll::Delivered
                         } else {
-                            self.pool
-                                .packet(slot.header, payload)
-                                .map(|p| FastPoll::Event(Event::Received(p)))
+                            FastPoll::Event(Event::Received(
+                                self.pool.packet(slot.header, payload)?,
+                            ))
                         };
                         r.slab_live[slab].val.fetch_sub(1, Ordering::Release);
-                        outcome?
+                        outcome
                     }
                     RxKind::Sent => unreachable!(),
                     RxKind::Closed => FastPoll::Event(Event::Closed),
@@ -1193,6 +1278,9 @@ impl StreamTransport for ThreadedLink {
             }
             RingKind::Direct(r) => {
                 take_error(&r.error, &r.cause)?;
+                if r.closed.load(Ordering::Acquire) {
+                    return Err(Error::Disconnected);
+                }
                 let start_h = r.rx_head.val.load(Ordering::Relaxed);
                 let t = r.rx_tail.val.load(Ordering::Acquire);
                 if start_h == t {

@@ -3,17 +3,27 @@ use crate::{Error, Result, protocol::CHUNK};
 /// Bounded chunk bitmap; allocation occurs at request setup, never on arrival.
 pub struct Reassembly {
     total: usize,
-    seen: Vec<bool>,
+    chunks: usize,
+    seen: Vec<u64>,
     bytes: usize,
 }
 
 impl Reassembly {
     pub fn new(total: usize) -> Self {
+        let chunks = total.max(1).div_ceil(CHUNK);
         Self {
             total,
-            seen: vec![false; total.max(1).div_ceil(CHUNK)],
+            chunks,
+            seen: vec![0u64; chunks.div_ceil(64)],
             bytes: 0,
         }
+    }
+
+    pub fn try_new(total: usize, max_bytes: usize) -> Result<Self> {
+        if total > max_bytes {
+            return Err(Error::Protocol("reassembly total exceeds bound"));
+        }
+        Ok(Self::new(total))
     }
 
     pub fn mark(&mut self, offset: usize, length: usize) -> Result<bool> {
@@ -24,16 +34,21 @@ impl Reassembly {
             return Err(Error::Protocol("chunk shape"));
         }
         let i = offset / CHUNK;
-        if self.seen.get(i).copied() != Some(false) {
+        if i >= self.chunks {
             return Err(Error::Protocol("duplicate chunk"));
         }
-        self.seen[i] = true;
+        let word = i / 64;
+        let bit = 1u64 << (i % 64);
+        if (self.seen[word] & bit) != 0 {
+            return Err(Error::Protocol("duplicate chunk"));
+        }
+        self.seen[word] |= bit;
         self.bytes += length;
         Ok(self.bytes == self.total)
     }
 }
 
-/// Bounded 32-chunk window bitmap helper (covers up to 1 MiB at 32 KiB per chunk).
+/// Bounded 32-chunk window bitmap helper (covers up to 2 MiB at 64 KiB per chunk).
 pub fn mark_window_bitmap(window: usize, offset: usize, length: usize, seen: u32) -> Result<u32> {
     if !offset.is_multiple_of(CHUNK)
         || offset.checked_add(length).is_none_or(|n| n > window)
@@ -73,5 +88,14 @@ mod tests {
         let m1 = mark_window_bitmap(CHUNK + 5, CHUNK, 5, 0).unwrap();
         let m2 = mark_window_bitmap(CHUNK + 5, 0, CHUNK, m1).unwrap();
         assert_eq!(m2, 0b11);
+    }
+
+    #[test]
+    fn try_new_bounds_and_bitset_completion() {
+        assert!(Reassembly::try_new(CHUNK * 2, CHUNK).is_err());
+        let mut r = Reassembly::try_new(CHUNK + 4, CHUNK * 2).unwrap();
+        assert!(!r.mark(CHUNK, 4).unwrap());
+        assert!(r.mark(CHUNK, 4).is_err());
+        assert!(r.mark(0, CHUNK).unwrap());
     }
 }

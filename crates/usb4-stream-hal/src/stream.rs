@@ -36,11 +36,20 @@ pub struct StreamLink {
 
 impl StreamLink {
     pub fn new(io: Box<dyn StreamIo>, caps: LinkCapabilities) -> Self {
-        let tx_cap = 8;
+        Self::with_capacities(io, caps, 8, 128)
+    }
+
+    pub fn with_capacities(
+        io: Box<dyn StreamIo>,
+        caps: LinkCapabilities,
+        tx_cap: usize,
+        rx_cap: usize,
+    ) -> Self {
+        let tx_cap = tx_cap.max(1);
         Self {
             io,
             raw_fd: None,
-            pool: PacketPool::new(128),
+            pool: PacketPool::new(rx_cap),
             caps,
             tx: vec![0; MAX_FRAME * tx_cap].into_boxed_slice(),
             rx: vec![0; MAX_FRAME * 16].into_boxed_slice(),
@@ -113,14 +122,8 @@ impl StreamLink {
                         break;
                     }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    break;
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -215,6 +218,10 @@ impl StreamTransport for StreamLink {
         if self.closed {
             return Err(Error::Disconnected);
         }
+        p.header.validate()?;
+        if p.header.length as usize != p.data().len() {
+            return Err(Error::Protocol("payload length changed"));
+        }
         let needed = p.header.wire_len();
         if (p.header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed)
         {
@@ -236,6 +243,7 @@ impl StreamTransport for StreamLink {
         if self.closed {
             return Err(Error::Disconnected);
         }
+        header.validate()?;
         let needed = header.wire_len();
         if (header.kind.is_data_plane() && !self.can_submit_data()) || !self.has_tx_space(needed) {
             return Ok(None);

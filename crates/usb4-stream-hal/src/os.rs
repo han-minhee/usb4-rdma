@@ -144,6 +144,12 @@ pub fn drain_fd(fd: RawFd) {
         loop {
             // SAFETY: `buf` is initialized stack storage read from a nonblocking pipe.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
             if n < (buf.len() as isize) {
                 break;
             }
@@ -159,7 +165,7 @@ pub fn wait_fds(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<i32> 
     #[cfg(target_os = "linux")]
     {
         let ts = libc::timespec {
-            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_sec: timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
             tv_nsec: timeout.subsec_nanos() as libc::c_long,
         };
         // SAFETY: `fds` and `ts` are valid initialized structures; `sigmask` is null.
@@ -217,7 +223,7 @@ pub fn wait_fds(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<i32> 
                 unsafe { libc::FD_SET(p.fd, &mut efds) };
             }
             let mut tv = libc::timeval {
-                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_sec: timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
                 tv_usec: timeout.subsec_micros().max(1) as libc::suseconds_t,
             };
             let rptr = if want_read {
@@ -246,10 +252,10 @@ pub fn wait_fds(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<i32> 
             for p in fds.iter_mut() {
                 // SAFETY: `p.fd` is `< FD_SETSIZE` and `fd_set` was initialized by `select`.
                 unsafe {
-                    if want_read && libc::FD_ISSET(p.fd, &rfds) {
+                    if (p.events & libc::POLLIN) != 0 && libc::FD_ISSET(p.fd, &rfds) {
                         p.revents |= libc::POLLIN;
                     }
-                    if want_write && libc::FD_ISSET(p.fd, &wfds) {
+                    if (p.events & libc::POLLOUT) != 0 && libc::FD_ISSET(p.fd, &wfds) {
                         p.revents |= libc::POLLOUT;
                     }
                     if libc::FD_ISSET(p.fd, &efds) {
@@ -298,8 +304,14 @@ pub fn peer_uid(fd: RawFd) -> io::Result<libc::uid_t> {
                 &mut length,
             )
         };
-        if rc != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+        if rc != 0 {
             return Err(io::Error::last_os_error());
+        }
+        if length as usize != std::mem::size_of::<libc::ucred>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated SO_PEERCRED",
+            ));
         }
         Ok(cred.uid)
     }
@@ -354,6 +366,12 @@ pub fn create_shared_mem_fd(name: &CStr, len: usize) -> io::Result<OwnedFd> {
     {
         use std::ffi::CString;
         let tag = name.to_string_lossy();
+        if tag.is_empty() || tag.contains('/') || tag.contains('\\') || tag.contains("..") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid shared memory name",
+            ));
+        }
         let pid = std::process::id();
         let tmp = std::env::temp_dir();
         for _ in 0..64 {

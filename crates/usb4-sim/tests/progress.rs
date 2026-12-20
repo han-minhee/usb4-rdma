@@ -63,6 +63,12 @@ impl StreamTransport for DelayedTail {
     fn capabilities(&self) -> LinkCapabilities {
         self.inner.capabilities()
     }
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.inner.raw_fd()
+    }
+    fn has_pending_tx(&self) -> bool {
+        self.inner.has_pending_tx()
+    }
     fn try_submit(&mut self, packet: &Packet) -> usb4_proto::Result<Option<u64>> {
         if self.blocked(packet.header) {
             Ok(None)

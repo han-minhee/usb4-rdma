@@ -19,7 +19,6 @@ use std::{
 };
 use usb4_proto::{
     Error, Result,
-    framer::Framer,
     protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
 
@@ -555,22 +554,29 @@ impl VerbsApi {
         // SAFETY: `ctx` is a valid opened `IbvContext` pointer.
         let abi = unsafe { (*ctx).abi_compat };
         if abi == usize::MAX as *mut c_void {
-            let offset = std::mem::offset_of!(VerbsContext, context);
-            // SAFETY: `abi_compat == UINTPTR_MAX` identifies `IbvContext` embedded inside `VerbsContext`.
-            let vctx = unsafe { (ctx as *const u8).sub(offset).cast::<VerbsContext>() };
-            // SAFETY: `vctx` points to the enclosing `VerbsContext`.
-            let sz = unsafe { (*vctx).sz };
-            if sz >= std::mem::size_of::<VerbsContext>()
+            // Read `sz` (immediately before `context` in `struct verbs_context`) before
+            // subtracting the full `offset_of!(VerbsContext, context)` so we never form an
+            // out-of-bounds pointer on older providers with a smaller `verbs_context`.
+            // SAFETY: `abi_compat == UINTPTR_MAX` guarantees `sz` immediately precedes `context`.
+            let sz_ptr =
+                unsafe { (ctx as *const u8).sub(std::mem::size_of::<usize>()) }.cast::<usize>();
+            // SAFETY: `abi_compat == UINTPTR_MAX` guarantees `sz` immediately precedes `context`.
+            let sz = unsafe { *sz_ptr };
+            if sz >= std::mem::size_of::<VerbsContext>() {
+                let offset = std::mem::offset_of!(VerbsContext, context);
+                // SAFETY: `sz >= size_of::<VerbsContext>()` guarantees the full `VerbsContext` is in bounds.
+                let vctx = unsafe { (ctx as *const u8).sub(offset).cast::<VerbsContext>() };
                 // SAFETY: `vctx` is live and `query_port` is at offset 0.
-                && let Some(qp_fn) = unsafe { (*vctx).query_port }
-            {
-                // SAFETY: `attr` is writable stack storage of `sizeof(IbvPortAttr)`.
-                let rc = unsafe { qp_fn(ctx, port_num, &mut attr, std::mem::size_of_val(&attr)) };
-                if rc == 0 {
-                    return Ok(attr);
-                }
-                if rc != libc::EOPNOTSUPP && rc != libc::ENOSYS {
-                    return Err(std::io::Error::from_raw_os_error(rc).into());
+                if let Some(qp_fn) = unsafe { (*vctx).query_port } {
+                    // SAFETY: `attr` is writable stack storage of `sizeof(IbvPortAttr)`.
+                    let rc =
+                        unsafe { qp_fn(ctx, port_num, &mut attr, std::mem::size_of_val(&attr)) };
+                    if rc == 0 {
+                        return Ok(attr);
+                    }
+                    if rc != libc::EOPNOTSUPP && rc != libc::ENOSYS {
+                        return Err(std::io::Error::from_raw_os_error(rc).into());
+                    }
                 }
             }
         }
@@ -603,6 +609,13 @@ pub struct RdmaDiscoveryReport {
     pub devices: Vec<RdmaDeviceInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+fn is_thunderbolt_device(name: &str, transport_type: i32, link_layer: u8) -> bool {
+    transport_type == IBV_TRANSPORT_THUNDERBOLT
+        || link_layer == IBV_LINK_LAYER_THUNDERBOLT
+        || name.starts_with("rdma_en")
+        || name.starts_with("tb")
 }
 
 fn format_guid(guid: u64) -> String {
@@ -687,10 +700,7 @@ pub fn discover_rdma_devices() -> RdmaDiscoveryReport {
         }
         // SAFETY: `ctx` is an opened live `IbvContext`.
         let port_attr = unsafe { api.query_port(ctx, 1) }.unwrap_or_default();
-        let is_tb = transport_type == IBV_TRANSPORT_THUNDERBOLT
-            || port_attr.link_layer == IBV_LINK_LAYER_THUNDERBOLT
-            || name.starts_with("rdma_en")
-            || name.starts_with("tb");
+        let is_tb = is_thunderbolt_device(&name, transport_type, port_attr.link_layer);
         let (gid_index, gid) = query_best_gid(&api, ctx, 1, is_tb);
         let speed_mbps = if is_tb { 80_000 } else { 40_000 };
         devices.push(RdmaDeviceInfo {
@@ -864,9 +874,7 @@ impl RdmaPendingEndpoint {
             }
             // SAFETY: `dev` is valid.
             let transport_type = unsafe { (*dev).transport_type };
-            let is_tb = transport_type == IBV_TRANSPORT_THUNDERBOLT
-                || port_attr.link_layer == IBV_LINK_LAYER_THUNDERBOLT
-                || name.starts_with("rdma_en");
+            let is_tb = is_thunderbolt_device(&name, transport_type, port_attr.link_layer);
             // SAFETY: `dev` is valid.
             let guid = unsafe { (api.get_device_guid)(dev) };
             let replace = chosen
@@ -897,6 +905,9 @@ impl RdmaPendingEndpoint {
             )
         })?;
         let (gid_index, gid) = query_best_gid(&api, ctx, 1, is_tb);
+
+        let mut tx_region = AlignedRegion::new(TX_SLOTS * SLOT_BYTES)?;
+        let mut rx_region = AlignedRegion::new(RX_SLOTS * SLOT_BYTES)?;
 
         // SAFETY: `ctx` is an opened live context.
         let pd = unsafe { (api.alloc_pd)(ctx) };
@@ -934,8 +945,6 @@ impl RdmaPendingEndpoint {
         };
         // SAFETY: `ctx` is live; `channel` may be null if comp channel is unavailable.
         let recv_cq = unsafe { (api.create_cq)(ctx, CQ_DEPTH, std::ptr::null_mut(), channel, 0) };
-        let mut tx_region = AlignedRegion::new(TX_SLOTS * SLOT_BYTES)?;
-        let mut rx_region = AlignedRegion::new(RX_SLOTS * SLOT_BYTES)?;
         let tx_base_ptr = tx_region.as_mut_slice().as_mut_ptr();
         let rx_base_ptr = rx_region.as_mut_slice().as_mut_ptr();
 
@@ -1048,18 +1057,26 @@ impl RdmaPendingEndpoint {
                 lkey: rx_lkey,
             };
             rx_wrs[i].sg_list = &mut rx_sges[i];
-            let mut bad: *mut IbvRecvWr = std::ptr::null_mut();
-            // SAFETY: `handles.qp` is in `INIT`, `rx_wrs[i]` and `rx_sges[i]` remain pinned inside `Box`.
-            let post_rc = unsafe {
-                let f = (*(*handles.qp).context)
-                    .ops
-                    .post_recv
-                    .ok_or(Error::Protocol("missing post_recv op"))?;
-                f(handles.qp, &mut rx_wrs[i], &mut bad)
+            rx_wrs[i].next = if i + 1 < RX_SLOTS {
+                &mut rx_wrs[i + 1]
+            } else {
+                std::ptr::null_mut()
             };
-            if post_rc != 0 {
-                return Err(std::io::Error::from_raw_os_error(post_rc).into());
-            }
+        }
+        let mut bad: *mut IbvRecvWr = std::ptr::null_mut();
+        // SAFETY: `handles.qp` is in `INIT`, `rx_wrs` and `rx_sges` remain pinned inside `Box`.
+        let post_rc = unsafe {
+            let f = (*(*handles.qp).context)
+                .ops
+                .post_recv
+                .ok_or(Error::Protocol("missing post_recv op"))?;
+            f(handles.qp, &mut rx_wrs[0], &mut bad)
+        };
+        if post_rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(post_rc).into());
+        }
+        for wr in rx_wrs.iter_mut() {
+            wr.next = std::ptr::null_mut();
         }
 
         if comp_fd.is_some() {
@@ -1073,7 +1090,7 @@ impl RdmaPendingEndpoint {
 
         // SAFETY: `handles.qp` is valid.
         let qpn = unsafe { (*handles.qp).qp_num };
-        let psn = (qpn ^ (std::process::id() * 2654435761)) & 0x00FF_FFFF;
+        let psn = (qpn ^ (std::process::id().wrapping_mul(2_654_435_761))) & 0x00FF_FFFF;
         let mtu = (port_attr.active_mtu.clamp(IBV_MTU_256, IBV_MTU_4096)) as u8;
         let speed_mbps = if is_tb { 80_000 } else { 40_000 };
 
@@ -1200,8 +1217,12 @@ impl RdmaPendingEndpoint {
             tx_free_mask: u64::MAX,
             tx_in_flight: [(0, 0); TX_SLOTS],
             next_id: 1,
+            pending_rx: [(0, 0); 32],
+            pending_rx_head: 0,
+            pending_rx_len: 0,
             closed: false,
             comp_fd: self.comp_fd,
+            poll_send_first: false,
         })
     }
 }
@@ -1220,8 +1241,12 @@ pub struct RdmaVerbsLink {
     tx_free_mask: u64,
     tx_in_flight: [(u64, usize); TX_SLOTS],
     next_id: u64,
+    pending_rx: [(usize, usize); 32],
+    pending_rx_head: usize,
+    pending_rx_len: usize,
     closed: bool,
     comp_fd: Option<RawFd>,
+    poll_send_first: bool,
 }
 
 // SAFETY: `RdmaVerbsLink` exclusively owns all `ibv_*` handles and the heap-pinned
@@ -1240,7 +1265,19 @@ impl RdmaVerbsLink {
 
     fn post_send_slot(&mut self, slot: usize, wire_len: usize) -> Result<u64> {
         let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or(Error::Exhausted)?;
+        let Some(next_id) = id.checked_add(1) else {
+            self.tx_free_mask |= 1u64 << slot;
+            return Err(Error::Exhausted);
+        };
+        let post_send = {
+            // SAFETY: `self.handles.qp` is valid and in `RTS`.
+            unsafe { (*(*self.handles.qp).context).ops.post_send }
+        };
+        let Some(f) = post_send else {
+            self.tx_free_mask |= 1u64 << slot;
+            return Err(Error::Protocol("missing post_send op"));
+        };
+        self.next_id = next_id;
         self.tx_in_flight[slot] = (id, wire_len);
 
         let mut sge = IbvSge {
@@ -1274,13 +1311,7 @@ impl RdmaVerbsLink {
         let mut bad: *mut IbvSendWr = std::ptr::null_mut();
         // SAFETY: `self.handles.qp` is in `RTS`, and `wr`/`sge` stay alive for the synchronous `post_send` call;
         // the underlying slot memory stays pinned until `send_cq` completes `wr_id == slot`.
-        let rc = unsafe {
-            let f = (*(*self.handles.qp).context)
-                .ops
-                .post_send
-                .ok_or(Error::Protocol("missing post_send op"))?;
-            f(self.handles.qp, &mut wr, &mut bad)
-        };
+        let rc = unsafe { f(self.handles.qp, &mut wr, &mut bad) };
         if rc != 0 {
             self.tx_free_mask |= 1u64 << slot;
             return Err(std::io::Error::from_raw_os_error(rc).into());
@@ -1288,38 +1319,102 @@ impl RdmaVerbsLink {
         Ok(id)
     }
 
-    fn poll_cq_one(cq: *mut IbvCq) -> Result<Option<IbvWc>> {
-        let mut wc = IbvWc::default();
-        // SAFETY: `cq` is a valid CQ pointer and `wc` is stack storage for 1 completion.
+    fn poll_cq_batch(cq: *mut IbvCq, out: &mut [IbvWc]) -> Result<usize> {
+        // SAFETY: `cq` is a valid CQ pointer and `out` is writable storage for `out.len()` completions.
         let n = unsafe {
             let f = (*(*cq).context)
                 .ops
                 .poll_cq
                 .ok_or(Error::Protocol("missing poll_cq op"))?;
-            f(cq, 1, &mut wc)
+            f(cq, out.len() as c_int, out.as_mut_ptr())
         };
         if n < 0 {
             return Err(std::io::Error::from_raw_os_error(-n).into());
         }
+        Ok(n as usize)
+    }
+
+    fn poll_cq_one(cq: *mut IbvCq) -> Result<Option<IbvWc>> {
+        let mut wc = IbvWc::default();
+        let n = Self::poll_cq_batch(cq, std::slice::from_mut(&mut wc))?;
         Ok((n > 0).then_some(wc))
     }
 
-    fn repost_recv(&mut self, slot: usize) -> Result<()> {
-        // Re-link `sg_list` in case the Box address never changed (it is stable on heap).
-        self.rx_wrs[slot].sg_list = &mut self._rx_sges[slot];
+    fn repost_recv_batch(&mut self, slots: &[usize]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        for i in 0..slots.len() {
+            let slot = slots[i];
+            self.rx_wrs[slot].sg_list = &mut self._rx_sges[slot];
+            self.rx_wrs[slot].next = if i + 1 < slots.len() {
+                &mut self.rx_wrs[slots[i + 1]]
+            } else {
+                std::ptr::null_mut()
+            };
+        }
         let mut bad: *mut IbvRecvWr = std::ptr::null_mut();
-        // SAFETY: `self.handles.qp` is in `RTS` and `rx_wrs[slot]`/`_rx_sges[slot]` live inside `Box`.
+        // SAFETY: `self.handles.qp` is in `RTS` and `rx_wrs`/`_rx_sges` live inside `Box`.
         let rc = unsafe {
             let f = (*(*self.handles.qp).context)
                 .ops
                 .post_recv
                 .ok_or(Error::Protocol("missing post_recv op"))?;
-            f(self.handles.qp, &mut self.rx_wrs[slot], &mut bad)
+            f(self.handles.qp, &mut self.rx_wrs[slots[0]], &mut bad)
         };
+        for &slot in slots {
+            self.rx_wrs[slot].next = std::ptr::null_mut();
+        }
         if rc != 0 {
             return Err(std::io::Error::from_raw_os_error(rc).into());
         }
         Ok(())
+    }
+
+    fn repost_recv(&mut self, slot: usize) -> Result<()> {
+        self.repost_recv_batch(&[slot])
+    }
+
+    fn push_pending_rx(&mut self, slot: usize, byte_len: usize) {
+        let cap = self.pending_rx.len();
+        debug_assert!(self.pending_rx_len < cap);
+        let idx = (self.pending_rx_head + self.pending_rx_len) % cap;
+        self.pending_rx[idx] = (slot, byte_len);
+        self.pending_rx_len += 1;
+    }
+
+    fn peek_pending_rx(&self) -> Option<(usize, usize)> {
+        (self.pending_rx_len > 0).then_some(self.pending_rx[self.pending_rx_head])
+    }
+
+    fn pop_pending_rx(&mut self) {
+        if self.pending_rx_len > 0 {
+            self.pending_rx_head = (self.pending_rx_head + 1) % self.pending_rx.len();
+            self.pending_rx_len -= 1;
+        }
+    }
+
+    fn deliver_rx(
+        &mut self,
+        slot: usize,
+        byte_len: usize,
+        on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
+    ) -> Result<FastPoll> {
+        let ptr = (self.rx_base as *const u8).wrapping_add(slot * SLOT_BYTES);
+        // SAFETY: HCA has completed writing `byte_len` bytes into `rx_region[slot]` before issuing this WC.
+        let frame = unsafe { std::slice::from_raw_parts(ptr, byte_len) };
+        let (header, payload) = match Packet::decode_raw(frame) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.closed = true;
+                return Err(e);
+            }
+        };
+        if on_rx(header, payload)? {
+            return Ok(FastPoll::Delivered);
+        }
+        let packet = self.pool.packet(header, payload)?;
+        Ok(FastPoll::Event(Event::Received(packet)))
     }
 }
 
@@ -1425,6 +1520,10 @@ impl StreamTransport for RdmaVerbsLink {
         }
     }
 
+    fn has_pending_tx(&self) -> bool {
+        self.tx_free_mask != u64::MAX
+    }
+
     fn poll_fast(
         &mut self,
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
@@ -1432,6 +1531,30 @@ impl StreamTransport for RdmaVerbsLink {
         if self.closed {
             return Ok(FastPoll::None);
         }
+        if let Some((slot, byte_len)) = self.peek_pending_rx() {
+            let res = self.deliver_rx(slot, byte_len, on_rx)?;
+            self.pop_pending_rx();
+            self.repost_recv(slot)?;
+            return Ok(res);
+        }
+        let check_send_first = self.tx_free_mask == 0 || self.poll_send_first;
+        self.poll_send_first = !self.poll_send_first;
+
+        if check_send_first && let Some(wc) = Self::poll_cq_one(self.handles.send_cq)? {
+            if wc.status != IBV_WC_SUCCESS {
+                self.closed = true;
+                return Err(Error::Disconnected);
+            }
+            let slot = wc.wr_id as usize;
+            if slot >= TX_SLOTS {
+                self.closed = true;
+                return Err(Error::Protocol("RDMA send completion slot out of bounds"));
+            }
+            let (id, wire_len) = self.tx_in_flight[slot];
+            self.tx_free_mask |= 1u64 << slot;
+            return Ok(FastPoll::Event(Event::Sent(id, wire_len)));
+        }
+
         if let Some(wc) = Self::poll_cq_one(self.handles.recv_cq)? {
             if wc.status != IBV_WC_SUCCESS {
                 self.closed = true;
@@ -1443,33 +1566,21 @@ impl StreamTransport for RdmaVerbsLink {
                 self.closed = true;
                 return Err(Error::Protocol("RDMA receive completion out of bounds"));
             }
-            let ptr = (self.rx_base as *const u8).wrapping_add(slot * SLOT_BYTES);
-            // SAFETY: HCA has completed writing `byte_len` bytes into `rx_region[slot]` before issuing this WC.
-            let frame = unsafe { std::slice::from_raw_parts(ptr, byte_len) };
-            let mut framer = Framer::default();
-            framer.filled(byte_len, SLOT_BYTES)?;
-            let Some((header, payload)) = framer.frame(frame)? else {
-                return Err(Error::Protocol("incomplete RDMA frame"));
-            };
-            if header.wire_len() != byte_len {
-                return Err(Error::Protocol("RDMA frame length mismatch"));
-            }
-            if on_rx(header, payload)? {
-                self.repost_recv(slot)?;
-                return Ok(FastPoll::Delivered);
-            }
-            let packet = self.pool.packet(header, payload)?;
+            self.push_pending_rx(slot, byte_len);
+            let res = self.deliver_rx(slot, byte_len, on_rx)?;
+            self.pop_pending_rx();
             self.repost_recv(slot)?;
-            return Ok(FastPoll::Event(Event::Received(packet)));
+            return Ok(res);
         }
 
-        if let Some(wc) = Self::poll_cq_one(self.handles.send_cq)? {
+        if !check_send_first && let Some(wc) = Self::poll_cq_one(self.handles.send_cq)? {
             if wc.status != IBV_WC_SUCCESS {
                 self.closed = true;
                 return Err(Error::Disconnected);
             }
             let slot = wc.wr_id as usize;
             if slot >= TX_SLOTS {
+                self.closed = true;
                 return Err(Error::Protocol("RDMA send completion slot out of bounds"));
             }
             let (id, wire_len) = self.tx_in_flight[slot];
@@ -1477,6 +1588,126 @@ impl StreamTransport for RdmaVerbsLink {
             return Ok(FastPoll::Event(Event::Sent(id, wire_len)));
         }
         Ok(FastPoll::None)
+    }
+
+    fn poll_fast_batch(
+        &mut self,
+        max: usize,
+        on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
+        on_event: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<usize> {
+        if self.closed || max == 0 {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        let mut repost_slots = [0usize; 32];
+        let mut repost_len = 0usize;
+
+        while count < max
+            && let Some((slot, byte_len)) = self.peek_pending_rx()
+        {
+            match self.deliver_rx(slot, byte_len, on_rx) {
+                Ok(res) => {
+                    self.pop_pending_rx();
+                    repost_slots[repost_len] = slot;
+                    repost_len += 1;
+                    count += 1;
+                    if let FastPoll::Event(ev) = res
+                        && let Err(e) = on_event(ev)
+                    {
+                        let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    return Err(e);
+                }
+            }
+        }
+        let mut wcs = [IbvWc::default(); 32];
+        let send_limit = (max - count).min(wcs.len());
+        if send_limit > 0 {
+            let n_send = match Self::poll_cq_batch(self.handles.send_cq, &mut wcs[..send_limit]) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    return Err(e);
+                }
+            };
+            for wc in &wcs[..n_send] {
+                if wc.status != IBV_WC_SUCCESS {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    self.closed = true;
+                    return Err(Error::Disconnected);
+                }
+                let slot = wc.wr_id as usize;
+                if slot >= TX_SLOTS {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    self.closed = true;
+                    return Err(Error::Protocol("RDMA send completion slot out of bounds"));
+                }
+                let (id, wire_len) = self.tx_in_flight[slot];
+                self.tx_free_mask |= 1u64 << slot;
+                if let Err(e) = on_event(Event::Sent(id, wire_len)) {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    return Err(e);
+                }
+                count += 1;
+            }
+        }
+        let rx_limit = (max - count)
+            .min(self.pending_rx.len() - self.pending_rx_len)
+            .min(wcs.len());
+        if rx_limit > 0 {
+            let n_rx = match Self::poll_cq_batch(self.handles.recv_cq, &mut wcs[..rx_limit]) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    return Err(e);
+                }
+            };
+            for wc in &wcs[..n_rx] {
+                if wc.status != IBV_WC_SUCCESS {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    self.closed = true;
+                    return Err(Error::Disconnected);
+                }
+                let slot = wc.wr_id as usize;
+                let byte_len = wc.byte_len as usize;
+                if slot >= RX_SLOTS || byte_len > MAX_FRAME {
+                    let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                    self.closed = true;
+                    return Err(Error::Protocol("RDMA receive completion out of bounds"));
+                }
+                self.push_pending_rx(slot, byte_len);
+            }
+            while count < max
+                && repost_len < repost_slots.len()
+                && let Some((slot, byte_len)) = self.peek_pending_rx()
+            {
+                match self.deliver_rx(slot, byte_len, on_rx) {
+                    Ok(res) => {
+                        self.pop_pending_rx();
+                        repost_slots[repost_len] = slot;
+                        repost_len += 1;
+                        count += 1;
+                        if let FastPoll::Event(ev) = res
+                            && let Err(e) = on_event(ev)
+                        {
+                            let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.repost_recv_batch(&repost_slots[..repost_len]);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        self.repost_recv_batch(&repost_slots[..repost_len])?;
+        Ok(count)
     }
 
     fn shutdown(&mut self) -> Result<()> {
