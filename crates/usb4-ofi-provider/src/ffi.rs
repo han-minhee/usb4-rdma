@@ -31,22 +31,43 @@ fn run(handle: *mut Endpoint, f: impl FnOnce(&mut Endpoint) -> Result<(), i32>) 
     }
     // SAFETY: the FI_THREAD_DOMAIN shim serializes access and owns the boxed
     // endpoint from successful open until close.
-    let endpoint = unsafe { &mut *handle };
-    catch_unwind(AssertUnwindSafe(|| f(endpoint))).map_or(-IO, |r| r.map_or_else(|e| -e, |_| 0))
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let endpoint = unsafe { &mut *handle };
+        f(endpoint)
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => -e,
+        Err(_) => {
+            // SAFETY: no active `&mut Endpoint` remains after unwind; poison it so callers fail cleanly.
+            unsafe { (*handle).failed = true };
+            -IO
+        }
+    }
 }
 
 unsafe extern "C" fn u4off_open(socket: *const c_char) -> *mut Endpoint {
-    if socket.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the shim passes a live, NUL-terminated pathname.
-    let socket = unsafe { CStr::from_ptr(socket) };
-    let path = Path::new(OsStr::from_bytes(socket.to_bytes()));
-    catch_unwind(AssertUnwindSafe(|| match Endpoint::new(path) {
-        Ok(endpoint) => Box::into_raw(Box::new(endpoint)),
-        Err(error) => {
-            eprintln!("usb4 OFI open: {error}");
-            std::ptr::null_mut()
+    catch_unwind(AssertUnwindSafe(|| {
+        let owned;
+        let path: &Path = if socket.is_null() {
+            owned = usb4_rdma_core::default_socket_path();
+            &owned
+        } else {
+            // SAFETY: the shim passes a live, NUL-terminated pathname.
+            let raw = unsafe { CStr::from_ptr(socket) }.to_bytes();
+            if raw.is_empty() {
+                owned = usb4_rdma_core::default_socket_path();
+                &owned
+            } else {
+                Path::new(OsStr::from_bytes(raw))
+            }
+        };
+        match Endpoint::new(path) {
+            Ok(endpoint) => Box::into_raw(Box::new(endpoint)),
+            Err(error) => {
+                eprintln!("usb4 OFI open: {error}");
+                std::ptr::null_mut()
+            }
         }
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -199,6 +220,28 @@ unsafe extern "C" fn u4off_next(
     })
 }
 
+unsafe extern "C" fn u4off_pop_ok(handle: *mut Endpoint, out: *mut Completion) -> i32 {
+    if out.is_null() {
+        return -BAD;
+    }
+    run(handle, |endpoint| {
+        endpoint.progress();
+        let Some(entry) = endpoint.completions.front() else {
+            return if endpoint.failed { Err(IO) } else { Err(AGAIN) };
+        };
+        if entry.status != 0 {
+            return Err(3);
+        }
+        let entry = endpoint
+            .completions
+            .pop_front()
+            .expect("front completion present");
+        // SAFETY: the shim supplies one writable completion entry.
+        unsafe { out.write(entry) };
+        Ok(())
+    })
+}
+
 #[repr(C)]
 struct RmaOperation {
     address: u64,
@@ -265,6 +308,7 @@ struct RustApi {
     submit: unsafe extern "C" fn(*mut Endpoint, *const Operation, bool) -> i32,
     cancel: unsafe extern "C" fn(*mut Endpoint, usize) -> i32,
     next: unsafe extern "C" fn(*mut Endpoint, *mut Completion, bool, bool) -> i32,
+    pop_ok: unsafe extern "C" fn(*mut Endpoint, *mut Completion) -> i32,
     mr_register: unsafe extern "C" fn(*mut Endpoint, *mut u8, usize, u32, *mut u64) -> i32,
     mr_deregister: unsafe extern "C" fn(*mut Endpoint, u64) -> i32,
     rma: unsafe extern "C" fn(*mut Endpoint, *const RmaOperation, bool) -> i32,
@@ -281,6 +325,7 @@ static API: RustApi = RustApi {
     submit: u4off_submit,
     cancel: u4off_cancel,
     next: u4off_next,
+    pop_ok: u4off_pop_ok,
     mr_register: u4off_mr_register,
     mr_deregister: u4off_mr_deregister,
     rma: u4off_rma,

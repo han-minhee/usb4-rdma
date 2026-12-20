@@ -54,6 +54,7 @@ struct rust_api {
     int32_t (*submit)(void *, const struct operation *, bool);
     int32_t (*cancel)(void *, uintptr_t);
     int32_t (*next)(void *, struct completion *, bool, bool);
+    int32_t (*pop_ok)(void *, struct completion *);
     int32_t (*mr_register)(void *, void *, size_t, uint32_t, uint64_t *);
     int32_t (*mr_deregister)(void *, uint64_t);
     int32_t (*rma)(void *, const struct rma_operation *, bool);
@@ -69,13 +70,14 @@ static _Atomic(const struct rust_api *) rust_api;
 #define u4off_submit atomic_load_explicit(&rust_api, memory_order_acquire)->submit
 #define u4off_cancel atomic_load_explicit(&rust_api, memory_order_acquire)->cancel
 #define u4off_next atomic_load_explicit(&rust_api, memory_order_acquire)->next
+#define u4off_pop_ok atomic_load_explicit(&rust_api, memory_order_acquire)->pop_ok
 #define u4off_mr_register atomic_load_explicit(&rust_api, memory_order_acquire)->mr_register
 #define u4off_mr_deregister atomic_load_explicit(&rust_api, memory_order_acquire)->mr_deregister
 #define u4off_rma atomic_load_explicit(&rust_api, memory_order_acquire)->rma
 
 struct fabric {
     struct fid_fabric fid;
-    unsigned children;
+    _Atomic unsigned children;
 };
 struct domain {
     struct fid_domain fid;
@@ -93,7 +95,7 @@ struct av {
 struct cq {
     struct fid_cq fid;
     struct domain *domain;
-    bool bound;
+    unsigned bound;
     enum fi_cq_format format;
 };
 struct mr {
@@ -104,9 +106,11 @@ struct endpoint {
     struct fid_ep fid;
     struct domain *domain;
     struct av *av;
-    struct cq *cq;
+    struct cq *tx_cq;
+    struct cq *rx_cq;
     void *engine;
-    bool selective;
+    bool tx_selective;
+    bool rx_selective;
     bool enabled;
     uint64_t tx_flags, rx_flags;
 };
@@ -127,10 +131,12 @@ static int status(int value)
 
 static int close_fid(struct fid *fid)
 {
+    if (!fid)
+        return -FI_EINVAL;
     switch (fid->fclass) {
     case FI_CLASS_FABRIC: {
         struct fabric *object = (struct fabric *)fid;
-        if (object->children)
+        if (atomic_load_explicit(&object->children, memory_order_acquire))
             return -FI_EBUSY;
         break;
     }
@@ -139,15 +145,17 @@ static int close_fid(struct fid *fid)
         if (object->children)
             return -FI_EBUSY;
         u4off_close(object->engine);
-        --object->fabric->children;
+        atomic_fetch_sub_explicit(&object->fabric->children, 1, memory_order_release);
         break;
     }
     case FI_CLASS_EP: {
         struct endpoint *ep = (struct endpoint *)fid;
         if (ep->av)
             ep->av->bound = false;
-        if (ep->cq)
-            ep->cq->bound = false;
+        if (ep->tx_cq)
+            --ep->tx_cq->bound;
+        if (ep->rx_cq)
+            --ep->rx_cq->bound;
         ep->domain->retired = true;
         ep->domain->endpoint = NULL;
         --ep->domain->children;
@@ -184,7 +192,7 @@ static int close_fid(struct fid *fid)
 
 static int bind_fid(struct fid *fid, struct fid *target, uint64_t flags)
 {
-    if (fid->fclass != FI_CLASS_EP || !target)
+    if (!fid || fid->fclass != FI_CLASS_EP || !target)
         return -FI_EINVAL;
     struct endpoint *ep = (struct endpoint *)fid;
     if (ep->enabled)
@@ -197,15 +205,27 @@ static int bind_fid(struct fid *fid, struct fid *target, uint64_t flags)
         av->bound = true;
         return 0;
     }
-    if (target->fclass == FI_CLASS_CQ && !ep->cq &&
-        (flags & (FI_TRANSMIT | FI_RECV)) == (FI_TRANSMIT | FI_RECV) &&
+    if (target->fclass == FI_CLASS_CQ &&
+        (flags & (FI_TRANSMIT | FI_RECV)) != 0 &&
         !(flags & ~(FI_TRANSMIT | FI_RECV | FI_SELECTIVE_COMPLETION))) {
         struct cq *cq = (struct cq *)target;
-        if (cq->domain != ep->domain || cq->bound)
+        if (cq->domain != ep->domain)
             return -FI_EINVAL;
-        ep->cq = cq;
-        cq->bound = true;
-        ep->selective = (flags & FI_SELECTIVE_COMPLETION) != 0;
+        bool want_tx = (flags & FI_TRANSMIT) != 0;
+        bool want_rx = (flags & FI_RECV) != 0;
+        if ((want_tx && ep->tx_cq) || (want_rx && ep->rx_cq))
+            return -FI_EINVAL;
+        bool selective = (flags & FI_SELECTIVE_COMPLETION) != 0;
+        if (want_tx) {
+            ep->tx_cq = cq;
+            ep->tx_selective = selective;
+            ++cq->bound;
+        }
+        if (want_rx) {
+            ep->rx_cq = cq;
+            ep->rx_selective = selective;
+            ++cq->bound;
+        }
         return 0;
     }
     return -FI_EINVAL;
@@ -214,10 +234,10 @@ static int bind_fid(struct fid *fid, struct fid *target, uint64_t flags)
 static int control_fid(struct fid *fid, int command, void *argument)
 {
     (void)argument;
-    if (fid->fclass != FI_CLASS_EP || command != FI_ENABLE)
+    if (!fid || fid->fclass != FI_CLASS_EP || command != FI_ENABLE)
         return -FI_ENOSYS;
     struct endpoint *ep = (struct endpoint *)fid;
-    if (!ep->av || !ep->cq)
+    if (!ep->av || !ep->tx_cq || !ep->rx_cq)
         return -FI_EOPBADSTATE;
     int result = status(u4off_enable(ep->engine));
     if (!result)
@@ -251,7 +271,7 @@ static int write_address(const uint8_t *source, void *dest, size_t *size)
 
 static int getname(fid_t fid, void *addr, size_t *len)
 {
-    if (fid->fclass != FI_CLASS_EP)
+    if (!fid || fid->fclass != FI_CLASS_EP)
         return -FI_EINVAL;
     uint8_t address[ADDRESS_BYTES];
     int result = status(u4off_name(((struct endpoint *)fid)->engine, address));
@@ -264,29 +284,38 @@ static int insert_addr(struct fid_av *fid, const void *address, size_t count,
                        fi_addr_t *out, uint64_t flags, void *context)
 {
     (void)context;
-    struct endpoint *ep = ((struct av *)fid)->domain->endpoint;
-    if (!ep || !address || !out || flags)
+    if (!fid || flags)
+        return -FI_EINVAL;
+    if (count == 0)
+        return 0;
+    void *engine = ((struct av *)fid)->domain->engine;
+    if (!engine || !address)
         return -FI_EINVAL;
     const uint8_t *addresses = address;
     size_t inserted = 0;
     for (size_t i = 0; i < count; ++i) {
-        out[i] = FI_ADDR_NOTAVAIL;
-        if (!u4off_insert(ep->engine, addresses + i * ADDRESS_BYTES, &out[i]))
+        fi_addr_t resolved = FI_ADDR_NOTAVAIL;
+        if (!u4off_insert(engine, addresses + i * ADDRESS_BYTES, &resolved))
             ++inserted;
+        if (out)
+            out[i] = resolved;
     }
     return (int)inserted;
 }
 
 static int remove_addr(struct fid_av *fid, fi_addr_t *addresses, size_t count, uint64_t flags)
 {
-    struct endpoint *ep = ((struct av *)fid)->domain->endpoint;
-    if (!addresses || flags)
+    if (!fid || flags)
         return -FI_EINVAL;
-    /* MPI may release its AV entries after it closes the endpoint. */
-    if (!ep)
+    if (count == 0)
+        return 0;
+    if (!addresses)
+        return -FI_EINVAL;
+    void *engine = ((struct av *)fid)->domain->engine;
+    if (!engine)
         return 0;
     for (size_t i = 0; i < count; ++i) {
-        int result = status(u4off_remove(ep->engine, addresses[i]));
+        int result = status(u4off_remove(engine, addresses[i]));
         if (result)
             return result;
     }
@@ -295,11 +324,13 @@ static int remove_addr(struct fid_av *fid, fi_addr_t *addresses, size_t count, u
 
 static int lookup_addr(struct fid_av *fid, fi_addr_t addr, void *out, size_t *size)
 {
-    struct endpoint *ep = ((struct av *)fid)->domain->endpoint;
-    if (!ep)
+    if (!fid)
+        return -FI_EINVAL;
+    void *engine = ((struct av *)fid)->domain->engine;
+    if (!engine)
         return -FI_EINVAL;
     uint8_t bytes[ADDRESS_BYTES];
-    int result = status(u4off_lookup(ep->engine, addr, bytes));
+    int result = status(u4off_lookup(engine, addr, bytes));
     return result ? result : write_address(bytes, out, size);
 }
 
@@ -339,6 +370,8 @@ static uint64_t cq_flags(const struct completion *result)
 
 static ssize_t readfrom_cq(struct fid_cq *fid, void *buf, size_t count, fi_addr_t *source)
 {
+    if (!fid)
+        return -FI_EINVAL;
     struct cq *cq = (struct cq *)fid;
     struct endpoint *ep = cq->domain->endpoint;
     if (!ep)
@@ -346,17 +379,19 @@ static ssize_t readfrom_cq(struct fid_cq *fid, void *buf, size_t count, fi_addr_
     struct completion result;
     size_t i = 0;
     /* A zero-count read advances network progress without consuming entries. */
-    do {
-        int code = status(u4off_next(ep->engine, &result, false, i == 0));
+    if (count == 0) {
+        int code = status(u4off_next(ep->engine, &result, false, true));
         if (code)
-            return i ? (ssize_t)i : code;
-        if (result.status)
+            return code;
+        return result.status ? -FI_EAVAIL : 0;
+    }
+    if (!buf)
+        return -FI_EINVAL;
+    do {
+        int raw = u4off_pop_ok(ep->engine, &result);
+        if (raw == -3)
             return i ? (ssize_t)i : -FI_EAVAIL;
-        if (count == 0)
-            return 0;
-        if (!buf)
-            return -FI_EINVAL;
-        code = status(u4off_next(ep->engine, &result, true, false));
+        int code = status(raw);
         if (code)
             return i ? (ssize_t)i : code;
         switch (cq->format) {
@@ -368,12 +403,14 @@ static ssize_t readfrom_cq(struct fid_cq *fid, void *buf, size_t count, fi_addr_
                 .op_context = (void *)result.context, .flags = cq_flags(&result), .len = result.len,
             };
             break;
-        default:
+        case FI_CQ_FORMAT_TAGGED:
             ((struct fi_cq_tagged_entry *)buf)[i] = (struct fi_cq_tagged_entry){
                 .op_context = (void *)result.context, .flags = cq_flags(&result),
                 .len = result.len, .tag = result.tag,
             };
             break;
+        default:
+            return -FI_EINVAL;
         }
         if (source)
             source[i] = result.address;
@@ -426,17 +463,22 @@ static ssize_t submit(struct fid_ep *fid, const void *buf, size_t len,
                       fi_addr_t addr, uint64_t tag, uint64_t ignore, void *context,
                       uint64_t flags, bool tagged, bool send)
 {
+    if (!fid)
+        return -FI_EINVAL;
     struct endpoint *ep = (struct endpoint *)fid;
     if (!ep->enabled)
         return -FI_EOPBADSTATE;
-    const uint64_t allowed = FI_COMPLETION | (send ? FI_INJECT | FI_TRANSMIT_COMPLETE
+    const uint64_t allowed = FI_COMPLETION | (send ? FI_INJECT | FI_TRANSMIT_COMPLETE | FI_DELIVERY_COMPLETE
                                             : FI_PEEK | FI_CLAIM | FI_DISCARD);
     if ((flags & ~allowed) || (!tagged && !send && (flags & (FI_PEEK | FI_CLAIM | FI_DISCARD))))
         return -FI_EOPNOTSUPP;
+    bool selective = send ? ep->tx_selective : ep->rx_selective;
+    bool notify = (flags & FI_INJECT) && !(flags & FI_COMPLETION) ? false
+                                                                  : (!selective || (flags & FI_COMPLETION));
     struct operation op = {
         .addr = addr, .tag = tag, .ignore = ignore, .context = (uintptr_t)context,
         .data = (uintptr_t)buf, .len = len,
-        .flags = (tagged ? TAGGED : 0) | ((!ep->selective || flags & FI_COMPLETION) ? COMPLETE : 0) |
+        .flags = (tagged ? TAGGED : 0) | (notify ? COMPLETE : 0) |
                  (flags & FI_INJECT ? INJECT : 0) | (flags & FI_PEEK ? PEEK : 0) |
                  (flags & FI_CLAIM ? CLAIM : 0) | (flags & FI_DISCARD ? DISCARD : 0),
     };
@@ -483,12 +525,16 @@ static ssize_t trecvv(struct fid_ep *ep, const struct iovec *iov, void **desc, s
 
 static ssize_t tsendmsg(struct fid_ep *ep, const struct fi_msg_tagged *msg, uint64_t flags)
 {
+    if (!msg)
+        return -FI_EINVAL;
     return submit_iov(ep, msg->msg_iov, msg->iov_count, msg->addr, msg->tag,
                       msg->ignore, msg->context, flags, true, true);
 }
 
 static ssize_t trecvmsg(struct fid_ep *ep, const struct fi_msg_tagged *msg, uint64_t flags)
 {
+    if (!msg)
+        return -FI_EINVAL;
     return submit_iov(ep, msg->msg_iov, msg->iov_count, msg->addr, msg->tag,
                       msg->ignore, msg->context, flags, true, false);
 }
@@ -533,11 +579,15 @@ static ssize_t msg_recvv(struct fid_ep *ep, const struct iovec *iov, void **desc
 
 static ssize_t msg_sendmsg(struct fid_ep *ep, const struct fi_msg *msg, uint64_t flags)
 {
+    if (!msg)
+        return -FI_EINVAL;
     return submit_iov(ep, msg->msg_iov, msg->iov_count, msg->addr, 0, 0, msg->context, flags, false, true);
 }
 
 static ssize_t msg_recvmsg(struct fid_ep *ep, const struct fi_msg *msg, uint64_t flags)
 {
+    if (!msg)
+        return -FI_EINVAL;
     return submit_iov(ep, msg->msg_iov, msg->iov_count, msg->addr, 0, 0, msg->context, flags, false, false);
 }
 
@@ -553,9 +603,13 @@ static struct fi_ops_msg msg_ops = {
 
 static ssize_t cancel_recv(fid_t fid, void *context)
 {
-    if (fid->fclass != FI_CLASS_EP)
+    if (!fid || fid->fclass != FI_CLASS_EP)
         return -FI_EINVAL;
-    return status(u4off_cancel(((struct endpoint *)fid)->engine, (uintptr_t)context));
+    struct endpoint *ep = (struct endpoint *)fid;
+    if (!ep->enabled)
+        return -FI_EOPBADSTATE;
+    int result = status(u4off_cancel(ep->engine, (uintptr_t)context));
+    return result == -FI_ENOMSG ? -FI_ENOENT : result;
 }
 
 static int ep_getopt(fid_t fid, int level, int name, void *value, size_t *len)
@@ -577,12 +631,15 @@ static struct fi_ops_ep ep_ops = {
 static ssize_t submit_rma(struct fid_ep *fid, const void *buf, size_t len, fi_addr_t peer,
                           uint64_t offset, uint64_t key, void *context, uint64_t flags, bool write)
 {
+    if (!fid)
+        return -FI_EINVAL;
     struct endpoint *ep = (struct endpoint *)fid;
-    if (!ep->enabled || (!buf && len) || (flags & ~(FI_COMPLETION | FI_DELIVERY_COMPLETE)))
+    if (!ep->enabled || (!buf && len) ||
+        (flags & ~(FI_COMPLETION | FI_TRANSMIT_COMPLETE | FI_DELIVERY_COMPLETE)))
         return -FI_EINVAL;
     struct rma_operation op = {
         .address = peer, .offset = offset, .key = key, .context = (uintptr_t)context,
-        .data = (uintptr_t)buf, .len = len, .notify = !ep->selective || (flags & FI_COMPLETION),
+        .data = (uintptr_t)buf, .len = len, .notify = !ep->tx_selective || (flags & FI_COMPLETION),
     };
     return status(u4off_rma(ep->engine, &op, write));
 }
@@ -604,17 +661,19 @@ static ssize_t rma_write(struct fid_ep *ep, const void *buf, size_t len, void *d
 static ssize_t rma_readv(struct fid_ep *ep, const struct iovec *iov, void **desc, size_t count,
                          fi_addr_t peer, uint64_t offset, uint64_t key, void *context)
 {
-    if (count != 1 || !iov)
+    if (count > 1 || (count && !iov))
         return -FI_EINVAL;
-    return rma_read(ep, iov->iov_base, iov->iov_len, desc ? *desc : NULL, peer, offset, key, context);
+    return rma_read(ep, count ? iov->iov_base : NULL, count ? iov->iov_len : 0,
+                    desc ? *desc : NULL, peer, offset, key, context);
 }
 
 static ssize_t rma_writev(struct fid_ep *ep, const struct iovec *iov, void **desc, size_t count,
                           fi_addr_t peer, uint64_t offset, uint64_t key, void *context)
 {
-    if (count != 1 || !iov)
+    if (count > 1 || (count && !iov))
         return -FI_EINVAL;
-    return rma_write(ep, iov->iov_base, iov->iov_len, desc ? *desc : NULL, peer, offset, key, context);
+    return rma_write(ep, count ? iov->iov_base : NULL, count ? iov->iov_len : 0,
+                     desc ? *desc : NULL, peer, offset, key, context);
 }
 
 static ssize_t rma_msg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags, bool write)
@@ -757,7 +816,8 @@ static int open_cq(struct fid_domain *fid, struct fi_cq_attr *attr, struct fid_c
         return -FI_ENOMEM;
     cq->fid.fid = (struct fid){ .fclass = FI_CLASS_CQ, .context = context, .ops = &fid_ops };
     cq->fid.ops = &cq_ops;
-    cq->format = attr->format;
+    cq->format = attr->format == FI_CQ_FORMAT_UNSPEC ? FI_CQ_FORMAT_CONTEXT : attr->format;
+    attr->format = cq->format;
     cq->domain = (struct domain *)fid;
     ++cq->domain->children;
     *out = &cq->fid;
@@ -771,14 +831,14 @@ static struct fi_ops_domain domain_ops = {
 static int open_domain(struct fid_fabric *fid, struct fi_info *info, struct fid_domain **out, void *context)
 {
     (void)info;
+    if (!fid || !out)
+        return -FI_EINVAL;
     const char *socket = getenv("USB4_RDMA_SOCKET");
-    if (!socket || !*socket || !out)
-        return -FI_ENODEV;
     struct domain *domain = calloc(1, sizeof(*domain));
     if (!domain)
         return -FI_ENOMEM;
     domain->fid.fid = (struct fid){ .fclass = FI_CLASS_DOMAIN, .context = context, .ops = &fid_ops };
-    domain->engine = u4off_open(socket);
+    domain->engine = u4off_open(socket && *socket ? socket : NULL);
     if (!domain->engine) {
         free(domain);
         return -FI_ENODEV;
@@ -786,7 +846,7 @@ static int open_domain(struct fid_fabric *fid, struct fi_info *info, struct fid_
     domain->fid.ops = &domain_ops;
     domain->fid.mr = &mr_ops;
     domain->fabric = (struct fabric *)fid;
-    ++domain->fabric->children;
+    atomic_fetch_add_explicit(&domain->fabric->children, 1, memory_order_relaxed);
     *out = &domain->fid;
     return 0;
 }
@@ -795,9 +855,12 @@ static struct fi_ops_fabric fabric_ops = { .size = sizeof(fabric_ops), .domain =
 
 static int open_fabric(struct fi_fabric_attr *attr, struct fid_fabric **out, void *context)
 {
+    if (!attr || !out)
+        return -FI_EINVAL;
     struct fabric *fabric = calloc(1, sizeof(*fabric));
     if (!fabric)
         return -FI_ENOMEM;
+    atomic_init(&fabric->children, 0);
     fabric->fid.fid = (struct fid){ .fclass = FI_CLASS_FABRIC, .context = context, .ops = &fid_ops };
     fabric->fid.ops = &fabric_ops;
     fabric->fid.api_version = attr->api_version;
@@ -813,19 +876,35 @@ static int getinfo(uint32_t version, const char *node, const char *service, uint
                    const struct fi_info *hints, struct fi_info **result)
 {
     (void)flags;
-    const char *socket = getenv("USB4_RDMA_SOCKET");
-    if (node || service || !socket || !*socket || version > FI_VERSION(2, 7))
+    if (!result)
+        return -FI_EINVAL;
+    if (node || service || version > FI_VERSION(2, 7))
         return -FI_ENODATA;
-    if (hints && (hints->caps & ~caps || hints->addr_format != FI_FORMAT_UNSPEC ||
-                 (hints->ep_attr && hints->ep_attr->type != FI_EP_UNSPEC &&
-                  hints->ep_attr->type != FI_EP_RDM) ||
-                 (hints->domain_attr && (hints->domain_attr->threading == FI_THREAD_SAFE ||
+    const uint64_t tx_op_allowed = FI_COMPLETION | FI_INJECT | FI_TRANSMIT_COMPLETE | FI_DELIVERY_COMPLETE;
+    const uint64_t rx_op_allowed = FI_COMPLETION | FI_PEEK | FI_CLAIM | FI_DISCARD;
+    const int supported_mr_mode = FI_MR_PROV_KEY | FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED;
+    if (hints && ((hints->caps & ~caps) || hints->addr_format != FI_FORMAT_UNSPEC ||
+                 (hints->ep_attr && ((hints->ep_attr->type != FI_EP_UNSPEC &&
+                                      hints->ep_attr->type != FI_EP_RDM) ||
+                                     hints->ep_attr->max_msg_size > MAX_MSG)) ||
+                 (hints->domain_attr && ((hints->domain_attr->threading != FI_THREAD_UNSPEC &&
+                                          hints->domain_attr->threading != FI_THREAD_DOMAIN &&
+                                          hints->domain_attr->threading != FI_THREAD_ENDPOINT) ||
                   hints->domain_attr->cq_data_size ||
+                  (hints->domain_attr->mr_mode & ~supported_mr_mode) ||
                   (hints->domain_attr->av_type != FI_AV_UNSPEC && hints->domain_attr->av_type != FI_AV_TABLE) ||
                   hints->domain_attr->data_progress == FI_PROGRESS_AUTO ||
                   hints->domain_attr->control_progress == FI_PROGRESS_AUTO)) ||
-                 (hints->tx_attr && (hints->tx_attr->msg_order & ~FI_ORDER_SAS)) ||
-                 (hints->rx_attr && (hints->rx_attr->msg_order & ~FI_ORDER_SAS))))
+                 (hints->tx_attr && ((hints->tx_attr->caps & ~(caps & ~FI_RECV)) ||
+                                     (hints->tx_attr->msg_order & ~FI_ORDER_SAS) ||
+                                     (hints->tx_attr->op_flags & ~tx_op_allowed) ||
+                                     hints->tx_attr->iov_limit > 1 ||
+                                     hints->tx_attr->rma_iov_limit > 1 ||
+                                     hints->tx_attr->inject_size > INJECT_BYTES)) ||
+                 (hints->rx_attr && ((hints->rx_attr->caps & ~(caps & ~FI_SEND)) ||
+                                     (hints->rx_attr->msg_order & ~FI_ORDER_SAS) ||
+                                     (hints->rx_attr->op_flags & ~rx_op_allowed) ||
+                                     hints->rx_attr->iov_limit > 1))))
         return -FI_ENODATA;
 
     struct fi_info *info = fi_allocinfo();

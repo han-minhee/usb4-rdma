@@ -23,7 +23,10 @@ pub fn inspect_sysfs_uma(drm_root: &Path) -> Vec<UmaStatus> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("card") || name.contains('-') {
+        let Some(index_str) = name.strip_prefix("card") else {
+            continue;
+        };
+        if index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let dev = entry.path().join("device");
@@ -43,7 +46,12 @@ pub fn inspect_sysfs_uma(drm_root: &Path) -> Vec<UmaStatus> {
             });
         }
     }
-    out.sort_by(|a, b| a.card.cmp(&b.card));
+    out.sort_by_key(|s| {
+        s.card
+            .strip_prefix("card")
+            .and_then(|d| d.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
     out
 }
 
@@ -58,7 +66,7 @@ impl<'a> CoherentRegion<'a> {
     /// This must be the CPU mapping of a live, cache-coherent allocation. The caller
     /// holds exclusive access through the borrow and synchronizes the next device use.
     pub unsafe fn from_mapping(mapping: NonNull<u8>, len: usize) -> Result<Self> {
-        if len > isize::MAX as usize {
+        if len > isize::MAX as usize || (mapping.as_ptr() as usize).checked_add(len).is_none() {
             return Err(Error::InvalidArg("UMA mapping length"));
         }
         // SAFETY: the verified CPU mapping and lifetime are guaranteed by the caller.

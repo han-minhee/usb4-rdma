@@ -77,13 +77,13 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
             return Ok(self.entries.get(&key).expect("key present"));
         }
         self.stats.misses += 1;
-        let value = create()?;
         if self.entries.len() >= self.capacity
             && let Some(oldest) = self.lru.pop_front()
             && self.entries.remove(&oldest).is_some()
         {
             self.stats.evictions += 1;
         }
+        let value = create()?;
         self.lru.push_back(key.clone());
         self.entries.insert(key.clone(), value);
         Ok(self.entries.get(&key).expect("inserted"))
@@ -185,5 +185,26 @@ mod tests {
         assert_eq!(cache.stats().evictions, 1);
         assert_eq!(cache.take_all(), vec![(2u64, 20u64)]);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn get_or_insert_with_evicts_before_create_at_capacity() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut cache = RegistrationCache::new(1);
+        cache
+            .get_or_insert_with(1u64, || {
+                live.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ()>(TrackedPin(live.clone()))
+            })
+            .unwrap();
+        cache
+            .get_or_insert_with(2u64, || {
+                assert_eq!(live.load(Ordering::Relaxed), 0);
+                live.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ()>(TrackedPin(live.clone()))
+            })
+            .unwrap();
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.stats().evictions, 1);
     }
 }

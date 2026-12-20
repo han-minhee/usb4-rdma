@@ -10,8 +10,8 @@ use std::{
     time::Duration,
 };
 use usb4_rdma_core::{
-    AccessFlags, CompletionQueue, Context, EndpointHandle, Error, Listener, OwnedMr,
-    ProtectionDomain, QueuePair, Result, WcOpcode, WcStatus, WorkCompletion,
+    AccessFlags, CompletionQueue, ConnectionRequest, Context, EndpointHandle, Error, Listener,
+    OwnedMr, ProtectionDomain, QueuePair, Result, WcOpcode, WcStatus, WorkCompletion,
 };
 
 pub const USB4_RPC_HANDLE_BYTES: usize = 20;
@@ -40,9 +40,16 @@ const _: () = assert!(RING_SLOTS <= 32);
 const _: () = assert!(DEFAULT_BULK_BATCH <= RING_SLOTS);
 const _: () = assert!((HANDSHAKE_SEND_WR as usize) >= RING_SLOTS);
 
+struct PendingAccept {
+    req: ConnectionRequest,
+    tx: CompletionQueue,
+    rx: CompletionQueue,
+}
+
 pub struct Usb4RpcListener {
     listener: Listener,
     context: Context,
+    pending_accept: Mutex<Option<PendingAccept>>,
 }
 
 pub struct Usb4RpcConnection(Arc<Connection>);
@@ -89,6 +96,7 @@ struct Stream {
     staged: usize,
     rx_expected_slot: usize,
     rx_ready: VecDeque<RxSpan>,
+    rx_unread_slots: usize,
     rx_cursor: usize,
     credits_to_return: u16,
     failed: bool,
@@ -195,11 +203,20 @@ impl Stream {
             {
                 return Err(Error::Protocol("invalid RPC immediate descriptor"));
             }
+            if self
+                .rx_unread_slots
+                .saturating_add(self.credits_to_return as usize)
+                .saturating_add(slots_used)
+                > RING_SLOTS
+            {
+                return Err(Error::Protocol("RPC receive ring overflow"));
+            }
             self.rx_ready.push_back(RxSpan {
                 start_slot: self.rx_expected_slot,
                 len: payload_bytes,
                 slots_used,
             });
+            self.rx_unread_slots += slots_used;
             self.rx_expected_slot = (self.rx_expected_slot + slots_used) % RING_SLOTS;
         } else if payload_bytes != 0 {
             return Err(Error::Protocol("nonzero payload with zero slots"));
@@ -351,13 +368,14 @@ impl Stream {
                     self.bulk_batch,
                 );
                 if batch >= 2 {
+                    self.complete_all_sends()?;
                     let base_slot = self.tx_head;
                     let batch_bytes = batch * SLOT_SIZE;
                     let remote_off = (base_slot * SLOT_SIZE) as u64;
                     let imm = encode_imm(batch_bytes as u32, batch as u16, self.take_credits());
                     // SAFETY: `data[..batch_bytes]` remains live and immutable for the duration
-                    // of `stage()`, and we wait for `BORROWED_WR` to complete before dropping
-                    // `borrowed_mr` or returning.
+                    // of `stage()`, and any error or unwind cancels `BORROWED_WR` before
+                    // `borrowed_mr` drops.
                     let borrowed_mr = unsafe {
                         self.pd.reg_mr_local(
                             data.as_ptr() as *mut u8,
@@ -380,7 +398,18 @@ impl Stream {
                     }
                     self.peer_credits -= batch;
                     self.tx_head = (base_slot + batch) % RING_SLOTS;
-                    self.complete_all_sends()?;
+                    let wait_res = catch_unwind(AssertUnwindSafe(|| self.complete_all_sends()));
+                    match wait_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            self.qp.cancel_pending_wr(BORROWED_WR);
+                            return Err(err);
+                        }
+                        Err(payload) => {
+                            self.qp.cancel_pending_wr(BORROWED_WR);
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
                     data = &data[batch_bytes..];
                     self.drain_rx_nonblocking()?;
                     continue;
@@ -475,6 +504,7 @@ impl Stream {
             data = &mut data[take..];
             if self.rx_cursor == span.len {
                 self.rx_ready.pop_front();
+                self.rx_unread_slots = self.rx_unread_slots.saturating_sub(span.slots_used);
                 self.rx_cursor = 0;
                 self.credits_to_return += span.slots_used as u16;
                 if self.credits_to_return >= CREDIT_RETURN_THRESHOLD {
@@ -592,6 +622,7 @@ impl Usb4RpcConnection {
                 staged: 0,
                 rx_expected_slot: 0,
                 rx_ready: VecDeque::with_capacity(RING_SLOTS),
+                rx_unread_slots: 0,
                 rx_cursor: 0,
                 credits_to_return: 0,
                 failed: false,
@@ -673,10 +704,18 @@ unsafe fn open_context(socket: *const c_char) -> Result<Context> {
         return Context::open_default();
     }
     // SAFETY: the ABI requires a live NUL-terminated path for the duration of this call.
-    let path = unsafe { CStr::from_ptr(socket) };
-    let path =
-        std::str::from_utf8(path.to_bytes()).map_err(|_| Error::InvalidArg("socket path"))?;
-    Context::open(Path::new(path))
+    let raw = unsafe { CStr::from_ptr(socket) }.to_bytes();
+    if raw.is_empty() {
+        return Context::open_default();
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(raw))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(raw).map_err(|_| Error::InvalidArg("socket path"))?);
+    Context::open(path)
 }
 
 /// # Safety
@@ -690,6 +729,7 @@ pub unsafe extern "C" fn usb4_rpc_listen(socket: *const c_char) -> *mut Usb4RpcL
         Ok(Box::into_raw(Box::new(Usb4RpcListener {
             listener,
             context,
+            pending_accept: Mutex::new(None),
         })))
     })
 }
@@ -723,11 +763,41 @@ pub unsafe extern "C" fn usb4_rpc_accept(
     guard(ptr::null_mut(), || {
         // SAFETY: the caller keeps the listener live for accept.
         let listener = unsafe { listener.as_ref() }.ok_or(Error::Stale)?;
-        let tx = listener.context.create_cq()?;
-        let rx = listener.context.create_cq()?;
-        let qp = listener.listener.accept(&tx, &rx, TIMEOUT)?;
-        let conn = Usb4RpcConnection::new(&listener.context, qp, tx, rx)?;
-        Ok(Box::into_raw(Box::new(conn)))
+        let mut slot = listener
+            .pending_accept
+            .lock()
+            .map_err(|_| Error::Disconnected)?;
+        if slot.is_none() {
+            let tx = listener.context.create_cq()?;
+            let rx = listener.context.create_cq()?;
+            let req = listener.listener.begin_accept(&tx, &rx)?;
+            *slot = Some(PendingAccept { req, tx, rx });
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let polled = {
+                let pending = slot.as_mut().expect("pending accept");
+                pending.req.poll()
+            };
+            match polled {
+                Ok(Some(qp)) => {
+                    let pending = slot.take().expect("pending accept");
+                    let conn =
+                        Usb4RpcConnection::new(&listener.context, qp, pending.tx, pending.rx)?;
+                    return Ok(Box::into_raw(Box::new(conn)));
+                }
+                Ok(None) => {
+                    if start.elapsed() >= TIMEOUT {
+                        return Err(Error::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Err(err) => {
+                    slot.take();
+                    return Err(err);
+                }
+            }
+        }
     })
 }
 
@@ -783,6 +853,7 @@ pub unsafe extern "C" fn usb4_rpc_stage_send(
         // SAFETY: a non-null transaction handle is live for this call.
         let txn = unsafe { txn.as_ref() }.ok_or(Error::Stale)?;
         if len == 0 {
+            txn.use_stream(|_| Ok(()))?;
             return Ok(true);
         }
         if data.is_null() || len > isize::MAX as usize {
@@ -842,6 +913,7 @@ unsafe fn receive_raw(
         // SAFETY: a non-null transaction handle is live for this call.
         let txn = unsafe { txn.as_ref() }.ok_or(Error::Stale)?;
         if len == 0 {
+            txn.use_stream(|_| Ok(()))?;
             return Ok(true);
         }
         if data.is_null() || len > isize::MAX as usize {
@@ -967,5 +1039,14 @@ mod tests {
         assert_eq!(remaining, 0);
         assert_eq!(tx_head, 0);
         assert_eq!(batches.iter().map(|&(_, b)| b).sum::<usize>(), 64);
+    }
+
+    #[test]
+    fn open_context_empty_path_uses_default_socket() {
+        let empty = std::ffi::CString::new("").unwrap();
+        // SAFETY: empty NUL-terminated C string lives for this call.
+        let res = unsafe { open_context(empty.as_ptr()) };
+        // On a host without a running daemon, both empty and null follow the default path.
+        assert!(res.is_err() == Context::open_default().is_err());
     }
 }
