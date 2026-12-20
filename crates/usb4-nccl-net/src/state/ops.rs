@@ -785,9 +785,7 @@ impl State {
             }
             Ok(())
         })();
-        if mutated
-            && let Ok(slot) = self.requests.get_mut(rid)
-        {
+        if mutated && let Ok(slot) = self.requests.get_mut(rid) {
             *slot = r;
         }
         step?;
