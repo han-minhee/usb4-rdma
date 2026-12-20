@@ -1,7 +1,7 @@
 use super::rma::{self, Job as RmaJob, PendingRmaReply, RMA_MAX_CHUNK, Request as RmaRequest};
 use super::wire::{
     ADDRESS_BYTES, Address, EAGER_LIMIT, HELLO_BYTES, Header, Kind, Link, MAX_MESSAGE, Transport,
-    USB_BULK_CHUNK, Usb, invalid, sdk,
+    Usb, invalid, sdk,
 };
 use crate::{
     AccessFlags, CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
@@ -217,9 +217,12 @@ impl Endpoint {
         };
         #[cfg(not(target_os = "linux"))]
         let local_listener = {
+            use std::os::unix::fs::PermissionsExt;
             let path = local_socket_path(address);
             let _ = std::fs::remove_file(&path);
-            UnixListener::bind(&path)?
+            let l = UnixListener::bind(&path)?;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            l
         };
         local_listener.set_nonblocking(true)?;
         let last_local_accept = Instant::now()
@@ -331,7 +334,7 @@ impl Endpoint {
             tag: operation.tag,
             tagged: operation.tagged,
             context: operation.context,
-            notify: operation.notify && !inject,
+            notify: operation.notify,
             inject: bytes,
             offered: false,
             transmitted: false,
@@ -528,19 +531,20 @@ impl Endpoint {
                     active = true;
                 }
             }
-            while let Some(id) = session.link.take_sent_tag()
-                && let Some(send) = self.sends.iter_mut().find(|s| s.id == id && s.notify)
-            {
-                // One-sided RDMA_WRITE_WITH_IMM placed the payload directly in
-                // the peer's receive MR; notify the caller while Done/ack_eager returns credit.
-                self.completions.push_back(send_completion(send, 0));
-                send.transmitted = true;
-                active = true;
+            while let Some(id) = session.link.take_sent_tag() {
+                if let Some(send) = self.sends.iter_mut().find(|s| s.id == id && s.notify) {
+                    // One-sided RDMA_WRITE_WITH_IMM placed the payload directly in
+                    // the peer's receive MR; notify the caller while Done/ack_eager returns credit.
+                    self.completions.push_back(send_completion(send, 0));
+                    send.transmitted = true;
+                    active = true;
+                }
             }
             if let Some((header, body)) = session.link.incoming() {
                 if let Some(peer) = session.peer {
                     if session.link.is_rdma_ready() {
-                        self.inbound(peer, header, body)?;
+                        let max_chunk = session.link.payload_capacity();
+                        self.inbound(peer, header, body, max_chunk)?;
                         session.link.consume();
                         active = true;
                     }
@@ -859,7 +863,18 @@ impl Endpoint {
             link.stage(header, &[])?;
             return Ok(true);
         }
-        if let Some(reply) = self.peers[peer].rma_reply {
+        if let Some(mut reply) = self.peers[peer].rma_reply {
+            if reply.status == 0
+                && reply.len != 0
+                && self
+                    .memory
+                    .can_read(reply.key, reply.offset, reply.len)
+                    .is_err()
+            {
+                reply.status = ACCESS;
+                reply.len = 0;
+                self.peers[peer].rma_reply = Some(reply);
+            }
             let mut header = reply.header();
             let can_send = if header.body <= EAGER_LIMIT {
                 link.can_send_small()
@@ -970,7 +985,7 @@ impl Endpoint {
             }
             return Ok(true);
         }
-        if link.usb_node().is_none() && self.peers[peer].pending_eager_acks > 0 {
+        if self.peers[peer].pending_eager_acks > 0 {
             let mut header = Header::control(Kind::Credit, 0, 0);
             self.attach_eager_ack(peer, &mut header);
             link.stage(header, &[])?;
@@ -979,7 +994,7 @@ impl Endpoint {
         Ok(false)
     }
 
-    fn inbound(&mut self, peer: usize, h: Header, body: &[u8]) -> io::Result<()> {
+    fn inbound(&mut self, peer: usize, h: Header, body: &[u8], max_chunk: usize) -> io::Result<()> {
         match h.kind {
             Kind::Offer | Kind::Eager => {
                 let len = if h.kind == Kind::Eager {
@@ -1104,12 +1119,7 @@ impl Endpoint {
                 if peer.rma_reply.is_some() {
                     return Err(invalid());
                 }
-                peer.rma_reply = Some(rma::parse_target(
-                    &mut self.memory,
-                    h,
-                    body,
-                    USB_BULK_CHUNK,
-                )?);
+                peer.rma_reply = Some(rma::parse_target(&mut self.memory, h, body, max_chunk)?);
             }
             Kind::RmaResult => {
                 let index = self

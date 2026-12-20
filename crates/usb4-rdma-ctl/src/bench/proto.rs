@@ -115,12 +115,22 @@ pub fn send_json<T: Serialize>(stream: &mut TcpStream, msg: &T) -> anyhow::Resul
     Ok(())
 }
 
+const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+
 pub fn recv_json<T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<TcpStream>,
 ) -> anyhow::Result<T> {
+    use std::io::Read;
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
+    let n = reader
+        .by_ref()
+        .take((MAX_CONTROL_LINE_BYTES + 1) as u64)
+        .read_line(&mut line)?;
     anyhow::ensure!(n > 0, "control connection closed");
+    anyhow::ensure!(
+        n <= MAX_CONTROL_LINE_BYTES && line.ends_with('\n'),
+        "control message exceeds {MAX_CONTROL_LINE_BYTES} bytes or is truncated"
+    );
     Ok(serde_json::from_str(&line)?)
 }
 
@@ -141,5 +151,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn recv_json_rejects_oversized_control_line() {
+        use std::{
+            io::{BufReader, Write},
+            net::{TcpListener, TcpStream},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let payload = format!("\"{}\"\n", "a".repeat(super::MAX_CONTROL_LINE_BYTES + 16));
+            let _ = s.write_all(payload.as_bytes());
+        });
+        let (server, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(super::recv_json::<String>(&mut reader).is_err());
+        t.join().unwrap();
     }
 }

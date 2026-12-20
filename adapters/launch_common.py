@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -12,13 +13,20 @@ import subprocess
 import sys
 from pathlib import Path
 
+_IFNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+_SUBNET_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+
+def _lib_path_var():
+    return "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+
 
 def default_socket():
     if env_sock := os.environ.get("USB4_RDMA_SOCKET"):
         return env_sock
     if xdg := os.environ.get("XDG_RUNTIME_DIR"):
         return str(Path(xdg) / "usb4-rdma/node.sock")
-    return f"/tmp/usb4-rdma-{os.getuid()}/node.sock"
+    return f"/tmp/usb4-rdma-{os.geteuid()}/node.sock"
 
 
 def read_links(ctl, socket_path):
@@ -26,9 +34,9 @@ def read_links(ctl, socket_path):
         try:
             return json.loads(subprocess.check_output(
                 [ctl, "monitor", "--socket", socket_path, "--links"],
-                text=True, stderr=subprocess.DEVNULL,
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
             ))
-        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             pass
     return None
 
@@ -43,11 +51,11 @@ def print_link_delta(before, after, per_link):
     if per_link and new and len(old) == len(new):
         parts = []
         for idx, (previous, current) in enumerate(zip(old, new)):
-            tx = current.get("tx_payload_bytes", current.get("tx", 0)) - previous.get(
-                "tx_payload_bytes", previous.get("tx", 0)
+            tx = current.get("submitted_payload_bytes", current.get("tx_payload_bytes", current.get("tx", 0))) - previous.get(
+                "submitted_payload_bytes", previous.get("tx_payload_bytes", previous.get("tx", 0))
             )
-            rx = current.get("rx_payload_bytes", current.get("rx", 0)) - previous.get(
-                "rx_payload_bytes", previous.get("rx", 0)
+            rx = current.get("received_payload_bytes", current.get("rx_payload_bytes", current.get("rx", 0))) - previous.get(
+                "received_payload_bytes", previous.get("rx_payload_bytes", previous.get("rx", 0))
             )
             parts.append(f"link{idx}(tx={tx},rx={rx})")
         print(f"[usb4-rdma] per-link deltas: {' '.join(parts)}", file=sys.stderr)
@@ -73,8 +81,9 @@ def parse_launch_args(parser):
 def base_env(args):
     env = os.environ.copy()
     if args.lib_dir:
-        prev = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{args.lib_dir}:{prev}" if prev else args.lib_dir
+        var = _lib_path_var()
+        prev = env.get(var, "")
+        env[var] = f"{args.lib_dir}:{prev}" if prev else args.lib_dir
     if args.socket:
         env["USB4_RDMA_SOCKET"] = args.socket
     return env
@@ -88,15 +97,20 @@ def check_env(args, env, plugin, hint):
             errors.append(f"daemon socket '{sock}' exists but is not a Unix socket")
     except OSError as exc:
         errors.append(f"daemon socket '{sock}' not accessible: {exc}")
-    dirs = env.get("LD_LIBRARY_PATH", "").split(":")
+    var = _lib_path_var()
+    dirs = env.get(var, "").split(":")
     if args.lib_dir and args.lib_dir not in dirs:
         dirs.insert(0, args.lib_dir)
     if not any(Path(d, plugin).exists() for d in dirs if d):
-        errors.append(f"{plugin} not found in LD_LIBRARY_PATH ({hint})")
-    if args.oob_iface and not Path(f"/sys/class/net/{args.oob_iface}").exists():
-        errors.append(
-            f"OOB interface '{args.oob_iface}' not found (start usb4-rdmad with --oob-iface {args.oob_iface})"
-        )
+        errors.append(f"{plugin} not found in {var} ({hint})")
+    oob_iface = getattr(args, "oob_iface", "")
+    if oob_iface:
+        if not _IFNAME_RE.match(oob_iface):
+            errors.append(f"OOB interface name '{oob_iface}' is invalid")
+        elif not Path(f"/sys/class/net/{oob_iface}").exists():
+            errors.append(
+                f"OOB interface '{oob_iface}' not found (start usb4-rdmad with --oob-iface {oob_iface})"
+            )
     for error in errors:
         print(f"[check-env] FAIL: {error}", file=sys.stderr)
     return not errors
@@ -113,9 +127,34 @@ def launch(args, env, cmd, display_keys, *, model_error="", per_link=False):
 
     sock = args.monitor_socket or env.get("USB4_RDMA_SOCKET") or default_socket()
     before = read_links(args.ctl_bin, sock)
-    rc = subprocess.call(cmd, env=env)
+    try:
+        rc = subprocess.call(cmd, env=env)
+    except FileNotFoundError as exc:
+        print(f"error: failed to launch '{cmd[0]}': {exc}", file=sys.stderr)
+        return 127
     print_link_delta(before, read_links(args.ctl_bin, sock), per_link)
     return rc
+
+
+def _validate_net_args(args):
+    if not _SUBNET_RE.match(args.oob_subnet) or any(
+        int(o) > 255 for o in args.oob_subnet.split(".")
+    ):
+        raise SystemExit(f"error: invalid --oob-subnet '{args.oob_subnet}'")
+    if args.nnodes < 1:
+        raise SystemExit("error: --nnodes must be >= 1")
+    if not (0 <= args.node_rank < args.nnodes):
+        raise SystemExit("error: --node-rank must satisfy 0 <= rank < nnodes")
+    if not (1 <= args.master_port <= 65535):
+        raise SystemExit("error: --master-port must be between 1 and 65535")
+    if args.buffsize <= 0:
+        raise SystemExit("error: --buffsize must be positive")
+    if args.channels <= 0:
+        raise SystemExit("error: --channels must be positive")
+    if args.ifname and not _IFNAME_RE.match(args.ifname):
+        raise SystemExit(f"error: invalid --ifname '{args.ifname}'")
+    if args.oob_iface and not _IFNAME_RE.match(args.oob_iface):
+        raise SystemExit(f"error: invalid --oob-iface '{args.oob_iface}'")
 
 
 def net_main(description, build_command, *, vllm=False):
@@ -138,6 +177,7 @@ def net_main(description, build_command, *, vllm=False):
     parser.add_argument("--buffsize", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--channels", type=int, default=4)
     args = parse_launch_args(parser)
+    _validate_net_args(args)
 
     options = {
         "NCCL_NET": "Usb4Rdma",
@@ -159,7 +199,7 @@ def net_main(description, build_command, *, vllm=False):
     effective_ifname = args.ifname or args.oob_iface
     if effective_ifname:
         env["GLOO_SOCKET_IFNAME"] = effective_ifname
-        env.setdefault("NCCL_SOCKET_IFNAME", effective_ifname)
+        env["NCCL_SOCKET_IFNAME"] = effective_ifname
     if args.check_env:
         plugin = "librccl-net-usb4.so" if args.backend == "rocm" else "libnccl-net-usb4.so"
         if not check_env(args, env, plugin, f"copy target/release/libusb4_net.so to {plugin}"):

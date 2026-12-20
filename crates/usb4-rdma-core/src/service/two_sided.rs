@@ -67,6 +67,12 @@ impl ServiceState {
                             Err(
                                 Error::AccessViolation | Error::UnsupportedAccess | Error::Stale,
                             ) => {
+                                if d.listener != 0
+                                    && let Some(conn) =
+                                        self.connections.get_mut(&(d.peer, d.connection))
+                                {
+                                    conn.next_send += 1;
+                                }
                                 self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
                                 return Ok(true);
                             }
@@ -99,14 +105,14 @@ impl ServiceState {
                         .unwrap()
                         .next_send += 1;
                 }
-                if registered {
+                if d.local_mr_id != 0 && !j.mr_pinned {
                     if self
                         .mrs
                         .begin_local_transfer(
                             ci,
                             d.local_mr_id,
                             d.local_offset,
-                            d.total,
+                            if registered { d.total } else { d.length as u64 },
                             AccessFlags::LOCAL_READ,
                         )
                         .is_err()
@@ -115,7 +121,7 @@ impl ServiceState {
                         return Ok(true);
                     }
                     j.mr_pinned = true;
-                    if send_len > WINDOW {
+                    if registered && send_len > WINDOW {
                         self.pipe_sends.insert((ci, si), PipeSendState::new());
                     }
                 }
@@ -157,7 +163,14 @@ impl ServiceState {
                     let mrs = &self.mrs;
                     let mut fill =
                         |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
-                    fabric.try_send_direct_at(h, n, now, &mut fill)?
+                    match fabric.try_send_direct_at(h, n, now, &mut fill) {
+                        Ok(b) => b,
+                        Err(Error::AccessViolation | Error::UnsupportedAccess | Error::Stale) => {
+                            self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
+                            return Ok(true);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     let ipc = &self.clients[ci].as_ref().unwrap().ipc;
                     let off = j.cursor + j.progress;
@@ -318,10 +331,11 @@ impl ServiceState {
         }
         if j.phase == 0 {
             // Check for a pending RDMA_WRITE_WITH_IMM immediate notification first.
-            if let Some(pos) = self
-                .imm_notices
-                .iter()
-                .position(|n| n.peer == d.peer && n.connection == d.connection)
+            if !self.imm_notices.is_empty()
+                && let Some(pos) = self
+                    .imm_notices
+                    .iter()
+                    .position(|n| n.peer == d.peer && n.connection == d.connection)
             {
                 let notice = self.imm_notices.remove(pos).unwrap();
                 let mut reply = j.d;
@@ -332,20 +346,24 @@ impl ServiceState {
                 self.complete(ci, si, reply, STATUS_OK)?;
                 return Ok(true);
             }
-            if let Some((i, _)) = self
-                .rts
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.header.source == d.peer
-                        && r.header.connection == d.connection
-                        && r.header.tag_or_imm == d.tag_or_imm
-                })
-                .min_by_key(|&(idx, r)| (r.header.remote_offset, idx))
+            if !self.rts.is_empty()
+                && let Some((i, _)) = self
+                    .rts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        r.header.source == d.peer
+                            && r.header.connection == d.connection
+                            && r.header.tag_or_imm == d.tag_or_imm
+                    })
+                    .min_by_key(|&(idx, r)| (r.header.remote_offset, idx))
             {
                 let entry = self.rts.remove(i).unwrap();
                 let h = entry.header;
                 if h.total > d.total
+                    || self
+                        .recv_index
+                        .contains_key(&(d.peer, d.connection, h.request))
                     || (d.local_mr_id != 0
                         && self
                             .mrs

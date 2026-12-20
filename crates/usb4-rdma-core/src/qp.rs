@@ -6,11 +6,10 @@ use crate::{
     rdma::{AccessFlags, EndpointHandle},
 };
 use crate::{
-    context::{CompletionQueue, ContextInner, LocalTarget, OpKind, PendingOp},
+    context::{CompletionQueue, ContextInner, InFlightSlots, LocalTarget, OpKind, PendingOp},
     mr::{BorrowedMr, MrRef, OwnedMr},
 };
 use std::{
-    collections::VecDeque,
     ops::Range,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -43,11 +42,17 @@ impl Listener {
                 )?
                 .ok_or(Error::Exhausted)?;
             let start = Instant::now();
+            let mut last_alive = start;
             while !matches!(st.client.state(slot)?, COMPLETE | FAILED) {
-                if start.elapsed() > Duration::from_secs(5) {
+                let now = Instant::now();
+                if now.saturating_duration_since(start) > Duration::from_secs(5) {
+                    st.reap_slots.push(slot);
                     return Err(Error::Timeout);
                 }
-                st.client.alive()?;
+                if now.saturating_duration_since(last_alive) >= Duration::from_millis(10) {
+                    st.client.alive()?;
+                    last_alive = now;
+                }
                 std::thread::yield_now();
             }
             let d = st.client.finish(slot)?;
@@ -112,6 +117,7 @@ impl Drop for Listener {
         }
         self.closed = true;
         if let Ok(mut st) = self.inner.lock()
+            && st.client.alive().is_ok()
             && let Ok(Some(slot)) = st.client.post(
                 Descriptor {
                     op: OP_CLOSE,
@@ -126,6 +132,9 @@ impl Drop for Listener {
             while start.elapsed() < Duration::from_secs(1) {
                 if matches!(st.client.state(slot), Ok(COMPLETE | FAILED)) {
                     let _ = st.client.finish(slot);
+                    break;
+                }
+                if st.client.alive().is_err() {
                     break;
                 }
                 std::thread::yield_now();
@@ -209,6 +218,37 @@ impl ConnectionRequest {
     }
 }
 
+impl Drop for ConnectionRequest {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take()
+            && let Ok(mut st) = self.inner.lock()
+        {
+            match st.client.state(slot) {
+                Ok(COMPLETE | FAILED) => {
+                    if let Ok(d) = st.client.finish(slot)
+                        && d.status == STATUS_OK
+                        && d.connection != 0
+                        && st.client.alive().is_ok()
+                        && let Ok(Some(close_slot)) = st.client.post(
+                            Descriptor {
+                                op: OP_CLOSE,
+                                peer: d.peer,
+                                connection: d.connection,
+                                ..Default::default()
+                            },
+                            &[],
+                        )
+                    {
+                        st.reap_slots.push(close_slot);
+                    }
+                }
+                Ok(_) => st.reap_slots.push(slot),
+                Err(_) => {}
+            }
+        }
+    }
+}
+
 /// Full-duplex Reliable Connected Queue Pair supporting both two-sided and one-sided RDMA.
 pub struct QueuePair {
     inner: Arc<Mutex<ContextInner>>,
@@ -222,11 +262,18 @@ pub struct QueuePair {
 /// Internal trait unifying address/MR-id resolution for `OwnedMr` and `BorrowedMr`.
 pub trait LocalMr: MrRef {
     fn raw_addr(&self) -> usize;
+    fn context_key(&self) -> usize {
+        0
+    }
 }
 
 impl LocalMr for OwnedMr {
     fn raw_addr(&self) -> usize {
         self.as_ptr() as usize
+    }
+
+    fn context_key(&self) -> usize {
+        Arc::as_ptr(&self.ctx) as usize
     }
 }
 
@@ -243,6 +290,16 @@ impl QueuePair {
 
     pub fn peer_node(&self) -> NodeId {
         self.peer
+    }
+
+    fn check_mr_context<M: LocalMr>(&self, mr: &M) -> Result<()> {
+        let key = mr.context_key();
+        if key != 0 && key != Arc::as_ptr(&self.inner) as usize {
+            return Err(Error::InvalidArg(
+                "memory region belongs to another context",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_range<M: LocalMr>(mr: &M, range: &Range<usize>, need_write: bool) -> Result<usize> {
@@ -269,6 +326,7 @@ impl QueuePair {
         range: Range<usize>,
         tag: u64,
     ) -> Result<()> {
+        self.check_mr_context(mr)?;
         let len = Self::validate_range(mr, &range, false)?;
         let target = if mr.daemon_mr_id() != 0 {
             LocalTarget::SharedMr {
@@ -281,6 +339,7 @@ impl QueuePair {
             }
         };
         let mut st = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        st.can_enqueue()?;
         let id = st.next_op_id;
         st.next_op_id = id.checked_add(1).ok_or(Error::Exhausted)?;
         let seq = {
@@ -304,7 +363,7 @@ impl QueuePair {
             current_window: 0,
             wire_request,
             slot: None,
-            in_flight: VecDeque::new(),
+            in_flight: InFlightSlots::new(),
             posted_zero: false,
             err_status: None,
             started: Instant::now(),
@@ -342,11 +401,13 @@ impl QueuePair {
         tag: u64,
         standing: bool,
     ) -> Result<()> {
+        self.check_mr_context(mr)?;
         let len = Self::validate_range(mr, &range, true)?;
         let target = LocalTarget::RawPtr {
             addr: mr.raw_addr() + range.start,
         };
         let mut st = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        st.can_enqueue()?;
         let id = st.next_op_id;
         st.next_op_id = id.checked_add(1).ok_or(Error::Exhausted)?;
         st.enqueue_op(PendingOp {
@@ -369,7 +430,7 @@ impl QueuePair {
             current_window: 0,
             wire_request: 0,
             slot: None,
-            in_flight: VecDeque::new(),
+            in_flight: InFlightSlots::new(),
             posted_zero: false,
             err_status: None,
             started: Instant::now(),
@@ -393,11 +454,17 @@ impl QueuePair {
             )?
             .ok_or(Error::Exhausted)?;
         let start = Instant::now();
+        let mut last_alive = start;
         while !matches!(st.client.state(slot)?, COMPLETE | FAILED) {
-            if start.elapsed() > Duration::from_secs(3) {
+            let now = Instant::now();
+            if now.saturating_duration_since(start) > Duration::from_secs(3) {
+                st.reap_slots.push(slot);
                 return Err(Error::Timeout);
             }
-            st.client.alive()?;
+            if now.saturating_duration_since(last_alive) >= Duration::from_millis(10) {
+                st.client.alive()?;
+                last_alive = now;
+            }
             std::thread::yield_now();
         }
         let d = st.client.finish(slot)?;
@@ -446,7 +513,11 @@ impl QueuePair {
         remote_offset: u64,
         imm: Option<u64>,
     ) -> Result<()> {
+        self.check_mr_context(mr)?;
         let len = Self::validate_range(mr, &range, false)?;
+        if remote_offset.checked_add(len as u64).is_none() {
+            return Err(Error::InvalidArg("remote offset overflow"));
+        }
         let target = if mr.daemon_mr_id() != 0 {
             LocalTarget::SharedMr {
                 mr_id: mr.daemon_mr_id(),
@@ -458,6 +529,7 @@ impl QueuePair {
             }
         };
         let mut st = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        st.can_enqueue()?;
         let id = st.next_op_id;
         st.next_op_id = id.checked_add(1).ok_or(Error::Exhausted)?;
         st.enqueue_op(PendingOp {
@@ -479,7 +551,7 @@ impl QueuePair {
             current_window: 0,
             wire_request: 0,
             slot: None,
-            in_flight: VecDeque::new(),
+            in_flight: InFlightSlots::new(),
             posted_zero: false,
             err_status: None,
             started: Instant::now(),
@@ -496,7 +568,11 @@ impl QueuePair {
         rkey: u64,
         remote_offset: u64,
     ) -> Result<()> {
+        self.check_mr_context(mr)?;
         let len = Self::validate_range(mr, &range, true)?;
+        if remote_offset.checked_add(len as u64).is_none() {
+            return Err(Error::InvalidArg("remote offset overflow"));
+        }
         let target = if mr.daemon_mr_id() != 0 {
             LocalTarget::SharedMr {
                 mr_id: mr.daemon_mr_id(),
@@ -508,6 +584,7 @@ impl QueuePair {
             }
         };
         let mut st = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        st.can_enqueue()?;
         let id = st.next_op_id;
         st.next_op_id = id.checked_add(1).ok_or(Error::Exhausted)?;
         st.enqueue_op(PendingOp {
@@ -528,11 +605,41 @@ impl QueuePair {
             current_window: 0,
             wire_request: 0,
             slot: None,
-            in_flight: VecDeque::new(),
+            in_flight: InFlightSlots::new(),
             posted_zero: false,
             err_status: None,
             started: Instant::now(),
         })
+    }
+
+    /// Retire any pending operation on this QP matching `wr_id` and queue its IPC slots for reaping.
+    #[doc(hidden)]
+    pub fn cancel_pending_wr(&self, wr_id: u64) {
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
+        let mut i = 0usize;
+        while i < st.ops.len() {
+            if st.ops[i].qp_id == self.connection && st.ops[i].wr_id == wr_id {
+                let mut op = st.ops.swap_remove(i);
+                if let Some(slot) = op.slot.take() {
+                    st.reap_slots.push(slot);
+                }
+                for &(slot, _, _) in op.in_flight.iter() {
+                    st.reap_slots.push(slot);
+                }
+                if let Some(q) = st.qp_ordered_ops.get_mut(&self.connection) {
+                    if let Some(pos) = q.iter().position(|&(qid, _)| qid == op.id) {
+                        q.remove(pos);
+                    }
+                    if q.is_empty() {
+                        st.qp_ordered_ops.remove(&self.connection);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
@@ -542,24 +649,30 @@ impl Drop for QueuePair {
             return;
         }
         self.closed = true;
-        if let Ok(mut st) = self.inner.lock()
-            && let Ok(Some(slot)) = st.client.post(
-                Descriptor {
-                    op: OP_CLOSE,
-                    peer: self.peer,
-                    connection: self.connection,
-                    ..Default::default()
-                },
-                &[],
-            )
-        {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(1) {
-                if matches!(st.client.state(slot), Ok(COMPLETE | FAILED)) {
-                    let _ = st.client.finish(slot);
-                    break;
+        if let Ok(mut st) = self.inner.lock() {
+            st.qp_send_seq.remove(&self.connection);
+            if st.client.alive().is_ok()
+                && let Ok(Some(slot)) = st.client.post(
+                    Descriptor {
+                        op: OP_CLOSE,
+                        peer: self.peer,
+                        connection: self.connection,
+                        ..Default::default()
+                    },
+                    &[],
+                )
+            {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    if matches!(st.client.state(slot), Ok(COMPLETE | FAILED)) {
+                        let _ = st.client.finish(slot);
+                        break;
+                    }
+                    if st.client.alive().is_err() {
+                        break;
+                    }
+                    std::thread::yield_now();
                 }
-                std::thread::yield_now();
             }
         }
     }

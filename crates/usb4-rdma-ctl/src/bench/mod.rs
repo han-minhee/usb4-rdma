@@ -10,7 +10,7 @@ use stats::{
 };
 use std::{
     io::{BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -169,6 +169,9 @@ fn parse_positive_counts(s: &str) -> Result<Vec<usize>> {
         .collect()
 }
 
+const MAX_BENCH_BYTES: usize = 256 * 1024 * 1024;
+const DATA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn normalize_peer(peer: &str) -> String {
     let trimmed = peer.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -177,10 +180,47 @@ fn normalize_peer(peer: &str) -> String {
         }
         return format!("{trimmed}:19400");
     }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => format!("{v4}:19400"),
+            IpAddr::V6(v6) => format!("[{v6}]:19400"),
+        };
+    }
     if trimmed.contains(':') {
         trimmed.to_string()
     } else {
         format!("{trimmed}:19400")
+    }
+}
+
+fn accept_data(listener: &TcpListener, expected_ip: IpAddr) -> Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                let _ = listener.set_nonblocking(false);
+                stream.set_nonblocking(false)?;
+                ensure!(
+                    addr.ip() == expected_ip,
+                    "data connection IP mismatch: got {} expected {expected_ip}",
+                    addr.ip()
+                );
+                setup_tcp_stream(&stream)?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                ensure!(
+                    start.elapsed() < DATA_ACCEPT_TIMEOUT,
+                    "timed out waiting for benchmark data connection"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => {
+                let _ = listener.set_nonblocking(false);
+                return Err(e.into());
+            }
+        }
     }
 }
 
@@ -223,7 +263,7 @@ fn rdma_counters(r: &RdmaPeer) -> Result<(u64, u64)> {
 
 fn rdma_delta(r: &RdmaPeer, start: (u64, u64)) -> Result<(u64, u64)> {
     let end = rdma_counters(r)?;
-    Ok((end.0 - start.0, end.1 - start.1))
+    Ok((end.0.saturating_sub(start.0), end.1.saturating_sub(start.1)))
 }
 
 fn write_pattern_mr(mr: &OwnedMr, off: usize, size: usize, seed: u8) -> Result<u32> {
@@ -288,19 +328,28 @@ fn tcp_allreduce_round(
 
 fn rdma_allreduce_round(
     r: &RdmaPeer,
+    round: usize,
     base_wr: u64,
     bytes: usize,
     imm: u64,
     local_vals: &[f32],
     out_vals: &mut [f32],
 ) -> Result<()> {
+    let needed = bytes
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("AllReduce buffer size overflow"))?;
+    ensure!(
+        needed <= r.mr.len(),
+        "MR must hold send + double-buffered recv halves"
+    );
+    let recv_off = bytes + (round % 2) * bytes;
     r.qp.post_recv(base_wr, &r.dummy_mr, 0..16, 0)?;
     r.qp.post_rdma_write_imm(
         base_wr + 1,
         &r.mr,
         0..bytes,
         r.remote_rkey,
-        bytes as u64,
+        recv_off as u64,
         imm,
     )?;
     let mut got_send = false;
@@ -317,10 +366,9 @@ fn rdma_allreduce_round(
             other => anyhow::bail!("unexpected opcode {other:?}"),
         }
     }
-    ensure!(bytes * 2 <= r.mr.len(), "MR recv range out of bounds");
-    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [bytes..bytes*2]
-    // has been written to the shared MR before this read; range checked above.
-    let recv_slice = unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(bytes), bytes) };
+    // SAFETY: completion of RecvRdmaWithImm guarantees remote write to [recv_off..recv_off+bytes]
+    // has landed in the shared MR before this read; `bytes * 3 <= r.mr.len()` checked above.
+    let recv_slice = unsafe { std::slice::from_raw_parts(r.mr.as_ptr().add(recv_off), bytes) };
     sum_f32_le_slice(local_vals, recv_slice, out_vals);
     Ok(())
 }
@@ -389,7 +437,7 @@ impl AllReduceResult {
             mean_us,
             p50_us,
             p99_us,
-            algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6) / 1e9,
+            algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6).max(1e-9) / 1e9,
             rdma_tx_bytes_delta,
             rdma_rx_bytes_delta,
         }
@@ -436,6 +484,7 @@ impl BandwidthResult {
         inflight: Option<usize>,
         (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
     ) -> Self {
+        let elapsed_secs = elapsed_secs.max(1e-9);
         Self {
             transport: transport.into(),
             op: op.into(),
@@ -489,9 +538,8 @@ fn run_server(
 
     loop {
         let (ctrl, peer_addr) = listener.accept()?;
-        setup_tcp_stream(&ctrl)?;
         eprintln!("client connected from {peer_addr}");
-        if let Err(e) = handle_client(ctrl, local_ip, rdma_socket, mr_bytes) {
+        if let Err(e) = handle_client(ctrl, local_ip, peer_addr.ip(), rdma_socket, mr_bytes) {
             eprintln!("client session ended with error: {e:#}");
             if once {
                 return Err(e);
@@ -506,10 +554,12 @@ fn run_server(
 
 fn handle_client(
     ctrl: TcpStream,
-    local_ip: std::net::IpAddr,
+    local_ip: IpAddr,
+    peer_ip: IpAddr,
     rdma_socket: Option<&PathBuf>,
     mr_bytes: usize,
 ) -> Result<()> {
+    setup_tcp_stream(&ctrl)?;
     let mut writer = ctrl.try_clone()?;
     let mut reader = BufReader::new(ctrl);
 
@@ -589,12 +639,16 @@ fn handle_client(
                 warmup,
                 iters,
             } => {
+                ensure!(size <= MAX_BENCH_BYTES, "TCP ping-pong size exceeds limit");
+                ensure!(
+                    warmup.checked_add(iters).is_some(),
+                    "TCP ping-pong iteration overflow"
+                );
                 if scratch.len() < size {
                     scratch.resize(size, 0);
                 }
                 send_json(&mut writer, &ControlResp::Ready)?;
-                let (mut data, _) = data_listener.accept()?;
-                setup_tcp_stream(&data)?;
+                let mut data = accept_data(&data_listener, peer_ip)?;
                 let buf = &mut scratch[..size];
                 for _ in 0..(warmup + iters) {
                     data.read_exact(buf)?;
@@ -603,16 +657,16 @@ fn handle_client(
                 send_done(
                     &mut writer,
                     crc32fast::hash(buf),
-                    (size as u64) * ((warmup + iters) as u64),
+                    (size as u64).saturating_mul((warmup + iters) as u64),
                 )?;
             }
             ControlReq::TcpUniRecv { size, iters } => {
+                ensure!(size <= MAX_BENCH_BYTES, "TCP uni size exceeds limit");
                 if scratch.len() < size {
                     scratch.resize(size, 0);
                 }
                 send_json(&mut writer, &ControlResp::Ready)?;
-                let (mut data, _) = data_listener.accept()?;
-                setup_tcp_stream(&data)?;
+                let mut data = accept_data(&data_listener, peer_ip)?;
                 let buf = &mut scratch[..size];
                 let mut last_crc = 0u32;
                 for _ in 0..iters {
@@ -620,16 +674,20 @@ fn handle_client(
                     last_crc = crc32fast::hash(buf);
                 }
                 data.write_all(&[1u8])?;
-                send_done(&mut writer, last_crc, (size as u64) * (iters as u64))?;
+                send_done(
+                    &mut writer,
+                    last_crc,
+                    (size as u64).saturating_mul(iters as u64),
+                )?;
             }
             ControlReq::TcpDuplex { size, iters } => {
+                ensure!(size <= MAX_BENCH_BYTES, "TCP duplex size exceeds limit");
                 if scratch.len() < size {
                     scratch.resize(size, 0);
                 }
                 fill_pattern(&mut scratch[..size], 0x5A);
                 send_json(&mut writer, &ControlResp::Ready)?;
-                let (mut rx, _) = data_listener.accept()?;
-                setup_tcp_stream(&rx)?;
+                let mut rx = accept_data(&data_listener, peer_ip)?;
                 let mut tx = rx.try_clone()?;
                 let send_buf = scratch[..size].to_vec();
                 let mut recv_buf = vec![0u8; size];
@@ -644,7 +702,10 @@ fn handle_client(
                         rx.read_exact(&mut recv_buf)?;
                     }
                     sender.join().expect("tcp duplex sender thread")?;
-                    Ok((crc32fast::hash(&recv_buf), (size as u64) * (iters as u64)))
+                    Ok((
+                        crc32fast::hash(&recv_buf),
+                        (size as u64).saturating_mul(iters as u64),
+                    ))
                 })?;
                 send_done(&mut writer, crc, total)?;
             }
@@ -694,7 +755,10 @@ fn handle_client(
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 r.remote_rkey = peer_rkey;
-                ensure!(size * 2 <= r.mr.len(), "MR must hold send + recv halves");
+                let needed = size
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow::anyhow!("RDMA duplex size overflow"))?;
+                ensure!(needed <= r.mr.len(), "MR must hold send + recv halves");
                 write_pattern_mr(&r.mr, 0, size, 0x3C)?;
                 send_json(&mut writer, &ControlResp::Ready)?;
                 // Wait for the initiator's starting counters before sending any payload.
@@ -741,14 +805,20 @@ fn handle_client(
                 warmup,
                 iters,
             } => {
-                let bytes = elems * 4;
+                let bytes = elems
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("AllReduce size overflow"))?;
+                ensure!(bytes <= MAX_BENCH_BYTES, "AllReduce size exceeds limit");
+                ensure!(
+                    warmup.checked_add(iters).is_some(),
+                    "AllReduce iteration overflow"
+                );
                 let local_vals = vec![2.0f32; elems];
                 let send_bytes: Vec<u8> = local_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let mut recv_bytes = vec![0u8; bytes];
                 let mut out_vals = vec![0.0f32; elems];
                 send_json(&mut writer, &ControlResp::Ready)?;
-                let (mut data, _) = data_listener.accept()?;
-                setup_tcp_stream(&data)?;
+                let mut data = accept_data(&data_listener, peer_ip)?;
                 for _ in 0..(warmup + iters) {
                     tcp_allreduce_round(
                         &mut data,
@@ -774,8 +844,20 @@ fn handle_client(
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 r.remote_rkey = peer_rkey;
-                let bytes = elems * 4;
-                ensure!(bytes * 2 <= r.mr.len(), "MR must hold send + recv halves");
+                let bytes = elems
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("AllReduce size overflow"))?;
+                let needed = bytes
+                    .checked_mul(3)
+                    .ok_or_else(|| anyhow::anyhow!("AllReduce buffer size overflow"))?;
+                ensure!(
+                    needed <= r.mr.len(),
+                    "MR must hold send + double-buffered recv halves"
+                );
+                ensure!(
+                    warmup.checked_add(iters).is_some(),
+                    "AllReduce iteration overflow"
+                );
                 let local_vals = vec![2.0f32; elems];
                 let send_bytes: Vec<u8> = local_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
                 r.mr.write_bytes(0, &send_bytes)?;
@@ -784,6 +866,7 @@ fn handle_client(
                 for i in 0..(warmup + iters) {
                     rdma_allreduce_round(
                         r,
+                        i,
                         50_000 + (i as u64) * 2,
                         bytes,
                         i as u64,
@@ -807,7 +890,7 @@ fn handle_client(
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 ensure!(size <= r.mr.len(), "size exceeds server MR");
                 let slots = (r.mr.len() / size.max(1)).clamp(1, 16);
-                let recv_depth = iters.min(16);
+                let recv_depth = iters.min(slots);
                 let mut posted = 0usize;
                 while posted < recv_depth {
                     let off = (posted % slots) * size;
@@ -858,8 +941,11 @@ fn handle_client(
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
                 r.remote_rkey = peer_rkey;
+                let needed = bulk_size
+                    .checked_add(lat_size)
+                    .ok_or_else(|| anyhow::anyhow!("mixed size overflow"))?;
                 ensure!(
-                    bulk_size + lat_size <= r.mr.len(),
+                    needed <= r.mr.len(),
                     "MR must hold bulk + mixed latency regions"
                 );
                 let listener = r
@@ -877,6 +963,9 @@ fn handle_client(
                     lat_qp.post_send(wr + 1, &r.mr, lat_off..(lat_off + lat_size), 2)?;
                     poll_exact(&lat_cq, wr + 1)?;
                 }
+                // Wait for initiator's finish barrier after its bulk thread joins.
+                lat_qp.post_recv(109_999, &r.dummy_mr, 0..16, 0x99)?;
+                poll_exact(&lat_cq, 109_999)?;
                 let crc = read_crc_mr(&r.mr, 0, bulk_size)?;
                 send_done(&mut writer, crc, bulk_size as u64)?;
             }
@@ -884,6 +973,7 @@ fn handle_client(
                 let r = rdma_state
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("RDMA not initialized"))?;
+                ensure!(iters > 0, "idle-wake iteration count must be positive");
                 ensure!(size <= r.mr.len(), "size exceeds server MR");
                 for i in 0..iters {
                     let wr = 110_000 + (i as u64) * 2;
@@ -1011,7 +1101,7 @@ struct ClientOpts<'a> {
 struct ClientSession<'a> {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
-    data_addr: String,
+    data_addr: SocketAddr,
     rdma: Option<RdmaPeer>,
     want_tcp: bool,
     report: BenchReport,
@@ -1038,7 +1128,7 @@ impl ClientSession<'_> {
     }
 
     fn connect_data(&self) -> Result<TcpStream> {
-        let stream = TcpStream::connect(&self.data_addr)?;
+        let stream = TcpStream::connect(self.data_addr)?;
         setup_tcp_stream(&stream)?;
         Ok(stream)
     }
@@ -1150,6 +1240,14 @@ impl ClientSession<'_> {
                 ));
 
                 // Two-sided SEND/RECV ping-pong (half-RTT)
+                let expected_echo_crc = {
+                    let r = self.rdma()?;
+                    ensure!(
+                        size.checked_mul(2).is_some_and(|n| n <= r.mr.len()),
+                        "MR must hold disjoint send + recv buffers for send/recv ping-pong"
+                    );
+                    write_pattern_mr(&r.mr, 0, size, 0x33)?
+                };
                 self.req_ready(&ControlReq::RdmaSendPingPong {
                     size,
                     warmup,
@@ -1161,16 +1259,20 @@ impl ClientSession<'_> {
                     let mut samples = Vec::with_capacity(lat_iters);
                     for i in 0..(warmup + lat_iters) {
                         let wr = 3000 + (i as u64) * 2;
+                        r.qp.post_recv(wr + 1, &r.mr, size..(size * 2), 2)?;
                         let t0 = Instant::now();
                         r.qp.post_send(wr, &r.mr, 0..size, 1)?;
-                        poll_exact(&r.cq, wr)?;
-                        r.qp.post_recv(wr + 1, &r.mr, 0..size, 2)?;
-                        poll_exact(&r.cq, wr + 1)?;
+                        poll_send_recv(&r.cq, wr, wr + 1, false, "send_recv latency")?;
                         if i >= warmup {
                             samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
                         }
                     }
-                    (samples, rdma_delta(r, start)?)
+                    let delta = rdma_delta(r, start)?;
+                    ensure!(
+                        read_crc_mr(&r.mr, size, size)? == expected_echo_crc,
+                        "RDMA SEND/RECV echo CRC mismatch"
+                    );
+                    (samples, delta)
                 };
                 let _ = self.recv_done()?;
                 self.report.latency.push(LatencyResult::from_samples(
@@ -1242,7 +1344,14 @@ impl ClientSession<'_> {
                     Ok(())
                 })?;
                 let elapsed = t0.elapsed().as_secs_f64();
-                let _ = self.recv_done()?;
+                let (server_crc, _) = self.recv_done()?;
+                let mut expected_peer = vec![0u8; size];
+                fill_pattern(&mut expected_peer, 0x5A);
+                ensure!(
+                    recv_buf == expected_peer,
+                    "TCP duplex client received payload mismatch"
+                );
+                ensure!(server_crc == expected_crc, "TCP duplex server CRC mismatch");
                 self.report.bandwidth.push(BandwidthResult::from_transfer(
                     "ethernet",
                     "tcp_duplex",
@@ -1263,6 +1372,8 @@ impl ClientSession<'_> {
                 let (expected_crc, elapsed, delta) = {
                     let r = self.rdma()?;
                     let expected_crc = write_pattern_mr(&r.mr, 0, size, 0x88)?;
+                    r.qp.post_rdma_write(3999, &r.mr, 0..size, r.remote_rkey, 0)?;
+                    poll_exact(&r.cq, 3999)?;
                     let start = rdma_counters(r)?;
                     let t0 = Instant::now();
                     drive_pipelined_cq(
@@ -1313,12 +1424,14 @@ impl ClientSession<'_> {
                 let (elapsed, verified_crc32, delta) = {
                     let r = self.rdma()?;
                     let read_slots = depth.min(r.mr.len() / size.max(1)).max(1);
+                    r.qp.post_rdma_read(4999, &r.mr, 0..size, r.remote_rkey, 0)?;
+                    poll_exact(&r.cq, 4999)?;
                     let start = rdma_counters(r)?;
                     let t0 = Instant::now();
                     drive_pipelined_cq(
                         &r.cq,
                         iters,
-                        depth,
+                        read_slots,
                         |posted| {
                             let off = (posted % read_slots) * size;
                             r.qp.post_rdma_read(
@@ -1431,8 +1544,8 @@ impl ClientSession<'_> {
                     );
                     ensure!(
                         server_bytes == total_bytes
-                            && delta.0 == total_bytes
-                            && delta.1 == total_bytes,
+                            && delta.0 >= total_bytes
+                            && delta.1 >= total_bytes,
                         "RDMA duplex byte mismatch: responder={server_bytes} tx={} rx={} expected={total_bytes}",
                         delta.0,
                         delta.1,
@@ -1521,6 +1634,7 @@ impl ClientSession<'_> {
                         let t0 = Instant::now();
                         rdma_allreduce_round(
                             r,
+                            i,
                             60_000 + (i as u64) * 2,
                             bytes,
                             i as u64,
@@ -1655,14 +1769,47 @@ impl ClientSession<'_> {
                     .ok_or_else(|| anyhow::anyhow!("missing server handle"))?;
                 let lat_cq = r.ctx.create_cq()?;
                 let lat_qp = r.pd.connect(server_handle, &lat_cq, &lat_cq)?;
+                let lat_mr = r.pd.alloc_mr(
+                    lat_size.max(64),
+                    AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE,
+                )?;
+                write_pattern_mr(&lat_mr, 0, lat_size, 0x22)?;
                 let start = rdma_counters(r)?;
                 let stop_bulk = AtomicBool::new(false);
                 let bulk_started = AtomicBool::new(false);
                 let bulk_depth = inflight.clamp(1, 32);
-                let lat_off = mixed_bulk_size;
 
                 let ((bulk_done, bulk_secs), samples) = std::thread::scope(|s| -> Result<_> {
-                    let bulk_handle = s.spawn(|| -> Result<(usize, f64)> {
+                    let lat_qp_ref = &lat_qp;
+                    let lat_cq_ref = &lat_cq;
+                    let stop_ref = &stop_bulk;
+                    let started_ref = &bulk_started;
+                    let lat_handle = s.spawn(move || -> Result<(Vec<f64>, OwnedMr)> {
+                        struct StopOnDrop<'a>(&'a AtomicBool);
+                        impl Drop for StopOnDrop<'_> {
+                            fn drop(&mut self) {
+                                self.0.store(true, Ordering::Release);
+                            }
+                        }
+                        let _stop_guard = StopOnDrop(stop_ref);
+                        while !started_ref.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        let mut samples = Vec::with_capacity(lat_iters);
+                        for i in 0..total_lat_iters {
+                            let wr = 108_000 + (i as u64) * 2;
+                            lat_qp_ref.post_recv(wr, &lat_mr, 0..lat_size, 2)?;
+                            let t0 = Instant::now();
+                            lat_qp_ref.post_send(wr + 1, &lat_mr, 0..lat_size, 1)?;
+                            poll_send_recv(lat_cq_ref, wr + 1, wr, false, "mixed latency")?;
+                            if i >= warmup {
+                                samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
+                            }
+                        }
+                        Ok((samples, lat_mr))
+                    });
+
+                    let bulk_res = (|| -> Result<(usize, f64)> {
                         let bt0 = Instant::now();
                         let mut next_post = 0usize;
                         let mut completed = 0usize;
@@ -1692,34 +1839,14 @@ impl ClientSession<'_> {
                             completed += 1;
                         }
                         Ok((completed, bt0.elapsed().as_secs_f64()))
-                    });
-
-                    let lat_res = (|| -> Result<Vec<f64>> {
-                        while !bulk_started.load(Ordering::Acquire) {
-                            if bulk_handle.is_finished() {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
-                        let mut samples = Vec::with_capacity(lat_iters);
-                        for i in 0..total_lat_iters {
-                            let wr = 108_000 + (i as u64) * 2;
-                            lat_qp.post_recv(wr, &r.mr, lat_off..(lat_off + lat_size), 2)?;
-                            let t0 = Instant::now();
-                            lat_qp.post_send(wr + 1, &r.mr, lat_off..(lat_off + lat_size), 1)?;
-                            poll_send_recv(&lat_cq, wr + 1, wr, false, "mixed latency")?;
-                            if i >= warmup {
-                                samples.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
-                            }
-                        }
-                        Ok(samples)
                     })();
-
-                    stop_bulk.store(true, Ordering::Release);
-                    let bulk_res = bulk_handle
+                    bulk_started.store(true, Ordering::Release);
+                    let (samples, lat_mr) = lat_handle
                         .join()
-                        .map_err(|_| anyhow::anyhow!("mixed bulk thread panicked"))??;
-                    Ok((bulk_res, lat_res?))
+                        .map_err(|_| anyhow::anyhow!("mixed latency thread panicked"))??;
+                    lat_qp.post_send(109_999, &lat_mr, 0..16, 0x99)?;
+                    poll_exact(&lat_cq, 109_999)?;
+                    Ok((bulk_res?, samples))
                 })?;
                 ((bulk_done, bulk_secs), samples, rdma_delta(r, start)?)
             };
@@ -1807,6 +1934,7 @@ impl ClientSession<'_> {
             let r = self.rdma()?;
             (r.mr.len().min(r.remote_mr_len) / 2, r.mr.rkey())
         };
+        ensure!(cap >= 128, "MR too small for verify suite (need >= 256 B)");
         let sizes: Vec<usize> = VERIFY_BOUNDARY_SIZES
             .iter()
             .copied()
@@ -2064,7 +2192,9 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
     let rdma = if want_rdma {
         ensure!(rdma_avail, "server does not have RDMA enabled");
         let (ctx, cq, pd, mr, dummy_mr) = local_ctx_mr.take().unwrap();
-        let handle = EndpointHandle::from_bytes(&server_handle.expect("server handle"))?;
+        let handle = EndpointHandle::from_bytes(
+            &server_handle.context("missing server handle in HelloAck")?,
+        )?;
         let qp = pd.connect(&handle, &cq, &cq)?;
         Some(RdmaPeer {
             ctx,
@@ -2073,7 +2203,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
             qp,
             mr,
             dummy_mr,
-            remote_rkey: server_rkey.expect("server rkey"),
+            remote_rkey: server_rkey.context("missing server rkey in HelloAck")?,
             remote_mr_len: server_mr_len.unwrap_or(opts.mr_bytes),
             listener: None,
             server_handle: Some(handle),
@@ -2085,7 +2215,7 @@ fn run_client(opts: ClientOpts<'_>) -> Result<()> {
     let mut session = ClientSession {
         writer,
         reader,
-        data_addr: format!("{peer_ip}:{data_port}"),
+        data_addr: SocketAddr::new(peer_ip, data_port),
         rdma,
         want_tcp,
         report: BenchReport {
@@ -2225,6 +2355,8 @@ mod tests {
         assert_eq!(normalize_peer("198.51.100.2:20000"), "198.51.100.2:20000");
         assert_eq!(normalize_peer("[::1]:19400"), "[::1]:19400");
         assert_eq!(normalize_peer("[::1]"), "[::1]:19400");
+        assert_eq!(normalize_peer("::1"), "[::1]:19400");
+        assert_eq!(normalize_peer("fe80::1"), "[fe80::1]:19400");
         assert_eq!(
             parse_sizes("64,4K,1M").unwrap(),
             vec![64, 4096, 1024 * 1024]

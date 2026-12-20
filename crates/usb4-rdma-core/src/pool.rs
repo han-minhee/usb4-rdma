@@ -2,7 +2,9 @@ use crate::{Error, Result};
 
 pub struct Pool<T> {
     slots: Vec<Slot<T>>,
-    cursor: usize,
+    free: Vec<usize>,
+    occupied: usize,
+    exhausted_slots: usize,
 }
 
 struct Slot<T> {
@@ -20,19 +22,19 @@ impl<T> Pool<T> {
                     value: None,
                 })
                 .collect(),
-            cursor: 0,
+            free: (0..capacity).rev().collect(),
+            occupied: 0,
+            exhausted_slots: 0,
         }
     }
 
     pub fn insert(&mut self, value: T) -> Result<u64> {
-        let capacity = self.slots.len();
-        for d in 0..capacity {
-            let i = (self.cursor + d) % self.slots.len();
+        while let Some(i) = self.free.pop() {
             let s = &mut self.slots[i];
             if s.value.is_none() && s.generation < u32::MAX {
                 s.generation += 1;
                 s.value = Some(value);
-                self.cursor = (i + 1) % capacity;
+                self.occupied += 1;
                 return Ok(((s.generation as u64) << 32) | (i as u64 + 1));
             }
         }
@@ -48,24 +50,34 @@ impl<T> Pool<T> {
         Ok(s)
     }
 
+    fn slot_mut(&mut self, id: u64) -> Result<(usize, &mut Slot<T>)> {
+        let i = (id as u32).checked_sub(1).ok_or(Error::Stale)? as usize;
+        let s = self.slots.get_mut(i).ok_or(Error::Stale)?;
+        if s.generation != (id >> 32) as u32 || s.value.is_none() {
+            return Err(Error::Stale);
+        }
+        Ok((i, s))
+    }
+
     pub fn get(&self, id: u64) -> Result<&T> {
         Ok(self.slot(id)?.value.as_ref().expect("occupied"))
     }
 
     pub fn get_mut(&mut self, id: u64) -> Result<&mut T> {
-        self.slot(id)?;
-        Ok(self.slots[(id as u32 - 1) as usize]
-            .value
-            .as_mut()
-            .expect("occupied"))
+        Ok(self.slot_mut(id)?.1.value.as_mut().expect("occupied"))
     }
 
     pub fn remove(&mut self, id: u64) -> Result<T> {
-        self.slot(id)?;
-        Ok(self.slots[(id as u32 - 1) as usize]
-            .value
-            .take()
-            .expect("occupied"))
+        let (i, s) = self.slot_mut(id)?;
+        let value = s.value.take().expect("occupied");
+        let exhausted = s.generation == u32::MAX;
+        self.occupied -= 1;
+        if exhausted {
+            self.exhausted_slots += 1;
+        } else {
+            self.free.push(i);
+        }
+        Ok(value)
     }
 
     /// Snapshot active generation handles into caller-owned bounded storage.
@@ -90,14 +102,11 @@ impl<T> Pool<T> {
     }
 
     pub fn available(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.value.is_none() && s.generation < u32::MAX)
-            .count()
+        self.slots.len() - self.occupied - self.exhausted_slots
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(|s| s.value.is_none())
+        self.occupied == 0
     }
 }
 
@@ -114,5 +123,25 @@ mod tests {
         let b = p.insert(9).unwrap();
         assert_ne!(a, b);
         assert!(p.get(a).is_err());
+    }
+
+    #[test]
+    fn free_list_reuses_and_tracks_available() {
+        let mut p = Pool::new(3);
+        let a = p.insert(1).unwrap();
+        let b = p.insert(2).unwrap();
+        let c = p.insert(3).unwrap();
+        assert_eq!(p.available(), 0);
+        assert!(p.insert(4).is_err());
+        assert_eq!(p.remove(b).unwrap(), 2);
+        assert_eq!(p.available(), 1);
+        let d = p.insert(4).unwrap();
+        assert_ne!(b, d);
+        assert_eq!(p.available(), 0);
+        assert_eq!(p.remove(a).unwrap(), 1);
+        assert_eq!(p.remove(c).unwrap(), 3);
+        assert_eq!(p.remove(d).unwrap(), 4);
+        assert!(p.is_empty());
+        assert_eq!(p.available(), 3);
     }
 }

@@ -555,13 +555,13 @@ fn four_node_ring_concurrent_ecmp_opposite_pairs_no_deadlock() {
         | AccessFlags::REMOTE_READ
         | AccessFlags::REMOTE_WRITE;
     let ecmp_size = 2 * 1024 * 1024;
-    let tx0 = pd0.alloc_mr(ecmp_size, all).unwrap();
+    let mut tx0 = pd0.alloc_mr(ecmp_size, all).unwrap();
     let rx2 = pd2.alloc_mr(ecmp_size, all).unwrap();
-    let tx2 = pd2.alloc_mr(ecmp_size, all).unwrap();
+    let mut tx2 = pd2.alloc_mr(ecmp_size, all).unwrap();
     let rx0 = pd0.alloc_mr(ecmp_size, all).unwrap();
-    let tx1 = pd1.alloc_mr(ecmp_size, all).unwrap();
+    let mut tx1 = pd1.alloc_mr(ecmp_size, all).unwrap();
     let rx3 = pd3.alloc_mr(ecmp_size, all).unwrap();
-    let tx3 = pd3.alloc_mr(ecmp_size, all).unwrap();
+    let mut tx3 = pd3.alloc_mr(ecmp_size, all).unwrap();
     let rx1 = pd1.alloc_mr(ecmp_size, all).unwrap();
 
     let pat02: Vec<u8> = (0..ecmp_size).map(|i| ((i * 5 + 1) & 0xFF) as u8).collect();
@@ -596,32 +596,38 @@ fn four_node_ring_concurrent_ecmp_opposite_pairs_no_deadlock() {
     let r2_key = rx2.rkey();
     let r3_key = rx3.rkey();
     std::thread::scope(|s| {
-        s.spawn(|| {
-            qp0.post_rdma_write(201, &tx0, 0..conc_size, r2_key, 0)
+        let (qp0, qp1, qp2, qp3) = (&qp0, &qp1, &qp2, &qp3);
+        let (cq0, cq1, cq2, cq3) = (&cq0, &cq1, &cq2, &cq3);
+        let tx0 = &mut tx0;
+        let tx1 = &mut tx1;
+        let tx2 = &mut tx2;
+        let tx3 = &mut tx3;
+        s.spawn(move || {
+            qp0.post_rdma_write(201, &*tx0, 0..conc_size, r2_key, 0)
                 .unwrap();
             assert_eq!(
                 cq0.poll_blocking(Duration::from_secs(10)).unwrap().status,
                 WcStatus::Success
             );
         });
-        s.spawn(|| {
-            qp2.post_rdma_write(202, &tx2, 0..conc_size, r0_key, 0)
+        s.spawn(move || {
+            qp2.post_rdma_write(202, &*tx2, 0..conc_size, r0_key, 0)
                 .unwrap();
             assert_eq!(
                 cq2.poll_blocking(Duration::from_secs(10)).unwrap().status,
                 WcStatus::Success
             );
         });
-        s.spawn(|| {
-            qp1.post_rdma_write(203, &tx1, 0..conc_size, r3_key, 0)
+        s.spawn(move || {
+            qp1.post_rdma_write(203, &*tx1, 0..conc_size, r3_key, 0)
                 .unwrap();
             assert_eq!(
                 cq1.poll_blocking(Duration::from_secs(10)).unwrap().status,
                 WcStatus::Success
             );
         });
-        s.spawn(|| {
-            qp3.post_rdma_write(204, &tx3, 0..conc_size, r1_key, 0)
+        s.spawn(move || {
+            qp3.post_rdma_write(204, &*tx3, 0..conc_size, r1_key, 0)
                 .unwrap();
             assert_eq!(
                 cq3.poll_blocking(Duration::from_secs(10)).unwrap().status,

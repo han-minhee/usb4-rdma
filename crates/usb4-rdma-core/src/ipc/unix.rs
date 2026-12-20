@@ -2,6 +2,7 @@ use super::*;
 use crate::rdma::AccessFlags;
 use std::{
     cell::{Cell, UnsafeCell},
+    collections::VecDeque,
     fs::File,
     io::{Read, Write},
     marker::PhantomData,
@@ -15,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
     time::Duration,
 };
 
@@ -33,9 +34,9 @@ const CTRL_MSG_BYTES: usize = 24;
 struct ArenaHeader {
     doorbell: AtomicU64,
     posted_mask: AtomicU64,
-    daemon_sleeping: AtomicBool,
-    client_waiting: AtomicBool,
-    _pad: [u8; 46],
+    daemon_sleeping: AtomicU32,
+    client_waiting: AtomicU32,
+    _pad: [u8; 40],
 }
 
 const _: () = assert!(size_of::<ArenaHeader>() == 64);
@@ -118,12 +119,12 @@ impl Mapping {
         unsafe { &(*self.ptr.as_ptr()).header.posted_mask }
     }
 
-    fn daemon_sleeping(&self) -> &AtomicBool {
+    fn daemon_sleeping(&self) -> &AtomicU32 {
         // SAFETY: mmap is page-aligned and ArenaHeader begins with zero-initialized atomic fields.
         unsafe { &(*self.ptr.as_ptr()).header.daemon_sleeping }
     }
 
-    fn client_waiting(&self) -> &AtomicBool {
+    fn client_waiting(&self) -> &AtomicU32 {
         // SAFETY: mmap is page-aligned and ArenaHeader begins with zero-initialized atomic fields.
         unsafe { &(*self.ptr.as_ptr()).header.client_waiting }
     }
@@ -213,6 +214,7 @@ pub struct Client {
     pub welcome: Welcome,
     leased: [bool; SLOTS],
     next_slot: usize,
+    control_poisoned: bool,
 }
 
 impl Client {
@@ -231,6 +233,7 @@ impl Client {
             welcome,
             leased: [false; SLOTS],
             next_slot: 0,
+            control_poisoned: false,
         })
     }
 
@@ -239,19 +242,52 @@ impl Client {
     }
 
     pub(crate) fn enter_client_wait(&self) {
-        self.map.client_waiting().store(true, Ordering::SeqCst);
+        self.map.client_waiting().fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
     }
 
     pub(crate) fn leave_client_wait(&self) {
-        self.map.client_waiting().store(false, Ordering::Release);
+        let _ = self
+            .map
+            .client_waiting()
+            .try_update(Ordering::Release, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    pub(crate) fn control_poisoned(&self) -> bool {
+        self.control_poisoned
     }
 
     pub fn alive(&mut self) -> Result<()> {
         let mut byte = [0u8];
-        match self.socket.read(&mut byte) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(()),
-            _ => Err(Error::Disconnected),
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        // SAFETY: `byte` is a valid 1-byte buffer; MSG_PEEK never consumes pending control replies.
+        let n = unsafe {
+            libc::recv(
+                self.socket.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                byte.len(),
+                flags,
+            )
+        };
+        if n > 0 {
+            return Ok(());
+        }
+        if n == 0 {
+            return Err(Error::Disconnected);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            Ok(())
+        } else {
+            Err(Error::Disconnected)
         }
     }
 
@@ -282,6 +318,9 @@ impl Client {
         len: usize,
         access: AccessFlags,
     ) -> Result<(u64, u64)> {
+        if self.control_poisoned {
+            return Err(Error::Disconnected);
+        }
         let mut req = [0u8; CTRL_MSG_BYTES];
         req[0..4].copy_from_slice(&cmd.to_le_bytes());
         req[4..8].copy_from_slice(&access.bits().to_le_bytes());
@@ -298,7 +337,13 @@ impl Client {
             Ok(ControlReply::decode(&reply))
         })();
         let _ = self.socket.set_nonblocking(true);
-        let reply = res?;
+        let reply = match res {
+            Ok(r) => r,
+            Err(e) => {
+                self.control_poisoned = true;
+                return Err(e);
+            }
+        };
         if reply.status != STATUS_OK {
             return Err(match reply.status {
                 STATUS_REMOTE_ACCESS_ERR => Error::AccessViolation,
@@ -310,6 +355,9 @@ impl Client {
 
     /// Deregister a previously registered shared-memory MR on the daemon.
     pub fn deregister_mr(&mut self, mr_id: u64) -> Result<()> {
+        if self.control_poisoned {
+            return Err(Error::Disconnected);
+        }
         let mut req = [0u8; CTRL_MSG_BYTES];
         req[0..4].copy_from_slice(&CTRL_DEREG_MR.to_le_bytes());
         req[8..16].copy_from_slice(&mr_id.to_le_bytes());
@@ -325,7 +373,13 @@ impl Client {
             Ok(ControlReply::decode(&reply))
         })();
         let _ = self.socket.set_nonblocking(true);
-        let reply = res?;
+        let reply = match res {
+            Ok(r) => r,
+            Err(e) => {
+                self.control_poisoned = true;
+                return Err(e);
+            }
+        };
         if reply.status != STATUS_OK {
             return Err(Error::Stale);
         }
@@ -378,11 +432,11 @@ impl Client {
             write_descriptor(s, d);
             // SAFETY: WRITING (7) is exclusively owned by this client; data is bounded.
             unsafe {
-                (&mut *s.data.get())[..data.len()].copy_from_slice(data);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), s.data.get().cast::<u8>(), data.len());
             }
             s.state.store(POSTED, Ordering::Release);
             self.map.posted_mask().fetch_or(1u64 << i, Ordering::SeqCst);
-            if self.map.daemon_sleeping().load(Ordering::SeqCst) {
+            if self.map.daemon_sleeping().load(Ordering::SeqCst) != 0 {
                 usb4_stream_hal::os::wake_fd(self.wake_fd.as_raw_fd());
             }
             return Ok(Some(i));
@@ -458,7 +512,7 @@ impl Client {
         }
         self.map.slot(i)?.state.store(CONSUMED, Ordering::Release);
         self.map.doorbell().fetch_add(1, Ordering::SeqCst);
-        if self.map.daemon_sleeping().load(Ordering::SeqCst) {
+        if self.map.daemon_sleeping().load(Ordering::SeqCst) != 0 {
             usb4_stream_hal::os::wake_fd(self.wake_fd.as_raw_fd());
         }
         Ok(())
@@ -483,12 +537,18 @@ pub struct ServerClient {
     client_wake_fd: OwnedFd,
     pub namespace: u64,
     seen_doorbell: u64,
+    claimed_len: [u32; SLOTS],
+    ctrl_rx: [u8; CTRL_MSG_BYTES],
+    ctrl_rx_len: usize,
+    ctrl_rx_fd: Option<OwnedFd>,
+    ctrl_tx: VecDeque<[u8; CTRL_MSG_BYTES]>,
+    ctrl_tx_off: usize,
 }
 
 impl ServerClient {
     fn wake_client_if_waiting(&self) {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.map.client_waiting().load(Ordering::Relaxed) {
+        fence(Ordering::SeqCst);
+        if self.map.client_waiting().load(Ordering::SeqCst) != 0 {
             usb4_stream_hal::os::wake_fd(self.client_wake_fd.as_raw_fd());
         }
     }
@@ -500,8 +560,14 @@ impl ServerClient {
         self.wake_fd.as_raw_fd()
     }
 
+    pub fn has_pending_control_tx(&self) -> bool {
+        !self.ctrl_tx.is_empty()
+    }
+
     pub fn set_daemon_sleeping(&self, sleeping: bool) {
-        self.map.daemon_sleeping().store(sleeping, Ordering::SeqCst);
+        self.map
+            .daemon_sleeping()
+            .store(u32::from(sleeping), Ordering::SeqCst);
     }
 
     pub fn drain_wake(&self) {
@@ -535,12 +601,11 @@ impl ServerClient {
 
     /// Non-blocking check for client liveness and incoming control-plane MR requests.
     pub fn poll_control(&mut self) -> Result<ControlEvent> {
-        let mut buf = [0u8; CTRL_MSG_BYTES];
         let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
+            iov_base: self.ctrl_rx[self.ctrl_rx_len..].as_mut_ptr().cast(),
+            iov_len: CTRL_MSG_BYTES - self.ctrl_rx_len,
         };
-        let mut control = [0usize; 8];
+        let mut control = [0usize; 16];
         // SAFETY: zero is valid initial msghdr state.
         let mut msg: libc::msghdr = unsafe { zeroed() };
         msg.msg_iov = &mut iov;
@@ -548,8 +613,13 @@ impl ServerClient {
         msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = size_of_val(&control) as _;
 
+        #[cfg(target_os = "linux")]
+        let recv_flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let recv_flags = 0;
+
         // SAFETY: buffers have valid sizes and remain live during nonblocking recvmsg.
-        let n = unsafe { libc::recvmsg(self.socket.as_raw_fd(), &mut msg, 0) };
+        let n = unsafe { libc::recvmsg(self.socket.as_raw_fd(), &mut msg, recv_flags) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             return match err.kind() {
@@ -563,48 +633,25 @@ impl ServerClient {
             return Ok(ControlEvent::Disconnected);
         }
 
-        // Extract optional SCM_RIGHTS FD if present.
-        let mut received_fd: Option<OwnedFd> = None;
-        // SAFETY: kernel wrote ancillary control headers within `control`.
-        let c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        if !c.is_null() {
-            // SAFETY: c is non-null and within the initialized control buffer.
-            let valid_fd = unsafe {
-                (*c).cmsg_level == libc::SOL_SOCKET
-                    && (*c).cmsg_type == libc::SCM_RIGHTS
-                    && (*c).cmsg_len as usize == libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
-            };
-            if valid_fd {
-                // SAFETY: validated SCM_RIGHTS carries one newly received owned FD.
-                let fd = unsafe {
-                    OwnedFd::from_raw_fd(std::ptr::read_unaligned(
-                        libc::CMSG_DATA(c).cast::<RawFd>(),
-                    ))
-                };
-                // SAFETY: newly owned FD; mark close-on-exec.
-                let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-                received_fd = Some(fd);
-            }
-        }
+        // Wrap every received SCM_RIGHTS descriptor immediately so malformed messages cannot leak FDs.
+        let fds = drain_cmsg_fds(&msg);
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return Ok(ControlEvent::Disconnected);
         }
-
-        let mut got = n as usize;
-        if got < CTRL_MSG_BYTES {
-            let _ = self.socket.set_nonblocking(false);
-            let _ = self.socket.set_read_timeout(Some(Duration::from_secs(2)));
-            while got < CTRL_MSG_BYTES {
-                match self.socket.read(&mut buf[got..]) {
-                    Ok(0) | Err(_) => {
-                        let _ = self.socket.set_nonblocking(true);
-                        return Ok(ControlEvent::Disconnected);
-                    }
-                    Ok(k) => got += k,
-                }
-            }
-            let _ = self.socket.set_nonblocking(true);
+        if fds.len() > 1 || (fds.len() == 1 && self.ctrl_rx_fd.is_some()) {
+            return Ok(ControlEvent::Disconnected);
         }
+        if let Some(fd) = fds.into_iter().next() {
+            self.ctrl_rx_fd = Some(fd);
+        }
+
+        self.ctrl_rx_len += n as usize;
+        if self.ctrl_rx_len < CTRL_MSG_BYTES {
+            return Ok(ControlEvent::None);
+        }
+        self.ctrl_rx_len = 0;
+        let buf = self.ctrl_rx;
+        let received_fd = self.ctrl_rx_fd.take();
 
         let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let arg1 = u32::from_le_bytes(buf[4..8].try_into().unwrap());
@@ -631,13 +678,31 @@ impl ServerClient {
         }
     }
 
+    pub fn flush_control_replies(&mut self) -> Result<()> {
+        while let Some(front) = self.ctrl_tx.front() {
+            match self.socket.write(&front[self.ctrl_tx_off..]) {
+                Ok(0) => return Err(Error::Disconnected),
+                Ok(n) => {
+                    self.ctrl_tx_off += n;
+                    if self.ctrl_tx_off == CTRL_MSG_BYTES {
+                        self.ctrl_tx.pop_front();
+                        self.ctrl_tx_off = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn reply_control(&mut self, reply: ControlReply) -> Result<()> {
-        let bytes = reply.encode();
-        let _ = self.socket.set_nonblocking(false);
-        let _ = self.socket.set_write_timeout(Some(Duration::from_secs(2)));
-        let res = self.socket.write_all(&bytes);
-        let _ = self.socket.set_nonblocking(true);
-        res.map_err(Error::from)
+        if self.ctrl_tx.len() >= 128 {
+            return Err(Error::Disconnected);
+        }
+        self.ctrl_tx.push_back(reply.encode());
+        self.flush_control_replies()
     }
 
     /// Read one wire fragment while the complete send window remains BUSY.
@@ -646,14 +711,20 @@ impl ServerClient {
             return Err(Error::Protocol("server ownership"));
         }
         let s = self.map.slot(i)?;
-        let d = descriptor(s);
+        let claimed_len = self.claimed_len[i] as usize;
         let end = offset.checked_add(out.len()).ok_or(Error::Exhausted)?;
-        if end > d.length as usize || end > WINDOW {
+        if end > claimed_len || end > WINDOW {
             return Err(Error::Protocol("send window range"));
         }
-        // SAFETY: BUSY belongs exclusively to the server, and the checked range
-        // is initialized by the client's POSTED publication.
-        unsafe { out.copy_from_slice(&(&*s.data.get())[offset..end]) };
+        // SAFETY: BUSY belongs exclusively to the server; `claimed_len` was validated at claim()
+        // without re-reading untrusted SHM descriptor bytes; raw copy avoids `&[u8]` over SHM.
+        unsafe {
+            std::ptr::copy(
+                s.data.get().cast::<u8>().add(offset),
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
         Ok(())
     }
 
@@ -667,9 +738,14 @@ impl ServerClient {
             return Err(Error::Protocol("receive window range"));
         }
         let s = self.map.slot(i)?;
-        // SAFETY: BUSY gives this endpoint exclusive payload access. The client
-        // cannot inspect it until the final READY release publication.
-        unsafe { (&mut *s.data.get())[offset..end].copy_from_slice(data) };
+        // SAFETY: BUSY gives this endpoint exclusive payload access; raw copy avoids `&mut [u8]` over SHM.
+        unsafe {
+            std::ptr::copy(
+                data.as_ptr(),
+                s.data.get().cast::<u8>().add(offset),
+                data.len(),
+            );
+        }
         Ok(())
     }
 
@@ -689,7 +765,17 @@ impl ServerClient {
             return Ok(None);
         }
         let d = descriptor(s);
-        d.validate()?;
+        if let Err(e) = d.validate() {
+            let err_d = Descriptor {
+                status: STATUS_GENERAL_ERR,
+                ..Default::default()
+            };
+            write_descriptor(s, err_d);
+            s.state.store(FAILED, Ordering::Release);
+            self.wake_client_if_waiting();
+            return Err(e);
+        }
+        self.claimed_len[i] = d.length;
         Ok(Some(d))
     }
 
@@ -699,13 +785,13 @@ impl ServerClient {
         }
         let s = self.map.slot(i)?;
         let d = descriptor(s);
-        d.validate()?;
-        if out.len() < d.length as usize {
+        let len = self.claimed_len[i] as usize;
+        if len > WINDOW || out.len() < len {
             return Err(Error::Protocol("copy capacity"));
         }
-        // SAFETY: BUSY is owned by server; client waits for publication before reuse.
+        // SAFETY: BUSY is owned by server; raw copy uses validated `claimed_len`.
         unsafe {
-            out[..d.length as usize].copy_from_slice(&(&*s.data.get())[..d.length as usize]);
+            std::ptr::copy(s.data.get().cast::<u8>(), out.as_mut_ptr(), len);
         }
         Ok(d)
     }
@@ -722,9 +808,9 @@ impl ServerClient {
         }
         let s = self.map.slot(i)?;
         write_descriptor(s, d);
-        // SAFETY: server exclusively owns BUSY/CONSUMED; client awaits release publication.
+        // SAFETY: server exclusively owns BUSY/CONSUMED; raw copy avoids `&mut [u8]` over SHM.
         unsafe {
-            (&mut *s.data.get())[..data.len()].copy_from_slice(data);
+            std::ptr::copy(data.as_ptr(), s.data.get().cast::<u8>(), data.len());
         }
         s.state.store(state, Ordering::Release);
         if state != BUSY {
@@ -793,7 +879,26 @@ impl Server {
         if let Some(p) = path.parent()
             && !p.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(p)?;
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(p)?;
+            // Verify private runtime directories aren't symlinks or owned by another user.
+            if p.starts_with("/tmp") {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::symlink_metadata(p)?;
+                // SAFETY: geteuid takes no arguments and has no side effects.
+                let euid = unsafe { libc::geteuid() };
+                if !meta.file_type().is_dir()
+                    || meta.uid() != euid
+                    || (meta.permissions().mode() & 0o077) != 0
+                {
+                    return Err(Error::Protocol(
+                        "IPC socket directory must be owned by current user with mode 0700",
+                    ));
+                }
+            }
         }
         use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         let mut lock_path = path.as_os_str().to_os_string();
@@ -900,6 +1005,12 @@ impl Server {
             client_wake_fd,
             namespace: welcome.client,
             seen_doorbell: 0,
+            claimed_len: [0; SLOTS],
+            ctrl_rx: [0; CTRL_MSG_BYTES],
+            ctrl_rx_len: 0,
+            ctrl_rx_fd: None,
+            ctrl_tx: VecDeque::new(),
+            ctrl_tx_off: 0,
         })
     }
 }
@@ -930,6 +1041,37 @@ fn welcome_bytes(w: Welcome) -> [u8; 64] {
     b
 }
 
+fn drain_cmsg_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
+    let mut fds = Vec::new();
+    // SAFETY: `msg` was populated by recvmsg with an aligned ancillary buffer.
+    let mut c = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !c.is_null() {
+        // SAFETY: `c` is a valid aligned cmsghdr inside `msg.msg_control`.
+        unsafe {
+            let hdr_len = libc::CMSG_LEN(0) as usize;
+            if (*c).cmsg_level == libc::SOL_SOCKET
+                && (*c).cmsg_type == libc::SCM_RIGHTS
+                && ((*c).cmsg_len as usize) >= hdr_len
+            {
+                let data_len = (*c).cmsg_len as usize - hdr_len;
+                let count = data_len / size_of::<RawFd>();
+                let data_ptr = libc::CMSG_DATA(c);
+                for idx in 0..count {
+                    let raw =
+                        std::ptr::read_unaligned(data_ptr.add(idx * size_of::<RawFd>()).cast());
+                    if raw >= 0 {
+                        let fd = OwnedFd::from_raw_fd(raw);
+                        let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+                        fds.push(fd);
+                    }
+                }
+            }
+            c = libc::CMSG_NXTHDR(msg, c);
+        }
+    }
+    fds
+}
+
 fn send_bytes_with_fd(socket: &UnixStream, bytes: &[u8], fd: RawFd) -> Result<()> {
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
@@ -943,15 +1085,21 @@ fn send_bytes_with_fd(socket: &UnixStream, bytes: &[u8], fd: RawFd) -> Result<()
     msg.msg_control = control.as_mut_ptr().cast();
     // SAFETY: CMSG_SPACE is a size calculation for one RawFd.
     msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as _;
-    // SAFETY: aligned control buffer has sufficient CMSG_SPACE; all pointers
-    // remain live until sendmsg returns, and FD is borrowed only.
-    let n = unsafe {
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd);
-        libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+    let n = loop {
+        // SAFETY: aligned control buffer has sufficient CMSG_SPACE; all pointers
+        // remain live until sendmsg returns, and FD is borrowed only.
+        let rc = unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd);
+            libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+        };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
     };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -976,14 +1124,20 @@ fn send_bytes_with_three_fds(socket: &UnixStream, bytes: &[u8], fds: [RawFd; 3])
     msg.msg_control = control.as_mut_ptr().cast();
     // SAFETY: CMSG_SPACE computes size for three RawFds.
     msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<[RawFd; 3]>() as u32) } as _;
-    // SAFETY: aligned control buffer has sufficient CMSG_SPACE; pointers remain live.
-    let n = unsafe {
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(size_of::<[RawFd; 3]>() as u32) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<[RawFd; 3]>(), fds);
-        libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+    let n = loop {
+        // SAFETY: aligned control buffer has sufficient CMSG_SPACE; pointers remain live.
+        let rc = unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(size_of::<[RawFd; 3]>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<[RawFd; 3]>(), fds);
+            libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+        };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
     };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -1001,41 +1155,38 @@ fn receive_welcome_fds(socket: &UnixStream) -> Result<(OwnedFd, OwnedFd, OwnedFd
         iov_base: b.as_mut_ptr().cast(),
         iov_len: b.len(),
     };
-    let mut control = [0usize; 8];
+    let mut control = [0usize; 16];
     // SAFETY: zero is valid initial msghdr state.
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = size_of_val(&control) as _;
-    // SAFETY: writable buffers have the specified lengths and remain alive.
-    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_WAITALL) };
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_WAITALL;
+    let n = loop {
+        // SAFETY: writable buffers have the specified lengths and remain alive.
+        let rc = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, flags) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
+    };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // SAFETY: kernel initialized ancillary header within the aligned control buffer.
-    let c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if c.is_null()
-        // SAFETY: short-circuiting excluded a null ancillary header.
-        || unsafe {
-            (*c).cmsg_level != libc::SOL_SOCKET
-                || (*c).cmsg_type != libc::SCM_RIGHTS
-                || (*c).cmsg_len as usize != libc::CMSG_LEN(size_of::<[RawFd; 3]>() as u32) as usize
-        }
-    {
-        return Err(Error::Protocol("missing arena FDs"));
-    }
-    // SAFETY: validated SCM_RIGHTS payload contains three kernel-owned newly received FDs.
-    let raw_fds = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<[RawFd; 3]>()) };
-    // SAFETY: each descriptor is newly received and owned once here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fds[0]) };
-    // SAFETY: each descriptor is newly received and owned once here.
-    let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_fds[1]) };
-    // SAFETY: each descriptor is newly received and owned once here.
-    let client_wake_fd = unsafe { OwnedFd::from_raw_fd(raw_fds[2]) };
+    let mut fds = drain_cmsg_fds(&msg);
     if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return Err(Error::Protocol("truncated IPC handshake"));
     }
+    if fds.len() != 3 {
+        return Err(Error::Protocol("missing arena FDs"));
+    }
+    let client_wake_fd = fds.pop().unwrap();
+    let wake_fd = fds.pop().unwrap();
+    let fd = fds.pop().unwrap();
     if (n as usize) < b.len() {
         let mut s = socket;
         s.read_exact(&mut b[n as usize..])?;
@@ -1045,15 +1196,6 @@ fn receive_welcome_fds(socket: &UnixStream) -> Result<(OwnedFd, OwnedFd, OwnedFd
         || b[12..16] != (SLOTS as u32).to_le_bytes()
     {
         return Err(Error::Protocol("IPC version/layout"));
-    }
-    // SAFETY: all three descriptors are newly received and owned once here; FD_CLOEXEC preserves ownership.
-    let err = unsafe {
-        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
-            || libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
-            || libc::fcntl(client_wake_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
-    };
-    if err {
-        return Err(std::io::Error::last_os_error().into());
     }
     let w = Welcome {
         node: u32::from_le_bytes(b[8..12].try_into().unwrap()),

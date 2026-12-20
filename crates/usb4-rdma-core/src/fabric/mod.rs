@@ -5,8 +5,8 @@ use crate::{
     config::Cluster,
     fast_hash::FastMap,
     protocol::{
-        CHUNK, FLAG_EAGER, FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, HEADER,
-        Kind, MAX_ROUTE_PATHS, MAX_VCS, Packet, PacketPool, TRANSPORT_FLAGS,
+        CHUNK, FLAG_EAGER, FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FLAG_WITH_IMM, FrameHeader, Kind,
+        MAX_ROUTE_PATHS, MAX_VCS, Packet, PacketPool, TRANSPORT_FLAGS,
     },
 };
 pub use routes::{Route, Routes, USB4_MAX_ROUTERS};
@@ -74,6 +74,7 @@ struct Port {
     challenge: u64,
     pending_challenge: Option<u64>,
     control: VecDeque<Packet>,
+    link_control: VecDeque<Packet>,
     tx_vc: [VecDeque<Packet>; MAX_VCS],
     incoming_vc: [VecDeque<Packet>; MAX_VCS],
     incoming_control: VecDeque<Packet>,
@@ -134,22 +135,21 @@ impl BlockedHops {
     }
 }
 
+type AssignmentKey = (u32, u32, u64, u64, u16);
+
 #[inline]
 fn can_assign_packet(
-    assignments: &FastMap<(u32, u32, u64, u64), (usize, u8)>,
-    header: &FrameHeader,
-    assigned_port: Option<(usize, u8)>,
+    _assignments: &FastMap<AssignmentKey, (usize, u8)>,
+    _header: &FrameHeader,
+    _assigned_port: Option<(usize, u8)>,
 ) -> bool {
-    !(header.kind.is_data_plane()
-        && header.total <= CHUNK as u64
-        && assigned_port.is_none()
-        && header.offset + header.length as u64 != header.total
-        && assignments.len() >= 2048)
+    true
 }
 
 #[inline]
 fn update_assignments(
-    assignments: &mut FastMap<(u32, u32, u64, u64), (usize, u8)>,
+    assignments: &mut FastMap<AssignmentKey, (usize, u8)>,
+    assignments_order: &mut VecDeque<AssignmentKey>,
     header: &FrameHeader,
     port_idx: usize,
     path_id: usize,
@@ -161,13 +161,23 @@ fn update_assignments(
             header.destination,
             header.connection,
             header.request,
+            header.kind as u16,
         );
         if header.offset + header.length as u64 == header.total {
             if assigned_port.is_some() {
                 assignments.remove(&key);
             }
         } else if assigned_port.is_none() {
-            assignments.insert(key, (port_idx, path_id as u8));
+            while assignments.len() >= 2048 {
+                if let Some(old) = assignments_order.pop_front() {
+                    assignments.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            if assignments.insert(key, (port_idx, path_id as u8)).is_none() {
+                assignments_order.push_back(key);
+            }
         }
     }
 }
@@ -281,19 +291,20 @@ impl RouteTable {
         node: NodeId,
         routes: &Routes,
         depth: usize,
-        assignments: &FastMap<(u32, u32, u64, u64), (usize, u8)>,
+        assignments: &FastMap<AssignmentKey, (usize, u8)>,
         header: &FrameHeader,
     ) -> Result<Option<SelectedPort>> {
         let data = header.kind.is_data_plane();
         let ordered_on_link = header.connection != 0
             && (!data || ((header.flags & FLAG_WITH_IMM) != 0 && header.total <= CHUNK as u64));
-        let key = (
-            header.source,
-            header.destination,
-            header.connection,
-            header.request,
-        );
-        let assigned = if data && header.total <= CHUNK as u64 {
+        let assigned = if data && header.total <= CHUNK as u64 && !assignments.is_empty() {
+            let key = (
+                header.source,
+                header.destination,
+                header.connection,
+                header.request,
+                header.kind as u16,
+            );
             assignments.get(&key).copied()
         } else {
             None
@@ -493,7 +504,8 @@ pub struct Fabric {
     startup_timeout: Duration,
     active_probe_interval: Duration,
     last_timers_check: Option<Instant>,
-    assignments: FastMap<(u32, u32, u64, u64), (usize, u8)>,
+    assignments: FastMap<AssignmentKey, (usize, u8)>,
+    assignments_order: VecDeque<AssignmentKey>,
     pending_events: Vec<Event>,
     forwarded_ports: Vec<usize>,
     checksum_mode: ChecksumMode,
@@ -545,14 +557,15 @@ impl Fabric {
             {
                 return Err(Error::Config("unconfigured physical peer".into()));
             }
-            let mut control = VecDeque::with_capacity(depth * 4);
+            let control = VecDeque::with_capacity(depth * 4);
             use std::io::Read;
+            let mut link_control = VecDeque::with_capacity(16);
             let mut bytes = [0u8; 8];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             let nonce = u64::from_le_bytes(bytes).max(1);
             let mut hello = FrameHeader::control(Kind::Hello, node, peer, c.epoch);
             hello.request = nonce;
-            control.push_back(Packet::new(hello, &routes.digest)?);
+            link_control.push_back(Packet::new(hello, &routes.digest)?);
             let speed_mbps = caps.speed_mbps.max(1) as u64;
             let tier_num: u128 = match caps.transport_kind {
                 usb4_stream_hal::TransportKind::Usb4Ip => 2_000_000,
@@ -575,6 +588,7 @@ impl Fabric {
                 challenge: 0,
                 pending_challenge: None,
                 control,
+                link_control,
                 tx_vc: std::array::from_fn(|vc| {
                     if vc < num_vcs {
                         VecDeque::with_capacity(depth)
@@ -619,28 +633,29 @@ impl Fabric {
         }
         for (peer, mut entries) in by_peer {
             entries.sort_by_key(|&(prio, group, idx)| (prio, group, idx));
-            let mut groups: Vec<(u8, u64, VecDeque<usize>)> = Vec::new();
+            let mut ordered = Vec::with_capacity(entries.len());
+            let mut tiers: BTreeMap<std::cmp::Reverse<u8>, Vec<(u64, VecDeque<usize>)>> =
+                BTreeMap::new();
             for (prio, group, idx) in entries {
-                if let Some((_, _, q)) = groups
-                    .iter_mut()
-                    .find(|(p, g, _)| *p == prio.0 && *g == group)
-                {
+                let groups = tiers.entry(prio).or_default();
+                if let Some((_, q)) = groups.iter_mut().find(|(g, _)| *g == group) {
                     q.push_back(idx);
                 } else {
-                    groups.push((prio.0, group, VecDeque::from([idx])));
+                    groups.push((group, VecDeque::from([idx])));
                 }
             }
-            let mut ordered = Vec::with_capacity(groups.iter().map(|(_, _, q)| q.len()).sum());
-            loop {
-                let mut pushed = false;
-                for (_, _, q) in &mut groups {
-                    if let Some(idx) = q.pop_front() {
-                        ordered.push(idx);
-                        pushed = true;
+            for groups in tiers.values_mut() {
+                loop {
+                    let mut pushed = false;
+                    for (_, q) in groups.iter_mut() {
+                        if let Some(idx) = q.pop_front() {
+                            ordered.push(idx);
+                            pushed = true;
+                        }
                     }
-                }
-                if !pushed {
-                    break;
+                    if !pushed {
+                        break;
+                    }
                 }
             }
             peer_ports.insert(peer, ordered);
@@ -720,7 +735,7 @@ impl Fabric {
         let credit_threshold = (depth / 4).clamp(1, 16);
         let port_count = ports.len();
         Ok(Self {
-            pool: PacketPool::new(ports.len() * depth * vc_scale + 16),
+            pool: PacketPool::new(ports.len() * (depth * (vc_scale + 4)) + 32),
             node,
             routes,
             route_table: RouteTable {
@@ -747,6 +762,7 @@ impl Fabric {
             active_probe_interval: Duration::from_millis(1),
             last_timers_check: None,
             assignments: FastMap::with_capacity_and_hasher(2048, Default::default()),
+            assignments_order: VecDeque::with_capacity(2048),
             pending_events: Vec::with_capacity(64),
             forwarded_ports: Vec::with_capacity(port_count),
             checksum_mode: ChecksumMode::FullPayload,
@@ -910,18 +926,21 @@ impl Fabric {
         let direct_ready = if data {
             p.credits[vc] > 0
                 && p.tx_vc[vc].is_empty()
+                && p.link_control.is_empty()
                 && (p.control.is_empty() || p.control_burst >= 16)
         } else {
-            p.control.is_empty() && p.control_burst < 16
+            p.link_control.is_empty() && p.control.is_empty() && p.control_burst < 16
         };
 
+        if !can_assign_packet(&self.assignments, &header, assigned_port) {
+            return Ok(false);
+        }
         if direct_ready
             && if data {
                 p.backend.can_submit_data()
             } else {
                 p.backend.can_submit_direct()
             }
-            && can_assign_packet(&self.assignments, &header, assigned_port)
             && p.backend.try_submit_with(&header, fill)?.is_some()
         {
             if !matches!(
@@ -943,12 +962,23 @@ impl Fabric {
                 p.data_tx_bytes += header.length as u64;
             }
             self.transmitted += 1;
-            update_assignments(&mut self.assignments, &header, i, path_id, assigned_port);
+            update_assignments(
+                &mut self.assignments,
+                &mut self.assignments_order,
+                &header,
+                i,
+                path_id,
+                assigned_port,
+            );
             return Ok(true);
         }
 
-        let packet = self.pool.packet_with(header, length, fill)?;
-        self.queue(packet)
+        let packet = match self.pool.packet_with(header, length, fill) {
+            Ok(p) => p,
+            Err(Error::Exhausted) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.enqueue_selected(packet, i, vc, path_id, assigned_port)
     }
 
     /// Check admission before copying a payload chunk into a pooled packet.
@@ -1010,6 +1040,7 @@ impl Fabric {
         }
         update_assignments(
             &mut self.assignments,
+            &mut self.assignments_order,
             &packet.header,
             port_idx,
             path_id,
@@ -1045,25 +1076,27 @@ impl Fabric {
             return Err(Error::Protocol("invalid virtual channel"));
         }
         let p = &mut self.ports[port];
-        p.receive_credits[class] = p.receive_credits[class]
+        if let Some(existing) = p.link_control.iter_mut().rev().find(|q| {
+            q.header.kind == Kind::Credit
+                && (q.header.flags & !TRANSPORT_FLAGS) == class as u32
+                && q.header.aux + count as u64 <= self.depth as u64
+        }) {
+            p.receive_credits[class] = p.receive_credits[class]
+                .checked_add(count)
+                .filter(|&n| n <= self.depth)
+                .ok_or(Error::Protocol("receive credit overflow"))?;
+            existing.header.aux += count as u64;
+            return Ok(());
+        }
+        let next_credits = p.receive_credits[class]
             .checked_add(count)
             .filter(|&n| n <= self.depth)
             .ok_or(Error::Protocol("receive credit overflow"))?;
-        if let Some(last) = p.control.back_mut()
-            && last.header.kind == Kind::Credit
-            && (last.header.flags & !TRANSPORT_FLAGS) == class as u32
-            && last.header.aux + count as u64 <= self.depth as u64
-        {
-            last.header.aux += count as u64;
-            return Ok(());
-        }
-        if p.control.len() >= self.depth * 4 {
-            return Err(Error::Exhausted);
-        }
+        p.receive_credits[class] = next_credits;
         let mut h = FrameHeader::control(Kind::Credit, self.node, p.peer, self.routes.epoch);
         h.flags = class as u32;
         h.aux = count as u64;
-        p.control.push_back(Packet::new(h, &[])?);
+        p.link_control.push_back(Packet::new(h, &[])?);
         Ok(())
     }
 
@@ -1217,15 +1250,15 @@ impl Fabric {
 
     fn enqueue_control(&mut self, port: usize, h: FrameHeader, payload: &[u8]) -> Result<()> {
         let p = &mut self.ports[port];
-        if p.control.iter().any(|q| {
+        if p.link_control.iter().any(|q| {
             q.header.kind == h.kind && q.header.request == h.request && q.header.aux == h.aux
         }) {
             return Ok(());
         }
-        if p.control.len() >= self.depth * 4 {
+        if p.link_control.len() >= self.depth.max(16) * 2 {
             return Err(Error::Exhausted);
         }
-        p.control.push_back(Packet::new(h, payload)?);
+        p.link_control.push_back(Packet::new(h, payload)?);
         Ok(())
     }
 
@@ -1404,6 +1437,7 @@ impl Fabric {
                 let delivered_empty = self.delivered.is_empty();
                 let delivered_control_empty = self.delivered_control.is_empty();
                 let assignments = &mut self.assignments;
+                let assignments_order = &mut self.assignments_order;
                 let f_received = &mut self.received;
                 let f_forwarded = &mut self.forwarded;
                 let f_transmitted = &mut self.transmitted;
@@ -1417,9 +1451,9 @@ impl Fabric {
                 let rx_credits = &mut ingress.receive_credits;
                 let p_data_rx = &mut ingress.data_rx_bytes;
                 let p_last_transfer = &mut ingress.last_transfer;
-                let incoming_vc_empty: [bool; MAX_VCS] =
+                let mut incoming_vc_empty: [bool; MAX_VCS] =
                     std::array::from_fn(|vc| vc >= num_vcs || ingress.incoming_vc[vc].is_empty());
-                let incoming_control_empty = ingress.incoming_control.is_empty();
+                let mut incoming_control_empty = ingress.incoming_control.is_empty();
 
                 let mut on_rx = |h: FrameHeader, payload: &[u8]| -> Result<bool> {
                     if matches!(
@@ -1457,8 +1491,18 @@ impl Fabric {
                         return Err(Error::Protocol("incorrect traffic class"));
                     }
 
+                    let mark_deferred =
+                        |incoming_vc_empty: &mut [bool; MAX_VCS],
+                         incoming_control_empty: &mut bool| {
+                            if data_credit {
+                                incoming_vc_empty[expected_vc] = false;
+                            } else {
+                                *incoming_control_empty = false;
+                            }
+                        };
                     if h.destination == node {
                         let Some(cb) = on_local.as_deref_mut() else {
+                            mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);
                             return Ok(false);
                         };
                         let can_deliver = if data_credit {
@@ -1467,6 +1511,7 @@ impl Fabric {
                             delivered_control_empty && incoming_control_empty
                         };
                         if !can_deliver {
+                            mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);
                             return Ok(false);
                         }
                         *p_last_transfer = Some(now);
@@ -1518,6 +1563,7 @@ impl Fabric {
                         &h,
                     )?
                     else {
+                        mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);
                         return Ok(false);
                     };
                     if tx_vc != expected_vc || tx_path_id != path_id {
@@ -1528,14 +1574,17 @@ impl Fabric {
                     let direct_ready = if data_credit {
                         egress.credits[tx_vc] > 0
                             && egress.tx_vc[tx_vc].is_empty()
+                            && egress.link_control.is_empty()
                             && (egress.control.is_empty() || egress.control_burst >= 16)
                             && egress.backend.can_submit_data()
                     } else {
-                        egress.control.is_empty()
+                        egress.link_control.is_empty()
+                            && egress.control.is_empty()
                             && egress.control_burst < 16
                             && egress.backend.can_submit_direct()
                     };
                     if !direct_ready || !can_assign_packet(assignments, &h, assigned_port) {
+                        mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);
                         return Ok(false);
                     }
                     let mut fwd_h = h;
@@ -1548,6 +1597,7 @@ impl Fabric {
                         })?
                         .is_none()
                     {
+                        mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);
                         return Ok(false);
                     }
 
@@ -1556,7 +1606,7 @@ impl Fabric {
                     *f_received += 1;
                     *f_forwarded += 1;
                     *f_transmitted += 1;
-                    egress.inflight_bytes += fwd_h.length as u64 + HEADER as u64;
+                    egress.inflight_bytes += fwd_h.wire_len() as u64;
                     if data_credit {
                         rx_credits[expected_vc] -= 1;
                         credit_delta[expected_vc] += 1;
@@ -1573,7 +1623,14 @@ impl Fabric {
                         *f_data_tx += bytes;
                         egress.data_tx_bytes += bytes;
                     }
-                    update_assignments(assignments, &fwd_h, egress_idx, tx_path_id, assigned_port);
+                    update_assignments(
+                        assignments,
+                        assignments_order,
+                        &fwd_h,
+                        egress_idx,
+                        tx_path_id,
+                        assigned_port,
+                    );
                     if !forwarded_ports.contains(&egress_idx) {
                         forwarded_ports.push(egress_idx);
                     }
@@ -1842,7 +1899,9 @@ impl Fabric {
                         }
                     }
                 }
-                let first = if p.control_burst < 16 || data_choice.1.is_none() {
+                let first = if let Some(packet) = p.link_control.front() {
+                    (num_vcs + 1, Some(packet))
+                } else if p.control_burst < 16 || data_choice.1.is_none() {
                     p.control
                         .front()
                         .map_or(data_choice, |packet| (num_vcs, Some(packet)))
@@ -1852,7 +1911,7 @@ impl Fabric {
                 let chosen = if let (class, Some(packet)) = first {
                     if p.backend.try_submit(packet)?.is_some() {
                         Some((class, packet.header))
-                    } else if class != num_vcs
+                    } else if class < num_vcs
                         && let Some(ctrl) = p.control.front()
                         && p.backend.try_submit(ctrl)?.is_some()
                     {
@@ -1871,7 +1930,9 @@ impl Fabric {
                         p.last_transfer = Some(now);
                     }
                     p.inflight_bytes += header.wire_len() as u64;
-                    if class == num_vcs {
+                    if class == num_vcs + 1 {
+                        p.link_control.pop_front();
+                    } else if class == num_vcs {
                         p.control.pop_front();
                         p.control_burst += 1;
                     } else {
@@ -2144,18 +2205,19 @@ mod tests {
         let start = fabric.started;
         let port = &mut fabric.ports[0];
         port.control.clear();
+        port.link_control.clear();
         port.ready = true;
         port.peer_nonce = Some(9);
 
         fabric.timers(start + Duration::from_micros(100)).unwrap();
-        assert!(fabric.ports[0].control.is_empty());
+        assert!(fabric.ports[0].link_control.is_empty());
 
         fabric.ports[0].last_transfer = Some(start);
         fabric.timers(start + Duration::from_micros(99)).unwrap();
-        assert!(fabric.ports[0].control.is_empty());
+        assert!(fabric.ports[0].link_control.is_empty());
         fabric.timers(start + Duration::from_micros(100)).unwrap();
-        assert_eq!(fabric.ports[0].control.len(), 1);
-        assert_eq!(fabric.ports[0].control[0].header.kind, Kind::Ping);
+        assert_eq!(fabric.ports[0].link_control.len(), 1);
+        assert_eq!(fabric.ports[0].link_control[0].header.kind, Kind::Ping);
     }
 
     #[test]

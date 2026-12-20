@@ -55,11 +55,9 @@ pub struct SharedRegion {
 }
 
 // SAFETY: SharedRegion owns its mmap range and FD; callers synchronize concurrent
-// remote/local byte accesses per the RDMA memory ordering contract.
+// remote/local byte accesses per the RDMA memory ordering contract. It is intentionally
+// `!Sync` so safe Rust cannot race unsynchronized `read_range`/`write_range` calls.
 unsafe impl Send for SharedRegion {}
-// SAFETY: Read/write helpers perform bounds-checked raw pointer operations without
-// exposing aliasing `&mut [u8]` references across threads or processes.
-unsafe impl Sync for SharedRegion {}
 
 fn page_size() -> Result<usize> {
     // SAFETY: sysconf queries a constant process property with no pointers.
@@ -104,16 +102,32 @@ impl SharedRegion {
         let mut file_len = file.metadata()?.len();
         if file_len == 0 && probe_dmabuf {
             // SAFETY: `file` is a valid open descriptor; query size via SEEK_END when st_size == 0.
+            let orig = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_CUR) };
+            // SAFETY: `file` is a valid open descriptor.
             let seek_end = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };
             if seek_end > 0 {
                 file_len = seek_end as u64;
-                // SAFETY: restore seek position on the owned descriptor.
-                let _ = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) };
+            }
+            if orig >= 0 {
+                // SAFETY: restore seek position on the descriptor.
+                let _ = unsafe { libc::lseek(file.as_raw_fd(), orig, libc::SEEK_SET) };
             }
         }
         let mapped_len = usize::try_from(file_len).map_err(|_| Error::Exhausted)?;
         if mapped_len == 0 || len > mapped_len {
             return Err(Error::Protocol("MR backing size smaller than length"));
+        }
+        #[cfg(target_os = "linux")]
+        if !probe_dmabuf {
+            // Require F_SEAL_SHRINK on memfd-backed MRs so a local client cannot
+            // ftruncate() the backing store and SIGBUS the daemon during mmap access.
+            // SAFETY: `file` is a valid open descriptor and F_GET_SEALS takes no pointer.
+            let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+            if seals < 0 || (seals & libc::F_SEAL_SHRINK) == 0 {
+                return Err(Error::Protocol(
+                    "MR backing fd must be sealed with F_SEAL_SHRINK",
+                ));
+            }
         }
         let fd = OwnedFd::from(file);
         let dmabuf_sync = if probe_dmabuf {
@@ -197,6 +211,38 @@ impl SharedRegion {
         self.writable.then_some(self.ptr.as_ptr())
     }
 
+    /// Start explicit `DMA_BUF_IOCTL_SYNC` read bracketing when backed by a synced dma-buf.
+    pub fn sync_read_start(&self) -> Result<()> {
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)?;
+        }
+        Ok(())
+    }
+
+    /// End explicit `DMA_BUF_IOCTL_SYNC` read bracketing when backed by a synced dma-buf.
+    pub fn sync_read_end(&self) -> Result<()> {
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)?;
+        }
+        Ok(())
+    }
+
+    /// Start explicit `DMA_BUF_IOCTL_SYNC` write bracketing when backed by a synced dma-buf.
+    pub fn sync_write_start(&self) -> Result<()> {
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)?;
+        }
+        Ok(())
+    }
+
+    /// End explicit `DMA_BUF_IOCTL_SYNC` write bracketing when backed by a synced dma-buf.
+    pub fn sync_write_end(&self) -> Result<()> {
+        if self.dmabuf_sync {
+            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)?;
+        }
+        Ok(())
+    }
+
     /// Bounds-checked copy out of the shared mapping.
     pub fn read_range(&self, offset: usize, out: &mut [u8]) -> Result<()> {
         let end = offset
@@ -208,21 +254,13 @@ impl SharedRegion {
         if out.is_empty() {
             return Ok(());
         }
-        if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)?;
-        }
-        // SAFETY: `offset..end` is verified within `self.len <= self.mapped_len`
-        // and `out` is a distinct Rust buffer not aliasing the shared mapping.
+        self.sync_read_start()?;
+        // SAFETY: `offset..end` is verified within `self.len <= self.mapped_len`;
+        // `ptr::copy` is safe even if a caller passes a slice derived from `as_mut_ptr`.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.ptr.as_ptr().add(offset),
-                out.as_mut_ptr(),
-                out.len(),
-            );
+            std::ptr::copy(self.ptr.as_ptr().add(offset), out.as_mut_ptr(), out.len());
         }
-        if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)?;
-        }
+        self.sync_read_end()?;
         Ok(())
     }
 
@@ -240,17 +278,13 @@ impl SharedRegion {
         if data.is_empty() {
             return Ok(());
         }
-        if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)?;
-        }
+        self.sync_write_start()?;
         // SAFETY: `self.writable` guarantees `PROT_WRITE`, `offset..end` is within
-        // `self.len <= self.mapped_len`, and `data` does not overlap this mapping.
+        // `self.len <= self.mapped_len`; `ptr::copy` tolerates overlap safely.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(offset), data.len());
+            std::ptr::copy(data.as_ptr(), self.ptr.as_ptr().add(offset), data.len());
         }
-        if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)?;
-        }
+        self.sync_write_end()?;
         Ok(())
     }
 }
