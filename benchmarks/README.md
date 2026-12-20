@@ -25,7 +25,7 @@ The USB4 duplex result ranged from 72.90 to 76.63 Gbit/s. All three trials compl
 
 ### USB4 GGML RPC byte stream
 
-Three trials per setting on the same four-stream busy-poll fabric (`EPP=power`, `boost=0`), with 100 measured CRC32-checked exchanges per cell using the Wave 7 32-slot `RDMA_WRITE_WITH_IMM` ring + `BorrowedMr` bulk fast path. Values are medians across trials (`16 MiB` `rpc-stream.py` RTT includes synchronous host buffer copies and Python `zlib.crc32` on both ends; raw `usb4-rdma-ctl bench` on the same `EPP=power` hosts measured `9.1 µs` `send_recv` half-RTT and `35.96 / 36.98 / 46.94 Gbit/s` for 16 MiB write / read / duplex vs `9.16 / 13.12 Gbit/s` on 10 GbE TCP). [Run receipt](results/rpc-stream.json)
+Three trials per setting on the same four-stream busy-poll fabric (`EPP=power`, `boost=0`), with 100 measured CRC32-checked exchanges per cell using the 32-slot `RDMA_WRITE_WITH_IMM` ring + `BorrowedMr` bulk fast path. Values are medians across trials (`16 MiB` `rpc-stream.py` RTT includes synchronous host buffer copies and Python `zlib.crc32` on both ends; raw `usb4-rdma-ctl bench` on the same `EPP=power` hosts measured `9.1 µs` `send_recv` half-RTT and `35.96 / 36.98 / 46.94 Gbit/s` for 16 MiB write / read / duplex vs `9.16 / 13.12 Gbit/s` on 10 GbE TCP). [Run receipt](results/rpc-stream.json)
 
 | Metric | Median |
 | --- | ---: |
@@ -52,7 +52,7 @@ Additional USB4 trials aborted with OFI progress errors during transfer or shutd
 
 ### Dual-GPU llama.cpp serving
 
-Both transports served the same nine-shard mixed `IQ4_NL` Qwen3.8 Flash Next GGUF (`qwen4exp`, 48 layers, 512 experts, 10 active, 1:1 `--split-mode layer` since `qwen4exp` does not implement `LLAMA_SPLIT_MODE_TENSOR` in stock `llama.cpp`) on two Radeon 8060S GPUs (`EPP=power`, `boost=0`). They used `llama.cpp` commit `0a06981`, ROCm 10.1, `Q8_0` K and V, and 64 generated tokens per request with prompt reuse disabled (`--cache-ram 0 --ctx-checkpoints 0`). Stock `llama.cpp` used 10 GbE TCP RPC; the adapted build used Wave 7 `usb4-llama-rpc` over two 40 Gbit/s USB4 cables (4 streams, `--backend usb4-busy-poll --pin-cores true`). [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next-q8-kv.json)
+Both transports served the same nine-shard mixed `IQ4_NL` Qwen3.8 Flash Next GGUF (`qwen4exp`, 48 layers, 512 experts, 10 active, 1:1 `--split-mode layer` since `qwen4exp` does not implement `LLAMA_SPLIT_MODE_TENSOR` in stock `llama.cpp`) on two Radeon 8060S GPUs (`EPP=power`, `boost=0`). They used `llama.cpp` commit `0a06981`, ROCm 10.1, `Q8_0` K and V, and 64 generated tokens per request with prompt reuse disabled (`--cache-ram 0 --ctx-checkpoints 0`). Stock `llama.cpp` used 10 GbE TCP RPC; the adapted build used `usb4-llama-rpc` over two 40 Gbit/s USB4 cables (4 streams, `--backend usb4-busy-poll --pin-cores true`). [Upstream revision](https://github.com/ggml-org/llama.cpp/commit/0a069810e605f3d5486bfea489164dba46647614) · [Timing, model, and link receipts](results/llama-serving-qwen-flash-next-q8-kv.json)
 
 #### Suite 1: 32K single-slot serving (`-c 32768 -np 1 -b 2048 -ub 512`)
 
@@ -61,9 +61,9 @@ One warmup and three measured requests per cell. USB4 carried `29.85 GB` during 
 | Prompt tokens | RPC transport | Prefill (tok/s) | Decode (tok/s) | TTFT p50 (s) |
 | ---: | --- | ---: | ---: | ---: |
 | 512 | Stock llama.cpp RPC over 10 GbE | 402.01 | 20.68 | 1.275 |
-| 512 | USB4 RDMA over two cables (Wave 7) | **416.70** | **21.11** | **1.230** |
+| 512 | USB4 RDMA over two cables | **416.70** | **21.11** | **1.230** |
 | 30,720 | Stock llama.cpp RPC over 10 GbE | 552.48 | 17.48 | 55.614 |
-| 30,720 | USB4 RDMA over two cables (Wave 7) | **580.00** | **17.75** | **52.976** |
+| 30,720 | USB4 RDMA over two cables | **580.00** | **17.75** | **52.976** |
 
 #### Suite 2: High-concurrency batched serving (`-c 16384 -np 8 -b 4096 -ub 1024`)
 

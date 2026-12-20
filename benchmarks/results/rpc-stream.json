@@ -1,5 +1,5 @@
 {
-  "transport": "usb4-llama-rpc (Wave 7: 32-slot RDMA_WRITE_WITH_IMM ring + BorrowedMr multi-window bulk fast path)",
+  "transport": "usb4-llama-rpc (32-slot RDMA_WRITE_WITH_IMM ring + BorrowedMr multi-window bulk fast path)",
   "fabric": "Dual 40 Gbit/s USB4 Gen3x2 cables, 2 streams/cable (4 streams), usb4-busy-poll, queue_depth=128, pin_cores=true",
   "host_power_profile": "EPP=power, boost=0",
   "method": "CRC32 response, one warmup per cell, 100 measured rounds per cell",
