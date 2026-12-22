@@ -5,7 +5,8 @@ use super::{
 use crate::host_memory::HostMemory;
 use std::io;
 
-pub const RMA_MAX_CHUNK: usize = USB_BULK_CHUNK; // up to 8 MiB per RMA frame over bulk slots
+pub const RMA_MAX_CHUNK: usize = USB_BULK_CHUNK; // up to 4 MiB per RMA frame over bulk slots
+const MAX_RMA_INFLIGHT: usize = 4;
 
 #[derive(Clone, Copy)]
 pub struct Request {
@@ -52,9 +53,12 @@ pub(crate) struct Job {
     pub id: u64,
     pub peer: usize,
     request: Request,
-    cursor: usize,
-    active_len: usize,
-    in_flight: bool,
+    issue_cursor: usize,
+    done_cursor: usize,
+    in_flight: [(usize, usize); MAX_RMA_INFLIGHT],
+    in_flight_head: usize,
+    in_flight_count: usize,
+    error: i32,
 }
 
 impl Job {
@@ -63,26 +67,38 @@ impl Job {
             id,
             peer,
             request,
-            cursor: 0,
-            active_len: 0,
-            in_flight: false,
+            issue_cursor: 0,
+            done_cursor: 0,
+            in_flight: [(0, 0); MAX_RMA_INFLIGHT],
+            in_flight_head: 0,
+            in_flight_count: 0,
+            error: 0,
         }
     }
 
     pub fn next_is_bulk(&self, max_chunk: usize) -> bool {
         self.request.write
-            && 8 + (self.request.buffer.len - self.cursor).min(max_chunk) > EAGER_LIMIT
+            && 8 + (self.request.buffer.len - self.issue_cursor).min(max_chunk) > EAGER_LIMIT
     }
 
     pub fn prepare_header(&mut self, max_chunk: usize) -> Option<(Header, u64, usize)> {
-        if self.in_flight {
+        if self.error != 0
+            || self.in_flight_count >= MAX_RMA_INFLIGHT
+            || (self.issue_cursor == self.request.buffer.len && self.in_flight_count > 0)
+            || (self.issue_cursor == self.request.buffer.len
+                && self.done_cursor == self.request.buffer.len
+                && self.request.buffer.len > 0)
+        {
             return None;
         }
         let limit = max_chunk.clamp(1, RMA_MAX_CHUNK - 8);
-        let len = (self.request.buffer.len - self.cursor).min(limit);
-        self.in_flight = true;
-        self.active_len = len;
-        let offset = self.request.offset + self.cursor as u64;
+        let buf_off = self.issue_cursor;
+        let len = (self.request.buffer.len - buf_off).min(limit);
+        let tail = (self.in_flight_head + self.in_flight_count) % MAX_RMA_INFLIGHT;
+        self.in_flight[tail] = (buf_off, len);
+        self.in_flight_count += 1;
+        self.issue_cursor += len;
+        let offset = self.request.offset + buf_off as u64;
         let (kind, body) = if self.request.write {
             (Kind::RmaWrite, 8 + len)
         } else {
@@ -101,7 +117,8 @@ impl Job {
     pub fn encode_body(&self, offset: u64, len: usize, dst: &mut [u8]) {
         dst[..8].copy_from_slice(&offset.to_le_bytes());
         if self.request.write {
-            dst[8..8 + len].copy_from_slice(self.request.buffer.read(self.cursor, len));
+            let buf_off = (offset - self.request.offset) as usize;
+            dst[8..8 + len].copy_from_slice(self.request.buffer.read(buf_off, len));
         } else {
             dst[8..16].copy_from_slice(&(len as u64).to_le_bytes());
         }
@@ -118,19 +135,26 @@ impl Job {
     }
 
     pub fn complete_chunk(&mut self, header: Header, body: &[u8]) -> io::Result<bool> {
-        if !self.in_flight
+        if self.in_flight_count == 0
             || header.id != self.id
             || header.value != 0 && header.value != ACCESS as u64
         {
             return Err(invalid());
         }
-        self.in_flight = false;
-        let len = self.active_len;
+        let (buf_off, len) = self.in_flight[self.in_flight_head];
+        self.in_flight_head = (self.in_flight_head + 1) % MAX_RMA_INFLIGHT;
+        self.in_flight_count -= 1;
         if header.value != 0 {
             if !body.is_empty() {
                 return Err(invalid());
             }
-            return Ok(true);
+            if self.error == 0 {
+                self.error = header.value as i32;
+            }
+            return Ok(self.in_flight_count == 0);
+        }
+        if self.error != 0 {
+            return Ok(self.in_flight_count == 0);
         }
         if self.request.write {
             if !body.is_empty() {
@@ -140,19 +164,20 @@ impl Job {
             if body.len() != len {
                 return Err(invalid());
             }
-            self.request.buffer.copy_from(self.cursor, body);
+            self.request.buffer.copy_from(buf_off, body);
         }
-        self.cursor += len;
-        Ok(self.cursor == self.request.buffer.len)
+        self.done_cursor += len;
+        Ok(self.done_cursor == self.request.buffer.len && self.in_flight_count == 0)
     }
 
     pub fn completion(&self, status: i32) -> Option<Completion> {
-        (self.request.notify || status != 0).then_some(Completion {
+        let final_status = if self.error != 0 { self.error } else { status };
+        (self.request.notify || final_status != 0).then_some(Completion {
             context: self.request.context,
             address: self.peer as u64,
-            len: self.cursor,
+            len: self.done_cursor,
             kind: if self.request.write { 6 } else { 5 },
-            status,
+            status: final_status,
             ..Completion::default()
         })
     }

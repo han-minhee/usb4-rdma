@@ -1,7 +1,7 @@
 use crate::fast_hash::FastMap;
 use crate::mr_table::MrTable;
 use crate::oob::{OobConfig, OobDevice};
-use crate::protocol::FrameHeader;
+use crate::protocol::{CHUNK, EAGER_INLINE_MAX, FrameHeader};
 use std::{
     collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
@@ -74,13 +74,18 @@ impl LocalClient {
                 let si = m.trailing_zeros() as usize;
                 m &= m - 1;
                 if let Some(job) = self.jobs[si] {
-                    let is_recv = u8::from(job.d.op == OP_RECV);
+                    let priority = match job.d.op {
+                        OP_RECV => 1u8,
+                        OP_SEND if job.d.total > EAGER_INLINE_MAX as u64 => 2u8,
+                        OP_RDMA_WRITE if job.d.length as usize > CHUNK => 2u8,
+                        _ => 0u8,
+                    };
                     let primary = if job.d.op == OP_RECV && job.d.request != 0 {
                         job.d.request
                     } else {
                         job.seq
                     };
-                    order[count] = ((is_recv, primary, job.seq), si as u8);
+                    order[count] = ((priority, primary, job.seq), si as u8);
                     count += 1;
                 }
             }
@@ -206,6 +211,7 @@ pub(super) struct ServiceState {
     pub(super) rdma_write_acks: FastMap<(u32, u64, u64), FrameHeader>,
     pub(super) rdma_errors: FastMap<(u32, u64, u64, u32), i32>,
     pub(super) recv_index: FastMap<(u32, u64, u64), (usize, usize)>,
+    pub(super) send_index: FastMap<(u32, u64, u64, u64), (usize, usize)>,
     pub(super) read_index: FastMap<(u32, u64, u64), (usize, usize)>,
     pub(super) write_index: FastMap<(u32, u64, u64), (usize, usize)>,
     pub(super) inbound_writes: FastMap<(u32, u64, u64), InboundRdmaWrite>,

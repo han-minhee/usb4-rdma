@@ -1,9 +1,11 @@
 use crate::{
     Error, NodeId, Result,
-    protocol::{FLAG_ROUTING_MASK, FrameHeader, Kind, MAX_VCS, Packet, TRANSPORT_FLAGS},
+    protocol::{
+        FLAG_HEADER_CRC, FLAG_ROUTING_MASK, FrameHeader, Kind, MAX_VCS, Packet, TRANSPORT_FLAGS,
+    },
 };
 use std::time::Instant;
-use usb4_stream_hal::Event;
+use usb4_stream_hal::{Event, memory::TxBufferRef};
 
 #[allow(unused_imports)]
 use super::route_table::*;
@@ -91,7 +93,7 @@ impl Fabric {
             && if data {
                 p.backend.can_submit_data()
             } else {
-                p.backend.can_submit_direct()
+                p.backend.can_submit_control()
             }
             && p.backend.try_submit_with(&header, fill)?.is_some()
         {
@@ -131,6 +133,87 @@ impl Fabric {
             Err(e) => return Err(e),
         };
         self.enqueue_selected(packet, i, vc, path_id, assigned_port)
+    }
+
+    /// Submit a pre-validated MR subrange zero-copy via scatter-gather `writev` when the
+    /// link supports it and `FLAG_HEADER_CRC` is active; otherwise fall back to `fallback_fill`.
+    pub fn try_send_zero_copy_at(
+        &mut self,
+        mut header: FrameHeader,
+        buf: TxBufferRef,
+        now: Instant,
+        fallback_fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<bool> {
+        if self.failed {
+            return Err(Error::Disconnected);
+        }
+        if header.source != self.node || header.epoch != self.routes.epoch {
+            return Err(Error::Protocol("local identity/epoch"));
+        }
+        let length = buf.len();
+        header.hops = 64;
+        header.length = length as u32;
+        header.flags &= !FLAG_ROUTING_MASK;
+        header.validate()?;
+
+        let Some(SelectedPort {
+            port_idx: i,
+            vc,
+            path_id,
+            assigned: assigned_port,
+        }) = self.route_table.select_port(
+            &self.ports,
+            usize::MAX,
+            &[],
+            self.node,
+            &self.routes,
+            self.depth,
+            &self.assignments,
+            &header,
+        )?
+        else {
+            return Ok(false);
+        };
+        header.set_routing(vc, path_id);
+        self.apply_checksum_flag(&mut header);
+        let data = header.kind.is_data_plane();
+        let num_vcs = self.route_table.num_vcs;
+        let p = &mut self.ports[i];
+        let direct_ready = data
+            && p.credits[vc] > 0
+            && p.tx_vc[vc].is_empty()
+            && p.link_control.is_empty()
+            && (p.control.is_empty() || p.control_burst >= 16);
+
+        if !can_assign_packet(&self.assignments, &header, assigned_port) {
+            return Ok(false);
+        }
+        if (header.flags & FLAG_HEADER_CRC) != 0
+            && direct_ready
+            && p.backend.can_submit_data()
+            && p.backend.try_submit_zero_copy(&header, buf)?.is_some()
+        {
+            p.last_transfer = Some(now);
+            p.inflight_bytes += header.wire_len() as u64;
+            p.credits[vc] -= 1;
+            p.vc_turn = (vc + 1) % num_vcs;
+            p.control_burst = 0;
+            if header.counts_data_bytes() {
+                self.data_tx_bytes += header.length as u64;
+                p.data_tx_bytes += header.length as u64;
+            }
+            self.transmitted += 1;
+            update_assignments(
+                &mut self.assignments,
+                &mut self.assignments_order,
+                &header,
+                i,
+                path_id,
+                assigned_port,
+            );
+            return Ok(true);
+        }
+        self.try_send_direct_at(header, length, now, fallback_fill)
     }
 
     /// Check admission before copying a payload chunk into a pooled packet.
@@ -535,7 +618,7 @@ impl Fabric {
                         egress.link_control.is_empty()
                             && egress.control.is_empty()
                             && egress.control_burst < 16
-                            && egress.backend.can_submit_direct()
+                            && egress.backend.can_submit_control()
                     };
                     if !direct_ready || !can_assign_packet(assignments, &h, assigned_port) {
                         mark_deferred(&mut incoming_vc_empty, &mut incoming_control_empty);

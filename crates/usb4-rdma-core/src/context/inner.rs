@@ -15,6 +15,13 @@ use super::handles::*;
 #[allow(unused_imports)]
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderedKind {
+    Write,
+    WriteImm,
+    Send,
+}
+
 pub(crate) struct ContextInner {
     pub client: Client,
     pub last_alive: Instant,
@@ -28,7 +35,10 @@ pub(crate) struct ContextInner {
     pub next_op_id: u64,
     pub cqs: FastMap<u64, VecDeque<WorkCompletion>>,
     pub qp_send_seq: FastMap<u64, u64>,
-    pub qp_ordered_ops: FastMap<u64, VecDeque<(u64, bool)>>,
+    pub qp_ordered_ops: FastMap<u64, VecDeque<(u64, OrderedKind)>>,
+    pub held_send_wcs: FastMap<u64, (u64, WorkCompletion)>,
+    pub recv_ordered_ops: FastMap<(u64, u64), VecDeque<u64>>,
+    pub held_recv_wcs: FastMap<u64, (u64, WorkCompletion)>,
     pub ops: Vec<PendingOp>,
     pub reap_slots: Vec<usize>,
     pub(super) finished_ops: Vec<(u64, WorkCompletion)>,
@@ -64,36 +74,50 @@ impl ContextInner {
         self.can_enqueue()?;
         let id = op.id;
         let qp_id = op.qp_id;
-        let ordered_send = matches!(op.kind, OpKind::Send { .. } | OpKind::RdmaWrite { .. });
-        let is_barrier = matches!(
-            op.kind,
-            OpKind::Send { .. } | OpKind::RdmaWrite { imm: Some(_), .. }
-        );
+        let ordered_kind = match op.kind {
+            OpKind::Send { .. } => Some(OrderedKind::Send),
+            OpKind::RdmaWrite { imm: None, .. } => Some(OrderedKind::Write),
+            OpKind::RdmaWrite { imm: Some(_), .. } => Some(OrderedKind::WriteImm),
+            _ => None,
+        };
+        let recv_tag = match op.kind {
+            OpKind::Recv {
+                tag,
+                standing: false,
+                ..
+            } => Some(tag),
+            _ => None,
+        };
         self.ops.push(op);
-        if ordered_send {
+        if let Some(kind) = ordered_kind {
             self.qp_ordered_ops
                 .entry(qp_id)
                 .or_default()
-                .push_back((id, is_barrier));
+                .push_back((id, kind));
+        } else if let Some(tag) = recv_tag {
+            self.recv_ordered_ops
+                .entry((qp_id, tag))
+                .or_default()
+                .push_back(id);
         }
         self.last_now = Instant::now();
         self.drive_all()
     }
 
-    pub(super) fn can_step_ordered(&self, qp_id: u64, op_id: u64, is_barrier: bool) -> bool {
+    pub(super) fn can_step_ordered(&self, qp_id: u64, op_id: u64, kind: OrderedKind) -> bool {
         let Some(q) = self.qp_ordered_ops.get(&qp_id) else {
             return true;
         };
-        if is_barrier {
+        if kind == OrderedKind::WriteImm {
             return q.front().is_some_and(|&(fid, _)| fid == op_id);
         }
-        // Plain RDMA writes without immediate fence can pipeline up to 16 ops concurrently
-        // behind no unfinished Send or WithImm barrier.
-        for &(qid, qbarrier) in q.iter().take(16) {
+        // Consecutive plain RDMA writes or consecutive Sends can pipeline up to 16 ops;
+        // writes and sends still act as mutual ordering barriers (preserving write-before-send).
+        for &(qid, qkind) in q.iter().take(16) {
             if qid == op_id {
                 return true;
             }
-            if qbarrier {
+            if qkind != kind {
                 return false;
             }
         }
@@ -102,7 +126,32 @@ impl ContextInner {
 
     pub(crate) fn fail_pending(&mut self) {
         self.failed = true;
+        if !self.held_send_wcs.is_empty() {
+            for q in self.qp_ordered_ops.values() {
+                for &(id, _) in q {
+                    if let Some((cq_id, wc)) = self.held_send_wcs.remove(&id)
+                        && let Some(cq) = self.cqs.get_mut(&cq_id)
+                    {
+                        cq.push_back(wc);
+                    }
+                }
+            }
+        }
+        if !self.held_recv_wcs.is_empty() {
+            for q in self.recv_ordered_ops.values() {
+                for &id in q {
+                    if let Some((cq_id, wc)) = self.held_recv_wcs.remove(&id)
+                        && let Some(cq) = self.cqs.get_mut(&cq_id)
+                    {
+                        cq.push_back(wc);
+                    }
+                }
+            }
+        }
         self.qp_ordered_ops.clear();
+        self.held_send_wcs.clear();
+        self.recv_ordered_ops.clear();
+        self.held_recv_wcs.clear();
         let ops = std::mem::take(&mut self.ops);
         for op in ops {
             self.push_wc(
@@ -170,12 +219,15 @@ impl ContextInner {
         let result = (|| {
             for op in &mut ops {
                 let id = op.id;
-                let (ordered, is_barrier) = match op.kind {
-                    OpKind::Send { .. } => (true, true),
-                    OpKind::RdmaWrite { imm, .. } => (true, imm.is_some()),
-                    _ => (false, false),
+                let ordered_kind = match op.kind {
+                    OpKind::Send { .. } => Some(OrderedKind::Send),
+                    OpKind::RdmaWrite { imm: None, .. } => Some(OrderedKind::Write),
+                    OpKind::RdmaWrite { imm: Some(_), .. } => Some(OrderedKind::WriteImm),
+                    _ => None,
                 };
-                if ordered && !self.can_step_ordered(op.qp_id, id, is_barrier) {
+                if let Some(kind) = ordered_kind
+                    && !self.can_step_ordered(op.qp_id, id, kind)
+                {
                     continue;
                 }
                 // The daemon bounds the transfer once a standing receive has matched.
@@ -222,6 +274,74 @@ impl ContextInner {
         for (id, wc) in finished.drain(..) {
             if let Some(pos) = ops.iter().position(|o| o.id == id) {
                 let op = ops.swap_remove(pos);
+                if matches!(op.kind, OpKind::Send { .. }) {
+                    let mut remove_q = false;
+                    if let Some(q) = self.qp_ordered_ops.get_mut(&op.qp_id) {
+                        if q.front().is_some_and(|&(fid, _)| fid == id) {
+                            q.pop_front();
+                            if let Some(cq) = self.cqs.get_mut(&op.cq_id) {
+                                cq.push_back(wc);
+                            }
+                            if !self.held_send_wcs.is_empty() {
+                                while let Some(&(fid, _)) = q.front() {
+                                    let Some((hcq, hwc)) = self.held_send_wcs.remove(&fid) else {
+                                        break;
+                                    };
+                                    q.pop_front();
+                                    if let Some(cq) = self.cqs.get_mut(&hcq) {
+                                        cq.push_back(hwc);
+                                    }
+                                }
+                            }
+                            remove_q = q.is_empty();
+                        } else {
+                            self.held_send_wcs.insert(id, (op.cq_id, wc));
+                        }
+                    } else {
+                        self.push_wc(op.cq_id, wc);
+                    }
+                    if remove_q {
+                        self.qp_ordered_ops.remove(&op.qp_id);
+                    }
+                    continue;
+                }
+                if let OpKind::Recv {
+                    tag,
+                    standing: false,
+                    ..
+                } = op.kind
+                {
+                    let key = (op.qp_id, tag);
+                    let mut remove_q = false;
+                    if let Some(q) = self.recv_ordered_ops.get_mut(&key) {
+                        if q.front() == Some(&id) {
+                            q.pop_front();
+                            if let Some(cq) = self.cqs.get_mut(&op.cq_id) {
+                                cq.push_back(wc);
+                            }
+                            if !self.held_recv_wcs.is_empty() {
+                                while let Some(&fid) = q.front() {
+                                    let Some((hcq, hwc)) = self.held_recv_wcs.remove(&fid) else {
+                                        break;
+                                    };
+                                    q.pop_front();
+                                    if let Some(cq) = self.cqs.get_mut(&hcq) {
+                                        cq.push_back(hwc);
+                                    }
+                                }
+                            }
+                            remove_q = q.is_empty();
+                        } else {
+                            self.held_recv_wcs.insert(id, (op.cq_id, wc));
+                        }
+                    } else {
+                        self.push_wc(op.cq_id, wc);
+                    }
+                    if remove_q {
+                        self.recv_ordered_ops.remove(&key);
+                    }
+                    continue;
+                }
                 self.push_wc(op.cq_id, wc);
                 if let Some(q) = self.qp_ordered_ops.get_mut(&op.qp_id) {
                     if let Some(qpos) = q.iter().position(|&(qid, _)| qid == id) {
@@ -259,6 +379,17 @@ impl ContextInner {
                             && let Some(seq) = self.qp_send_seq.get_mut(&op.qp_id)
                         {
                             *seq -= canceled_sends as u64;
+                        }
+                    }
+                    if !self.held_send_wcs.is_empty() {
+                        while let Some(&(fid, _)) = q.front() {
+                            let Some((hcq, hwc)) = self.held_send_wcs.remove(&fid) else {
+                                break;
+                            };
+                            q.pop_front();
+                            if let Some(cq) = self.cqs.get_mut(&hcq) {
+                                cq.push_back(hwc);
+                            }
                         }
                     }
                     if q.is_empty() {

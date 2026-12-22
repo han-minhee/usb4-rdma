@@ -973,3 +973,81 @@ speed_mbps = 40000
     let _ = guard.c0.wait();
     let _ = guard.c1.wait();
 }
+
+#[test]
+fn pipelined_sends_preserve_fifo_and_write_before_send_order() {
+    let cluster = TestCluster::spawn(TWO_NODE_CFG, &[0, 1]);
+    let ctx0 = Context::open(cluster.socket(0)).unwrap();
+    let ctx1 = Context::open(cluster.socket(1)).unwrap();
+    let pd0 = ctx0.alloc_pd();
+    let pd1 = ctx1.alloc_pd();
+    let cq0 = ctx0.create_cq().unwrap();
+    let cq1 = ctx1.create_cq().unwrap();
+    let listener1 = pd1.listen().unwrap();
+    let handle1 = listener1.handle();
+    let t = std::thread::spawn(move || {
+        let qp1 = listener1
+            .accept(&cq1, &cq1, Duration::from_secs(5))
+            .unwrap();
+        (qp1, cq1)
+    });
+    let qp0 = pd0.connect(&handle1, &cq0, &cq0).unwrap();
+    let (qp1, cq1) = t.join().unwrap();
+
+    let all = AccessFlags::LOCAL_READ
+        | AccessFlags::LOCAL_WRITE
+        | AccessFlags::REMOTE_READ
+        | AccessFlags::REMOTE_WRITE;
+    let count = 8usize;
+    let msg_len = 1024usize;
+    let mr0 = pd0.alloc_mr(count * msg_len + 4096, all).unwrap();
+    let mr1 = pd1.alloc_mr(count * msg_len + 4096, all).unwrap();
+    let marker_off = count * msg_len;
+    let marker = b"write-before-send-ok";
+    mr0.write_bytes(marker_off, marker).unwrap();
+    for i in 0..count {
+        mr0.write_bytes(i * msg_len, &vec![(i + 1) as u8; msg_len])
+            .unwrap();
+        qp1.post_recv(200 + i as u64, &mr1, (i * msg_len)..((i + 1) * msg_len), 77)
+            .unwrap();
+    }
+    qp0.post_rdma_write(
+        10,
+        &mr0,
+        marker_off..(marker_off + marker.len()),
+        mr1.rkey(),
+        marker_off as u64,
+    )
+    .unwrap();
+    for i in 0..count {
+        qp0.post_send(100 + i as u64, &mr0, (i * msg_len)..((i + 1) * msg_len), 77)
+            .unwrap();
+    }
+    let mut got_recvs = 0usize;
+    let mut got_sends = 0usize;
+    let mut got_write = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while got_recvs < count || got_sends < count || !got_write {
+        assert!(Instant::now() < deadline, "pipelined send test timed out");
+        if let Some(wc) = cq0.poll_one().unwrap() {
+            assert_eq!(wc.status, WcStatus::Success);
+            if wc.wr_id == 10 {
+                got_write = true;
+            } else {
+                got_sends += 1;
+            }
+        }
+        if let Some(wc) = cq1.poll_one().unwrap() {
+            assert_eq!(wc.status, WcStatus::Success);
+            let idx = (wc.wr_id - 200) as usize;
+            // Upon receiving even the first send, the preceding RDMA_WRITE must already be visible.
+            let mut got_marker = vec![0u8; marker.len()];
+            mr1.read_bytes(marker_off, &mut got_marker).unwrap();
+            assert_eq!(got_marker.as_slice(), marker);
+            let mut got_msg = vec![0u8; msg_len];
+            mr1.read_bytes(idx * msg_len, &mut got_msg).unwrap();
+            assert!(got_msg.iter().all(|&b| b == (idx + 1) as u8));
+            got_recvs += 1;
+        }
+    }
+}
