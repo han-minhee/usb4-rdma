@@ -1,3 +1,4 @@
+use crate::memory::TxBufferRef;
 use crate::os::WakeChannel;
 use std::{
     cell::UnsafeCell,
@@ -8,7 +9,7 @@ use std::{
 };
 use usb4_proto::{
     Error,
-    protocol::{CHUNK, FrameHeader, Kind, MAX_FRAME},
+    protocol::{CHUNK, EAGER_INLINE_MAX, FrameHeader, HEADER, Kind, MAX_FRAME},
 };
 
 #[allow(unused_imports)]
@@ -20,9 +21,17 @@ use super::*;
 
 pub(super) const RING_CAP: usize = 128;
 
+pub(super) const TX_RING_CAP: usize = 32;
+
+pub(super) const CTRL_RING_CAP: usize = 32;
+
+pub(super) const BULK_MAX_QUEUED: usize = 16;
+
+pub(super) const BULK_WRITEV_FRAMES: usize = 8;
+
 pub(super) const TX_WRITEV_IOVS: usize = 16;
 
-pub(super) const RX_SLAB_COUNT: usize = 8;
+pub(super) const RX_SLAB_COUNT: usize = 4;
 
 pub(super) const RX_SLAB_BYTES: usize = MAX_FRAME * 8;
 
@@ -112,12 +121,36 @@ pub(super) enum RingKind {
     Direct(Arc<DirectRings>),
 }
 
-pub(super) struct DirectTxSlot {
+pub(super) struct CtrlTxSlot {
     pub(super) header: FrameHeader,
     pub(super) payload_len: usize,
     pub(super) start: usize,
     pub(super) wire_len: usize,
     pub(super) written: usize,
+    pub(super) frame: Box<[u8]>,
+}
+
+impl CtrlTxSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            header: FrameHeader::control(Kind::Ping, 0, 0, 0),
+            payload_len: 0,
+            start: 0,
+            wire_len: 0,
+            written: 0,
+            frame: vec![0u8; HEADER + EAGER_INLINE_MAX].into_boxed_slice(),
+        }
+    }
+}
+
+pub(super) struct DirectTxSlot {
+    pub(super) header: FrameHeader,
+    pub(super) payload_len: usize,
+    pub(super) start: usize,
+    pub(super) hdr_len: usize,
+    pub(super) wire_len: usize,
+    pub(super) written: usize,
+    pub(super) ext: Option<TxBufferRef>,
     pub(super) frame: Box<[u8]>,
 }
 
@@ -127,8 +160,10 @@ impl DirectTxSlot {
             header: FrameHeader::control(Kind::Ping, 0, 0, 0),
             payload_len: 0,
             start: 0,
+            hdr_len: 0,
             wire_len: 0,
             written: 0,
+            ext: None,
             frame: vec![0u8; MAX_FRAME].into_boxed_slice(),
         }
     }
@@ -155,6 +190,9 @@ impl DirectRxSlot {
 }
 
 pub(super) struct DirectRings {
+    pub(super) ctrl_tx_head: AlignedIndex,
+    pub(super) ctrl_tx_tail: AlignedIndex,
+    pub(super) ctrl_tx_slots: Box<[UnsafeCell<CtrlTxSlot>]>,
     pub(super) tx_head: AlignedIndex,
     pub(super) tx_tail: AlignedIndex,
     pub(super) tx_slots: Box<[UnsafeCell<DirectTxSlot>]>,
@@ -174,8 +212,9 @@ pub(super) struct DirectRings {
     pub(super) rx_wake: WakeChannel,
 }
 
-// SAFETY: tx_slots are written strictly by Service between tx_tail and tx_head and read by
-// Worker up to tx_head completion; rx_slots are written strictly by Worker and read by Service;
-// rx_slabs disjoint byte regions ([0..prev_end] read-only for live frames, [end..] writable by
-// Worker) are synchronized by slab_live refcounts and Release/Acquire indices.
+// SAFETY: ctrl_tx_slots and tx_slots are written strictly by Service between tail and head
+// and read by Worker up to completion (dropping any TxBufferRef only after writev finishes);
+// rx_slots are written strictly by Worker and read by Service; rx_slabs disjoint byte regions
+// ([0..prev_end] read-only for live frames, [end..] writable by Worker) are synchronized by
+// slab_live refcounts and Release/Acquire indices.
 unsafe impl Sync for DirectRings {}

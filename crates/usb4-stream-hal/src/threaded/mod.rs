@@ -28,6 +28,7 @@ pub struct ThreadedLink {
     caps: LinkCapabilities,
     mode: RingKind,
     cached_tx_head: Cell<usize>,
+    cached_ctrl_tx_head: Cell<usize>,
     next_tx_id: u64,
     pool: usb4_proto::protocol::PacketPool,
     handle: Option<JoinHandle<()>>,
@@ -63,6 +64,11 @@ impl ThreadedLink {
         let handle = thread::Builder::new()
             .name(format!("u4rd-link-{}", caps.peer))
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+                }
                 if let Err(e) = worker_loop(&mut *backend, &r, spin_us) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
@@ -74,6 +80,7 @@ impl ThreadedLink {
             caps,
             mode: RingKind::Generic(rings),
             cached_tx_head: Cell::new(0),
+            cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
             handle: Some(handle),
@@ -105,7 +112,10 @@ impl ThreadedLink {
     ) -> Result<Self> {
         let tx_wake = WakeChannel::new()?;
         let rx_wake = WakeChannel::new()?;
-        let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..RING_CAP)
+        let ctrl_tx_slots: Vec<UnsafeCell<CtrlTxSlot>> = (0..CTRL_RING_CAP)
+            .map(|_| UnsafeCell::new(CtrlTxSlot::new()))
+            .collect();
+        let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..TX_RING_CAP)
             .map(|_| UnsafeCell::new(DirectTxSlot::new()))
             .collect();
         let rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..RING_CAP)
@@ -120,6 +130,9 @@ impl ThreadedLink {
             })
             .collect();
         let rings = Arc::new(DirectRings {
+            ctrl_tx_head: AlignedIndex::new(0),
+            ctrl_tx_tail: AlignedIndex::new(0),
+            ctrl_tx_slots: ctrl_tx_slots.into_boxed_slice(),
             tx_head: AlignedIndex::new(0),
             tx_tail: AlignedIndex::new(0),
             tx_slots: tx_slots.into_boxed_slice(),
@@ -142,6 +155,11 @@ impl ThreadedLink {
         let handle = thread::Builder::new()
             .name(format!("u4rd-link-{}", caps.peer))
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+                }
                 if let Some(cpu) = pin_core {
                     crate::affinity::pin_current_thread(cpu);
                 }
@@ -155,6 +173,7 @@ impl ThreadedLink {
             caps,
             mode: RingKind::Direct(rings),
             cached_tx_head: Cell::new(0),
+            cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
             handle: Some(handle),
@@ -184,5 +203,23 @@ impl ThreadedLink {
         let h = tx_head.val.load(Ordering::Acquire);
         self.cached_tx_head.set(h);
         t.wrapping_sub(h) < limit
+    }
+
+    fn can_submit_ctrl(&self) -> bool {
+        match &self.mode {
+            RingKind::Generic(_) => self.can_submit_with_limit(RING_CAP),
+            RingKind::Direct(r) => {
+                if r.error.load(Ordering::Acquire) {
+                    return false;
+                }
+                let t = r.ctrl_tx_tail.val.load(Ordering::Relaxed);
+                if t.wrapping_sub(self.cached_ctrl_tx_head.get()) < CTRL_RING_CAP {
+                    return true;
+                }
+                let h = r.ctrl_tx_head.val.load(Ordering::Acquire);
+                self.cached_ctrl_tx_head.set(h);
+                t.wrapping_sub(h) < CTRL_RING_CAP
+            }
+        }
     }
 }

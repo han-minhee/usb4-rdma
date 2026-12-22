@@ -196,3 +196,123 @@ fn coalesced_writev_round_trip() {
     }
     assert_eq!(count, 16);
 }
+
+#[test]
+fn zero_byte_frame_at_slab_end_and_zero_copy_tx() {
+    use crate::memory::TxBufferRef;
+    use std::sync::Arc;
+    use usb4_proto::protocol::{FLAG_HEADER_CRC, MAX_FRAME};
+
+    let (mut a, mut b) = spawn_stream_pair(200);
+
+    // Zero-copy scatter-gather TX with FLAG_HEADER_CRC (before manual rx_tail injection,
+    // since the worker thread caches its own rx_t cursor).
+    let backing = Arc::new(vec![0x5Au8; 4096]);
+    // SAFETY: `backing` Arc stays alive inside `TxBufferRef` until worker finishes writev.
+    let zc =
+        unsafe { TxBufferRef::from_raw_parts(backing.clone(), backing.as_ptr(), backing.len()) };
+    let mut zc_hdr = FrameHeader::control(Kind::Data, 0, 1, 1);
+    zc_hdr.flags = FLAG_HEADER_CRC;
+    zc_hdr.total = backing.len() as u64;
+    zc_hdr.length = backing.len() as u32;
+    assert!(zc_hdr.length as usize <= MAX_FRAME);
+    assert!(a.try_submit_zero_copy(&zc_hdr, zc).unwrap().is_some());
+    a.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_zc = false;
+    while !got_zc {
+        assert!(Instant::now() < deadline, "zero-copy tx timed out");
+        let _ = b
+            .poll_fast_batch(
+                4,
+                &mut |h, payload| {
+                    assert_eq!(h.kind, Kind::Data);
+                    assert_eq!(payload, backing.as_slice());
+                    got_zc = true;
+                    Ok(true)
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        std::thread::yield_now();
+    }
+
+    // Construct a DirectRxSlot at exact offset RX_SLAB_BYTES with len == 0 (regression test).
+    let RingKind::Direct(rb) = &b.mode else {
+        unreachable!();
+    };
+    {
+        let t = rb.rx_tail.val.load(Ordering::Acquire);
+        let idx = t & (RING_CAP - 1);
+        // SAFETY: test owns producer side after peer send has drained and no further sends occur.
+        let slot = unsafe { &mut *rb.rx_slots[idx].get() };
+        slot.kind = RxKind::Frame;
+        slot.slab = 0;
+        slot.start = RX_SLAB_BYTES;
+        slot.len = 0;
+        slot.header = FrameHeader::control(Kind::Ping, 0, 1, 1);
+        rb.slab_live[0].val.fetch_add(1, Ordering::Relaxed);
+        rb.rx_tail.val.store(t.wrapping_add(1), Ordering::Release);
+    }
+    let mut got_empty = false;
+    b.poll_fast_batch(
+        4,
+        &mut |h, payload| {
+            assert_eq!(h.kind, Kind::Ping);
+            assert!(payload.is_empty());
+            got_empty = true;
+            Ok(true)
+        },
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert!(got_empty);
+}
+
+#[test]
+fn express_control_preempts_queued_bulk_frames() {
+    let (mut a, mut b) = spawn_stream_pair(200);
+    let payload = vec![0x33u8; 4096];
+    let mut bulk = FrameHeader::control(Kind::Data, 0, 1, 1);
+    bulk.total = payload.len() as u64;
+    bulk.length = payload.len() as u32;
+    for seq in 0..4u64 {
+        bulk.request = seq;
+        assert!(
+            a.try_submit_with(&bulk, &mut |out| {
+                out.copy_from_slice(&payload);
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        );
+    }
+    let ctrl = FrameHeader::control(Kind::Ack, 0, 1, 1);
+    assert!(a.can_submit_control());
+    assert!(a.try_submit_with(&ctrl, &mut |_| Ok(())).unwrap().is_some());
+    a.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut seen_data = 0usize;
+    let mut seen_ctrl = false;
+    while seen_data < 4 || !seen_ctrl {
+        assert!(Instant::now() < deadline, "ctrl+bulk drain timed out");
+        let _ = b
+            .poll_fast_batch(
+                16,
+                &mut |h, data| {
+                    if h.kind == Kind::Ack {
+                        seen_ctrl = true;
+                    } else {
+                        assert_eq!(data, payload.as_slice());
+                        seen_data += 1;
+                    }
+                    Ok(true)
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        std::thread::yield_now();
+    }
+}

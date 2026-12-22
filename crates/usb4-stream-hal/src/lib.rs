@@ -106,10 +106,22 @@ pub trait StreamTransport: Send {
         self.can_submit_direct()
     }
 
+    fn can_submit_control(&self) -> bool {
+        self.can_submit_direct()
+    }
+
     fn try_submit_with(
         &mut self,
         _header: &FrameHeader,
         _fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn try_submit_zero_copy(
+        &mut self,
+        _header: &FrameHeader,
+        _buf: crate::memory::TxBufferRef,
     ) -> Result<Option<u64>> {
         Ok(None)
     }

@@ -6,7 +6,7 @@ use std::{
 };
 use usb4_proto::{
     Error, Result,
-    protocol::{CHUNK, FrameHeader, HEADER, Packet},
+    protocol::{CHUNK, EAGER_INLINE_MAX, FLAG_HEADER_CRC, FrameHeader, HEADER, Packet},
 };
 
 #[allow(unused_imports)]
@@ -70,11 +70,21 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn can_submit_direct(&self) -> bool {
-        self.can_submit_with_limit(RING_CAP)
+        match &self.mode {
+            RingKind::Generic(_) => self.can_submit_with_limit(RING_CAP),
+            RingKind::Direct(_) => self.can_submit_with_limit(TX_RING_CAP),
+        }
     }
 
     fn can_submit_data(&self) -> bool {
-        self.can_submit_with_limit(RING_CAP - 8)
+        match &self.mode {
+            RingKind::Generic(_) => self.can_submit_with_limit(RING_CAP - 8),
+            RingKind::Direct(_) => self.can_submit_with_limit(BULK_MAX_QUEUED),
+        }
+    }
+
+    fn can_submit_control(&self) -> bool {
+        self.can_submit_ctrl()
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
@@ -134,22 +144,55 @@ impl StreamTransport for ThreadedLink {
                 if r.closed.load(Ordering::Acquire) {
                     return Err(Error::Disconnected);
                 }
+                if !header.kind.is_data_plane() && len <= EAGER_INLINE_MAX {
+                    let t = r.ctrl_tx_tail.val.load(Ordering::Relaxed);
+                    if t.wrapping_sub(self.cached_ctrl_tx_head.get()) >= CTRL_RING_CAP {
+                        let h = r.ctrl_tx_head.val.load(Ordering::Acquire);
+                        self.cached_ctrl_tx_head.set(h);
+                        if t.wrapping_sub(h) >= CTRL_RING_CAP {
+                            return Ok(None);
+                        }
+                    }
+                    let id = self.next_tx_id;
+                    self.next_tx_id = id.checked_add(1).ok_or(Error::Exhausted)?;
+                    let idx = t & (CTRL_RING_CAP - 1);
+                    // SAFETY: Service exclusively writes ctrl_tx_slots[ctrl_tx_tail] while ring is non-full.
+                    let slot = unsafe { &mut *r.ctrl_tx_slots[idx].get() };
+                    slot.header = *header;
+                    slot.payload_len = len;
+                    slot.written = 0;
+                    fill(&mut slot.frame[HEADER..HEADER + len])?;
+                    r.ctrl_tx_tail
+                        .val
+                        .store(t.wrapping_add(1), Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    if r.worker_sleeping.load(Ordering::Relaxed) {
+                        r.tx_wake.wake();
+                    }
+                    return Ok(Some(id));
+                }
+                let direct_cap = if header.kind.is_data_plane() {
+                    BULK_MAX_QUEUED
+                } else {
+                    TX_RING_CAP
+                };
                 let t = r.tx_tail.val.load(Ordering::Relaxed);
-                if t.wrapping_sub(self.cached_tx_head.get()) >= cap {
+                if t.wrapping_sub(self.cached_tx_head.get()) >= direct_cap {
                     let h = r.tx_head.val.load(Ordering::Acquire);
                     self.cached_tx_head.set(h);
-                    if t.wrapping_sub(h) >= cap {
+                    if t.wrapping_sub(h) >= direct_cap {
                         return Ok(None);
                     }
                 }
                 let id = self.next_tx_id;
                 self.next_tx_id = id.checked_add(1).ok_or(Error::Exhausted)?;
-                let idx = t & (RING_CAP - 1);
+                let idx = t & (TX_RING_CAP - 1);
                 // SAFETY: Service exclusively writes tx_slots[tx_tail] while ring is non-full.
                 let slot = unsafe { &mut *r.tx_slots[idx].get() };
                 slot.header = *header;
                 slot.payload_len = len;
                 slot.written = 0;
+                slot.ext = None;
                 fill(&mut slot.frame[HEADER..HEADER + len])?;
                 r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
                 fence(Ordering::SeqCst);
@@ -159,6 +202,51 @@ impl StreamTransport for ThreadedLink {
                 Ok(Some(id))
             }
         }
+    }
+
+    fn try_submit_zero_copy(
+        &mut self,
+        header: &FrameHeader,
+        buf: crate::memory::TxBufferRef,
+    ) -> Result<Option<u64>> {
+        if !header.kind.is_data_plane() || (header.flags & FLAG_HEADER_CRC) == 0 {
+            return Ok(None);
+        }
+        let RingKind::Direct(r) = &self.mode else {
+            return Ok(None);
+        };
+        header.validate()?;
+        let len = header.length as usize;
+        if len != buf.len() || len > CHUNK {
+            return Err(Error::Protocol("zero-copy payload length mismatch"));
+        }
+        take_error(&r.error, &r.cause)?;
+        if r.closed.load(Ordering::Acquire) {
+            return Err(Error::Disconnected);
+        }
+        let t = r.tx_tail.val.load(Ordering::Relaxed);
+        if t.wrapping_sub(self.cached_tx_head.get()) >= BULK_MAX_QUEUED {
+            let h = r.tx_head.val.load(Ordering::Acquire);
+            self.cached_tx_head.set(h);
+            if t.wrapping_sub(h) >= BULK_MAX_QUEUED {
+                return Ok(None);
+            }
+        }
+        let id = self.next_tx_id;
+        self.next_tx_id = id.checked_add(1).ok_or(Error::Exhausted)?;
+        let idx = t & (TX_RING_CAP - 1);
+        // SAFETY: Service exclusively writes tx_slots[tx_tail] while ring is non-full.
+        let slot = unsafe { &mut *r.tx_slots[idx].get() };
+        slot.header = *header;
+        slot.payload_len = len;
+        slot.written = 0;
+        slot.ext = Some(buf);
+        r.tx_tail.val.store(t.wrapping_add(1), Ordering::Release);
+        fence(Ordering::SeqCst);
+        if r.worker_sleeping.load(Ordering::Relaxed) {
+            r.tx_wake.wake();
+        }
+        Ok(Some(id))
     }
 
     fn poll(&mut self) -> Result<Option<Event>> {
@@ -215,13 +303,17 @@ impl StreamTransport for ThreadedLink {
                 let res = match slot.kind {
                     RxKind::Frame => {
                         let slab = slot.slab;
-                        // SAFETY: Worker published [start..start+len] via rx_tail Release and
-                        // keeps slab_live[slab] > 0 until we decrement below.
-                        let payload = unsafe {
-                            std::slice::from_raw_parts(
-                                r.rx_slabs[slab][slot.start].get() as *const u8,
-                                slot.len,
-                            )
+                        let payload = if slot.len == 0 {
+                            &[]
+                        } else {
+                            // SAFETY: Worker published [start..start+len] via rx_tail Release and
+                            // keeps slab_live[slab] > 0 until we decrement below.
+                            unsafe {
+                                std::slice::from_raw_parts(
+                                    r.rx_slabs[slab][slot.start].get() as *const u8,
+                                    slot.len,
+                                )
+                            }
                         };
                         let outcome = if on_rx(slot.header, payload)? {
                             FastPoll::Delivered
@@ -349,13 +441,17 @@ impl StreamTransport for ThreadedLink {
                     match slot.kind {
                         RxKind::Frame => {
                             let slab = slot.slab;
-                            // SAFETY: Worker published [start..start+len] via rx_tail Release and
-                            // keeps slab_live[slab] > 0 until DirectGuard::drop decrements below.
-                            let payload = unsafe {
-                                std::slice::from_raw_parts(
-                                    r.rx_slabs[slab][slot.start].get() as *const u8,
-                                    slot.len,
-                                )
+                            let payload = if slot.len == 0 {
+                                &[]
+                            } else {
+                                // SAFETY: Worker published [start..start+len] via rx_tail Release and
+                                // keeps slab_live[slab] > 0 until DirectGuard::drop decrements below.
+                                unsafe {
+                                    std::slice::from_raw_parts(
+                                        r.rx_slabs[slab][slot.start].get() as *const u8,
+                                        slot.len,
+                                    )
+                                }
                             };
                             if on_rx(slot.header, payload)? {
                                 guard.slab_dec[slab] += 1;
@@ -384,24 +480,25 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn flush(&mut self) -> Result<()> {
-        let (worker_sleeping, tx_head, tx_tail, tx_wake_fd) = match &self.mode {
-            RingKind::Generic(r) => (
-                &r.worker_sleeping,
-                &r.tx_head,
-                &r.tx_tail,
-                r.tx_wake.write_fd(),
-            ),
-            RingKind::Direct(r) => (
-                &r.worker_sleeping,
-                &r.tx_head,
-                &r.tx_tail,
-                r.tx_wake.write_fd(),
-            ),
-        };
-        if worker_sleeping.load(Ordering::Acquire)
-            && tx_head.val.load(Ordering::Acquire) != tx_tail.val.load(Ordering::Acquire)
-        {
-            wake_fd(tx_wake_fd);
+        match &self.mode {
+            RingKind::Generic(r) => {
+                if r.worker_sleeping.load(Ordering::Acquire)
+                    && r.tx_head.val.load(Ordering::Acquire)
+                        != r.tx_tail.val.load(Ordering::Acquire)
+                {
+                    wake_fd(r.tx_wake.write_fd());
+                }
+            }
+            RingKind::Direct(r) => {
+                if r.worker_sleeping.load(Ordering::Acquire)
+                    && (r.ctrl_tx_head.val.load(Ordering::Acquire)
+                        != r.ctrl_tx_tail.val.load(Ordering::Acquire)
+                        || r.tx_head.val.load(Ordering::Acquire)
+                            != r.tx_tail.val.load(Ordering::Acquire))
+                {
+                    wake_fd(r.tx_wake.write_fd());
+                }
+            }
         }
         Ok(())
     }

@@ -482,6 +482,31 @@ impl Packet {
         Ok((start, wire_len))
     }
 
+    /// Encode header and header-only CRC32 directly before an externally stored payload
+    /// (`FLAG_HEADER_CRC` required). Returns `(start_offset, header_len)`.
+    pub fn encode_header_only_at(
+        frame: &mut [u8],
+        payload_offset: usize,
+        header: &FrameHeader,
+    ) -> Result<(usize, usize)> {
+        if (header.flags & FLAG_HEADER_CRC) == 0 {
+            return Err(Error::Protocol(
+                "header-only encode requires FLAG_HEADER_CRC",
+            ));
+        }
+        header.validate()?;
+        let fmt = classify_wire_format(header);
+        let hdr_len = fmt.header_len();
+        if payload_offset < hdr_len || frame.len() < payload_offset {
+            return Err(Error::Protocol("output capacity"));
+        }
+        let start = payload_offset - hdr_len;
+        let crc_offset = write_header_with_format(header, fmt, &mut frame[start..payload_offset]);
+        let crc = crc32fast::hash(&frame[start..payload_offset]);
+        put32(frame, start + crc_offset, crc);
+        Ok((start, hdr_len))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (h, hdr_len) = Self::checked_header(bytes)?;
         Self::new(h, &bytes[hdr_len..])
