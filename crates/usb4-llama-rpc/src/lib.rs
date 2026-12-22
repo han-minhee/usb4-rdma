@@ -11,16 +11,16 @@ use std::{
 };
 use usb4_rdma_core::{
     AccessFlags, CompletionQueue, ConnectionRequest, Context, EndpointHandle, Error, Listener,
-    OwnedMr, ProtectionDomain, QueuePair, Result, WcOpcode, WcStatus, WorkCompletion,
+    OwnedMr, QueuePair, Result, WcOpcode, WcStatus, WorkCompletion,
 };
 
 pub const USB4_RPC_HANDLE_BYTES: usize = 20;
 const _: () = assert!(USB4_RPC_HANDLE_BYTES == EndpointHandle::SIZE);
 const SLOT_SIZE: usize = usb4_rdma_core::ipc::WINDOW;
 const RING_SLOTS: usize = 32;
-const DEFAULT_BULK_BATCH: usize = 16;
-const PREPOST_RECVS: usize = 4;
-const CREDIT_RETURN_THRESHOLD: u16 = (RING_SLOTS / 2) as u16;
+const DEFAULT_BULK_BATCH: usize = 4;
+const PREPOST_RECVS: usize = 8;
+const CREDIT_RETURN_THRESHOLD: u16 = (RING_SLOTS / 4) as u16;
 const MAX_INFLIGHT_OPS: usize = 24;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IDLE_SPIN_US: u64 = 200;
@@ -34,7 +34,7 @@ const HANDSHAKE_SEND_WR: u64 = 100;
 const HANDSHAKE_RECV_WR: u64 = 101;
 const RECV_WR: u64 = 200;
 const CREDIT_WR: u64 = 201;
-const BORROWED_WR: u64 = 202;
+const BATCH_WR_BASE: u64 = 1000;
 
 const _: () = assert!(RING_SLOTS <= 32);
 const _: () = assert!(DEFAULT_BULK_BATCH <= RING_SLOTS);
@@ -79,7 +79,6 @@ struct RxSpan {
 }
 
 struct Stream {
-    pd: ProtectionDomain,
     qp: QueuePair,
     tx: CompletionQueue,
     rx: CompletionQueue,
@@ -91,9 +90,12 @@ struct Stream {
     idle_spin: Duration,
     tx_head: usize,
     tx_slot_busy: [bool; RING_SLOTS],
+    tx_op_slots: VecDeque<(u64, usize, usize)>,
+    next_batch_wr: u64,
     tx_inflight_ops: usize,
     peer_credits: usize,
     staged: usize,
+    posted_recvs: usize,
     rx_expected_slot: usize,
     rx_ready: VecDeque<RxSpan>,
     rx_unread_slots: usize,
@@ -162,7 +164,20 @@ impl Stream {
             }
             return Ok(());
         }
-        if wc.wr_id == BORROWED_WR {
+        if wc.wr_id >= BATCH_WR_BASE {
+            let pos = self
+                .tx_op_slots
+                .iter()
+                .position(|&(id, _, _)| id == wc.wr_id)
+                .ok_or(Error::Protocol("unexpected RPC TX batch completion"))?;
+            let (_, base_slot, count) = self.tx_op_slots.remove(pos).unwrap();
+            for k in 0..count {
+                let s = base_slot + k;
+                if s >= RING_SLOTS || !self.tx_slot_busy[s] {
+                    return Err(Error::Protocol("unexpected RPC TX batch slot state"));
+                }
+                self.tx_slot_busy[s] = false;
+            }
             return Ok(());
         }
         let slot =
@@ -171,6 +186,15 @@ impl Stream {
             return Err(Error::Protocol("unexpected RPC TX slot completion"));
         }
         self.tx_slot_busy[slot] = false;
+        Ok(())
+    }
+
+    fn replenish_recvs(&mut self, target: usize) -> Result<()> {
+        while self.posted_recvs < target {
+            self.qp
+                .post_standing_recv(RECV_WR, &self.imm_mr, 0..0, IMM_TAG)?;
+            self.posted_recvs += 1;
+        }
         Ok(())
     }
 
@@ -185,8 +209,10 @@ impl Stream {
         {
             return Err(Error::Protocol("unexpected RPC immediate completion"));
         }
-        self.qp
-            .post_standing_recv(RECV_WR, &self.imm_mr, 0..0, IMM_TAG)?;
+        self.posted_recvs = self.posted_recvs.saturating_sub(1);
+        if self.posted_recvs <= PREPOST_RECVS / 2 {
+            self.replenish_recvs(PREPOST_RECVS)?;
+        }
         let (payload_bytes, slots_used, credits_returned) = decode_imm(wc.tag_or_imm);
         if credits_returned > 0 {
             self.peer_credits = self
@@ -359,63 +385,6 @@ impl Stream {
 
     fn stage(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
-            if self.staged == 0 && data.len() >= 2 * SLOT_SIZE && self.bulk_batch > 1 {
-                self.ensure_peer_credits(1)?;
-                let batch = compute_batch_slots(
-                    data.len(),
-                    self.tx_head,
-                    self.peer_credits,
-                    self.bulk_batch,
-                );
-                if batch >= 2 {
-                    self.complete_all_sends()?;
-                    let base_slot = self.tx_head;
-                    let batch_bytes = batch * SLOT_SIZE;
-                    let remote_off = (base_slot * SLOT_SIZE) as u64;
-                    let imm = encode_imm(batch_bytes as u32, batch as u16, self.take_credits());
-                    // SAFETY: `data[..batch_bytes]` remains live and immutable for the duration
-                    // of `stage()`, and any error or unwind cancels `BORROWED_WR` before
-                    // `borrowed_mr` drops.
-                    let borrowed_mr = unsafe {
-                        self.pd.reg_mr_local(
-                            data.as_ptr() as *mut u8,
-                            batch_bytes,
-                            AccessFlags::LOCAL_READ,
-                        )?
-                    };
-                    self.tx_inflight_ops += 1;
-                    let post_res = self.qp.post_rdma_write_imm(
-                        BORROWED_WR,
-                        &borrowed_mr,
-                        0..batch_bytes,
-                        self.peer_rkey,
-                        remote_off,
-                        imm,
-                    );
-                    if let Err(err) = post_res {
-                        self.tx_inflight_ops -= 1;
-                        return Err(err);
-                    }
-                    self.peer_credits -= batch;
-                    self.tx_head = (base_slot + batch) % RING_SLOTS;
-                    let wait_res = catch_unwind(AssertUnwindSafe(|| self.complete_all_sends()));
-                    match wait_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            self.qp.cancel_pending_wr(BORROWED_WR);
-                            return Err(err);
-                        }
-                        Err(payload) => {
-                            self.qp.cancel_pending_wr(BORROWED_WR);
-                            std::panic::resume_unwind(payload);
-                        }
-                    }
-                    data = &data[batch_bytes..];
-                    self.drain_rx_nonblocking()?;
-                    continue;
-                }
-            }
-
             if self.staged > 0 || data.len() < SLOT_SIZE {
                 if self.staged == 0 {
                     self.wait_tx_slot_free(self.tx_head)?;
@@ -435,37 +404,46 @@ impl Stream {
             let batch =
                 compute_batch_slots(data.len(), self.tx_head, self.peer_credits, self.bulk_batch);
             let base_slot = self.tx_head;
+            let base_off = base_slot * SLOT_SIZE;
             let batch_bytes = batch * SLOT_SIZE;
+            while self.tx_inflight_ops >= MAX_INFLIGHT_OPS
+                || (0..batch).any(|k| self.tx_slot_busy[base_slot + k])
+            {
+                self.drain_tx_nonblocking()?;
+                if self.tx_inflight_ops < MAX_INFLIGHT_OPS
+                    && (0..batch).all(|k| !self.tx_slot_busy[base_slot + k])
+                {
+                    break;
+                }
+                self.wait_one_tx()?;
+            }
+            self.tx_mr.write_bytes(base_off, &data[..batch_bytes])?;
+            for k in 0..batch {
+                self.tx_slot_busy[base_slot + k] = true;
+            }
+            let wr_id = self.next_batch_wr;
+            self.next_batch_wr = wr_id.wrapping_add(1).max(BATCH_WR_BASE);
+            self.tx_op_slots.push_back((wr_id, base_slot, batch));
+            self.tx_inflight_ops += 1;
             self.peer_credits -= batch;
             self.tx_head = (base_slot + batch) % RING_SLOTS;
-
-            for k in 0..batch {
-                let slot = base_slot + k;
-                let off = slot * SLOT_SIZE;
-                self.wait_tx_slot_free(slot)?;
-                self.tx_mr
-                    .write_bytes(off, &data[k * SLOT_SIZE..(k + 1) * SLOT_SIZE])?;
-                self.tx_slot_busy[slot] = true;
-                self.tx_inflight_ops += 1;
-                if k + 1 < batch {
-                    self.qp.post_rdma_write(
-                        slot as u64,
-                        &self.tx_mr,
-                        off..off + SLOT_SIZE,
-                        self.peer_rkey,
-                        off as u64,
-                    )?;
-                } else {
-                    let imm = encode_imm(batch_bytes as u32, batch as u16, self.take_credits());
-                    self.qp.post_rdma_write_imm(
-                        slot as u64,
-                        &self.tx_mr,
-                        off..off + SLOT_SIZE,
-                        self.peer_rkey,
-                        off as u64,
-                        imm,
-                    )?;
+            let imm = encode_imm(batch_bytes as u32, batch as u16, self.take_credits());
+            if let Err(err) = self.qp.post_rdma_write_imm(
+                wr_id,
+                &self.tx_mr,
+                base_off..base_off + batch_bytes,
+                self.peer_rkey,
+                base_off as u64,
+                imm,
+            ) {
+                self.tx_op_slots.pop_back();
+                self.tx_inflight_ops -= 1;
+                for k in 0..batch {
+                    self.tx_slot_busy[base_slot + k] = false;
                 }
+                self.peer_credits += batch;
+                self.tx_head = base_slot;
+                return Err(err);
             }
             data = &data[batch_bytes..];
             self.drain_nonblocking()?;
@@ -511,6 +489,9 @@ impl Stream {
                     self.send_credit_return()?;
                 }
             }
+        }
+        if self.posted_recvs < PREPOST_RECVS {
+            self.replenish_recvs(PREPOST_RECVS)?;
         }
         if self.tx_inflight_ops > 0 {
             self.drain_tx_nonblocking()?;
@@ -605,7 +586,6 @@ impl Usb4RpcConnection {
         let peer_rkey = exchange_ring_params(&qp, &tx, &rx, &tx_mr, &rx_mr, &imm_mr)?;
         Ok(Self(Arc::new(Connection {
             stream: Mutex::new(Stream {
-                pd,
                 qp,
                 tx,
                 rx,
@@ -617,9 +597,12 @@ impl Usb4RpcConnection {
                 idle_spin: idle_spin_from_env(),
                 tx_head: 0,
                 tx_slot_busy: [false; RING_SLOTS],
+                tx_op_slots: VecDeque::with_capacity(MAX_INFLIGHT_OPS),
+                next_batch_wr: BATCH_WR_BASE,
                 tx_inflight_ops: 0,
                 peer_credits: RING_SLOTS,
                 staged: 0,
+                posted_recvs: PREPOST_RECVS,
                 rx_expected_slot: 0,
                 rx_ready: VecDeque::with_capacity(RING_SLOTS),
                 rx_unread_slots: 0,
@@ -1007,9 +990,10 @@ mod tests {
             3
         );
         assert_eq!(
-            compute_batch_slots(32 * SLOT_SIZE, 0, 5, DEFAULT_BULK_BATCH),
-            5
+            compute_batch_slots(32 * SLOT_SIZE, 0, 2, DEFAULT_BULK_BATCH),
+            2
         );
+        assert_eq!(compute_batch_slots(32 * SLOT_SIZE, 0, 5, 8), 5);
         assert_eq!(
             compute_batch_slots(3 * SLOT_SIZE + 512, 0, RING_SLOTS, DEFAULT_BULK_BATCH),
             3
