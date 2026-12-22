@@ -56,17 +56,19 @@ impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
         while bytes.len() >= 8 {
-            let w = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let w = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
             self.add_word(w);
             bytes = &bytes[8..];
         }
         if bytes.len() >= 4 {
-            let w = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
             self.add_word(w);
             bytes = &bytes[4..];
         }
         if bytes.len() >= 2 {
-            let w = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u64;
+            let w = u16::from_le_bytes([bytes[0], bytes[1]]) as u64;
             self.add_word(w);
             bytes = &bytes[2..];
         }

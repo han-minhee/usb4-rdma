@@ -7,9 +7,7 @@ use crate::{
 use std::time::Instant;
 use usb4_stream_hal::{Event, memory::TxBufferRef};
 
-#[allow(unused_imports)]
 use super::route_table::*;
-#[allow(unused_imports)]
 use super::*;
 
 impl Fabric {

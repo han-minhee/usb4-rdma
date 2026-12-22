@@ -18,11 +18,6 @@ use usb4_proto::{
     protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
 
-#[allow(unused_imports)]
-use super::discovery::*;
-#[allow(unused_imports)]
-use super::endpoint::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// Active RDMA Verbs reliable-connected transport implementing [`StreamTransport`].

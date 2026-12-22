@@ -3,7 +3,6 @@ use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian as le,
 };
 
-#[allow(unused_imports)]
 use super::*;
 
 #[repr(C)]

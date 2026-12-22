@@ -4,7 +4,6 @@ use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 mod wire;
-#[allow(unused_imports)]
 use wire::*;
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,13 @@
 use std::path::PathBuf;
 
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Parse a positive byte count accepting plain integers and binary suffixes (`K`, `M`, `G`).
-pub(crate) fn parse_byte_size(raw: &str) -> Result<u64, String> {
+pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("size must be a positive integer or size like 64K, 4M, 2G".into());
@@ -36,12 +42,22 @@ pub(crate) fn parse_byte_size(raw: &str) -> Result<u64, String> {
     Ok(value)
 }
 
-pub(crate) fn parse_byte_size_usize(raw: &str) -> Result<usize, String> {
+pub fn parse_byte_size_usize(raw: &str) -> Result<usize, String> {
     let value = parse_byte_size(raw)?;
     usize::try_from(value).map_err(|_| format!("byte size `{raw}` overflows platform usize"))
 }
 
-pub(crate) fn resolve_socket(arg: Option<PathBuf>) -> PathBuf {
+pub fn resolve_socket(arg: Option<PathBuf>) -> PathBuf {
     arg.filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| non_empty_env_path("USB4_RDMA_SOCKET"))
         .unwrap_or_else(usb4_rdma_core::default_socket_path)
+}
+
+pub fn resolve_optional_socket(arg: Option<PathBuf>) -> Option<PathBuf> {
+    arg.filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| non_empty_env_path("USB4_RDMA_SOCKET"))
+        .or_else(|| {
+            let default = usb4_rdma_core::default_socket_path();
+            default.exists().then_some(default)
+        })
 }

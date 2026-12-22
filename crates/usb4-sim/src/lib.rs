@@ -64,17 +64,23 @@ impl Cable {
         (cable, ends)
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn advance(&self, ticks: u64) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.lock();
         state.now = state.now.saturating_add(ticks);
     }
 
     pub fn pause(&self, paused: bool) {
-        self.0.lock().unwrap().paused = paused;
+        self.lock().paused = paused;
     }
 
     pub fn unplug(&self, mode: Unplug) {
-        self.0.lock().unwrap().fault = Some(mode);
+        self.lock().fault = Some(mode);
     }
 }
 
@@ -113,7 +119,7 @@ impl State {
 
 impl Read for Endpoint {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let mut state = self.cable.0.lock().unwrap();
+        let mut state = self.cable.lock();
         state.check(false)?;
         if bytes.is_empty() || matches!(state.fault, Some(Unplug::BrokenPipe)) {
             return Ok(0);
@@ -153,7 +159,7 @@ impl Read for Endpoint {
 
 impl Write for Endpoint {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut state = self.cable.0.lock().unwrap();
+        let mut state = self.cable.lock();
         state.check(true)?;
         if bytes.is_empty() {
             return Ok(0);
@@ -182,6 +188,6 @@ impl Write for Endpoint {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.cable.0.lock().unwrap().check(true)
+        self.cable.lock().check(true)
     }
 }

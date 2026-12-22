@@ -9,9 +9,6 @@ use crate::{
 };
 use std::{collections::VecDeque, time::Instant};
 
-#[allow(unused_imports)]
-use super::state::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) fn mr_reg_reply(res: Result<(u64, u64)>) -> ControlReply {

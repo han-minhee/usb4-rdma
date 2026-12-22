@@ -9,13 +9,6 @@ use std::{
     time::Duration,
 };
 
-#[allow(unused_imports)]
-use super::client::*;
-#[allow(unused_imports)]
-use super::server::*;
-#[allow(unused_imports)]
-use super::*;
-
 pub(crate) fn wait_fd_poll(fd: RawFd, timeout: Duration) -> Result<bool> {
     let mut pfd = [libc::pollfd {
         fd,

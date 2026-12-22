@@ -4,9 +4,6 @@ use std::{
 };
 use usb4_rdma_core::AccessFlags;
 
-#[allow(unused_imports)]
-use super::ffi::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) fn properties(s: &State) -> ncclNetProperties_v12_t {

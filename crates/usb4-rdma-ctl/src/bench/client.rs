@@ -13,11 +13,7 @@ use std::{
 };
 use usb4_rdma_core::{AccessFlags, EndpointHandle, OwnedMr, WcOpcode, WcStatus};
 
-#[allow(unused_imports)]
 use super::helpers::*;
-#[allow(unused_imports)]
-use super::server::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) struct ClientOpts<'a> {
@@ -422,7 +418,6 @@ impl ClientSession<'_> {
                         size,
                         iters,
                         peer_rkey: mr_rkey,
-                        report_transfer_completion: true,
                         inflight: depth,
                     })?;
                     let start = rdma_counters(self.rdma()?)?;

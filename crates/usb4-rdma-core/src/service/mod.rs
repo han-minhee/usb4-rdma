@@ -14,10 +14,8 @@ use std::{
 
 mod state;
 mod two_sided;
-#[allow(unused_imports)]
 use state::*;
 mod ops;
-#[allow(unused_imports)]
 use ops::*;
 
 pub struct Service {

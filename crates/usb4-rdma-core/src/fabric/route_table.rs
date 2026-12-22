@@ -6,7 +6,6 @@ use crate::{
 use std::{collections::VecDeque, time::Instant};
 use usb4_stream_hal::StreamTransport;
 
-#[allow(unused_imports)]
 use super::*;
 
 impl std::fmt::Display for LinkFailureCause {

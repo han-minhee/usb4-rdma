@@ -1,12 +1,12 @@
 mod bench;
-mod common;
 mod raw;
 
-pub(crate) use common::{parse_byte_size, parse_byte_size_usize, resolve_socket};
+pub(crate) use usb4_rdma_ctl::common::{
+    parse_byte_size, parse_byte_size_usize, resolve_optional_socket, resolve_socket,
+};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -21,21 +21,6 @@ use usb4_stream_hal::{configfs, power};
 struct Cli {
     #[command(subcommand)]
     command: Command,
-}
-
-fn non_empty_env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v: &OsString| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-pub(crate) fn resolve_optional_socket(arg: Option<PathBuf>) -> Option<PathBuf> {
-    arg.filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| non_empty_env_path("USB4_RDMA_SOCKET"))
-        .or_else(|| {
-            let default = usb4_rdma_core::default_socket_path();
-            default.exists().then_some(default)
-        })
 }
 
 #[derive(Subcommand)]

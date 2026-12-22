@@ -7,9 +7,7 @@ use std::{
 use usb4_gpu_staging::cache::RegistrationCache;
 use usb4_rdma_core::{AccessFlags, Error, pool::Pool};
 
-#[allow(unused_imports)]
 use super::ops::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub unsafe extern "C" fn init(
