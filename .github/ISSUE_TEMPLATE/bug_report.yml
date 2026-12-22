@@ -1,0 +1,18 @@
+name: Bug report
+description: Report a bug in usb4-rdma, daemon, CLI, or adapters
+title: "[Bug] "
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, kernel version, Rust version, backend (auto/usb4/uring/usb4-busy-poll/usb4-ip/rdma/emulated), and version or commit.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Commands and observed behavior
+      description: Include redacted logs and `usb4-rdma-ctl doctor` output if relevant.
+    validations:
+      required: true
