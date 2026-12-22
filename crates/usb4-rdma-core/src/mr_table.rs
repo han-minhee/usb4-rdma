@@ -282,6 +282,24 @@ impl MrTable {
         mr.region.read_range(off, out)
     }
 
+    pub fn tx_buffer_local(
+        &self,
+        client: usize,
+        mr_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<usb4_stream_hal::memory::TxBufferRef>> {
+        let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
+        if mr.pending_dereg
+            || (!mr.access.contains(AccessFlags::LOCAL_READ)
+                && !mr.access.contains(AccessFlags::LOCAL_WRITE))
+        {
+            return Err(Error::AccessViolation);
+        }
+        let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
+        mr.region.tx_buffer_ref(off, len)
+    }
+
     pub fn begin_local_transfer(
         &mut self,
         client: usize,
@@ -397,6 +415,18 @@ impl MrTable {
         let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
         mr.region.read_range(off, out)
+    }
+
+    pub fn tx_buffer_for_responder(
+        &self,
+        client: usize,
+        mr_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<usb4_stream_hal::memory::TxBufferRef>> {
+        let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
+        let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
+        mr.region.tx_buffer_ref(off, len)
     }
 
     /// Decrements `active_ops`; returns `Some(mr_id)` if a deferred deregistration just completed.

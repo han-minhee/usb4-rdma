@@ -103,7 +103,7 @@ impl ServiceState {
                 }
                 resp.sent_zero
             } else {
-                for _ in 0..64 {
+                for _ in 0..32 {
                     if resp.sent >= resp.total {
                         break;
                     }
@@ -121,7 +121,16 @@ impl ServiceState {
                     let mut fill = |out: &mut [u8]| {
                         mrs.read_for_responder(resp.target_client, resp.mr_id, read_off, out)
                     };
-                    if !fabric.try_send_direct_at(h, n, now, &mut fill)? {
+                    let sent = match mrs.tx_buffer_for_responder(
+                        resp.target_client,
+                        resp.mr_id,
+                        read_off,
+                        n,
+                    )? {
+                        Some(buf) => fabric.try_send_zero_copy_at(h, buf, now, &mut fill)?,
+                        None => fabric.try_send_direct_at(h, n, now, &mut fill)?,
+                    };
+                    if !sent {
                         break;
                     }
                     resp.sent += n;
@@ -206,6 +215,13 @@ impl ServiceState {
             if j.d.op == OP_RECV && matches!(j.phase, 1 | 3) {
                 self.recv_index
                     .remove(&(j.d.peer, j.d.connection, j.d.request));
+            } else if j.d.op == OP_SEND && j.phase == 3 {
+                self.send_index.remove(&(
+                    j.d.peer,
+                    j.d.connection,
+                    j.d.request,
+                    j.d.offset + j.cursor as u64,
+                ));
             } else if j.d.op == OP_RDMA_READ && j.phase == 1 {
                 self.read_index
                     .remove(&(j.d.peer, j.d.connection, j.d.request));
@@ -580,11 +596,46 @@ impl ServiceState {
                 if !self.connections.contains_key(&(h.source, h.connection)) {
                     return Ok(());
                 }
+                let key = (h.source, h.connection, h.request, h.offset);
+                if let Some((ci, si)) = self.send_index.remove(&key)
+                    && let Some(mut j) = self.clients[ci].as_ref().and_then(|c| c.jobs[si])
+                    && j.d.op == OP_SEND
+                    && j.phase == 3
+                    && j.d.peer == h.source
+                    && j.d.connection == h.connection
+                    && j.d.request == h.request
+                    && j.d.offset + j.cursor as u64 == h.offset
+                {
+                    let registered = j.d.local_mr_id != 0
+                        && j.d.offset == 0
+                        && j.d.flags & FLAG_IPC_SEND_REGISTERED != 0;
+                    let send_len = if registered {
+                        usize::try_from(j.d.total).map_err(|_| Error::Exhausted)?
+                    } else {
+                        j.d.length as usize
+                    };
+                    if h.aux != j.limit as u64 {
+                        return Err(Error::Protocol("ACK size"));
+                    }
+                    j.cursor += j.limit;
+                    if j.cursor == send_len {
+                        let mut reply = j.d;
+                        if registered {
+                            reply.offset = j.d.total;
+                            reply.length = 0;
+                        }
+                        self.complete(ci, si, reply, STATUS_OK)?;
+                        return Ok(());
+                    }
+                    j.phase = 1;
+                    j.started = now;
+                    self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
+                    return Ok(());
+                }
                 if self.acks.len() >= LIMIT {
                     return Err(Error::Exhausted);
                 }
-                self.acks
-                    .insert((h.source, h.connection, h.request, h.offset), h);
+                self.acks.insert(key, h);
             }
             Kind::Data => {
                 if !self.connections.contains_key(&(h.source, h.connection)) {
@@ -1090,8 +1141,9 @@ impl ServiceState {
                         j.mr_pinned = true;
                         self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
                     }
-                    // Stream up to 64 chunks per tick directly to the remote MR (1 RTT, no RTS/Grant).
-                    for _ in 0..64 {
+                    // Stream up to 32 chunks per tick directly to the remote MR (1 RTT, no RTS/Grant)
+                    // so 4 links can fill 8 chunks each while priority-0 latency ops run first.
+                    for _ in 0..32 {
                         let n = if window == 0 {
                             0
                         } else {
@@ -1117,7 +1169,14 @@ impl ServiceState {
                             let mrs = &self.mrs;
                             let mut fill =
                                 |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
-                            match fabric.try_send_direct_at(h, n, now, &mut fill) {
+                            let res = match mrs.tx_buffer_local(ci, d.local_mr_id, read_off, n) {
+                                Ok(Some(buf)) => {
+                                    fabric.try_send_zero_copy_at(h, buf, now, &mut fill)
+                                }
+                                Ok(None) => fabric.try_send_direct_at(h, n, now, &mut fill),
+                                Err(e) => Err(e),
+                            };
+                            match res {
                                 Ok(b) => b,
                                 Err(
                                     Error::AccessViolation
@@ -1209,7 +1268,9 @@ impl ServiceState {
                     req.remote_offset = d.remote_offset;
                     req.total = d.length as u64;
                     req.aux = d.length as u64;
-                    Self::push(&mut self.outgoing, req)?;
+                    if !fabric.try_send_direct_at(req, 0, now, &mut |_| Ok(()))? {
+                        Self::push(&mut self.outgoing, req)?;
+                    }
                     j.phase = 1;
                     j.started = now;
                     self.read_index
@@ -1292,6 +1353,8 @@ impl ServiceState {
             .retain(|&(p, c, _), _| p != peer || c != connection);
         self.recv_index
             .retain(|&(p, c, _), _| p != peer || c != connection);
+        self.send_index
+            .retain(|&(p, c, _, _), _| p != peer || c != connection);
         self.read_index
             .retain(|&(p, c, _), _| p != peer || c != connection);
         self.write_index
@@ -1343,6 +1406,7 @@ impl ServiceState {
         self.pipe_sends.retain(|&(c, _), _| c != ci);
         self.pipe_recvs.retain(|&(c, _), _| c != ci);
         self.recv_index.retain(|_, &mut (c, _)| c != ci);
+        self.send_index.retain(|_, &mut (c, _)| c != ci);
         self.read_index.retain(|_, &mut (c, _)| c != ci);
         self.write_index.retain(|_, &mut (c, _)| c != ci);
         self.mrs.drop_client(ci);

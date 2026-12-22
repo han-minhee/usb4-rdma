@@ -5,7 +5,9 @@ use std::{
     fs::File,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     ptr::NonNull,
+    sync::Arc,
 };
+use usb4_stream_hal::memory::TxBufferRef;
 
 const DMA_BUF_SYNC_READ: u64 = 1 << 0;
 const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
@@ -44,14 +46,33 @@ fn ioctl_dmabuf_sync(fd: RawFd, flags: u64) -> std::io::Result<()> {
     }
 }
 
-/// Page-aligned shared memory mapping suitable for daemon-served one-sided RDMA.
-pub struct SharedRegion {
+struct SharedMapping {
     ptr: NonNull<u8>,
     mapped_len: usize,
+    fd: OwnedFd,
+}
+
+// SAFETY: `SharedMapping` holds only the mmap lifetime and FD without safe byte access methods;
+// callers synchronize concurrent reads/writes according to the RDMA memory ordering contract.
+unsafe impl Send for SharedMapping {}
+// SAFETY: `SharedMapping` only retains the mapping until all `Arc` leases drop, then unmaps once.
+unsafe impl Sync for SharedMapping {}
+
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.mapped_len` came from a single successful `mmap`.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.mapped_len);
+        }
+    }
+}
+
+/// Page-aligned shared memory mapping suitable for daemon-served one-sided RDMA.
+pub struct SharedRegion {
+    mapping: Arc<SharedMapping>,
     len: usize,
     writable: bool,
     dmabuf_sync: bool,
-    fd: OwnedFd,
 }
 
 // SAFETY: SharedRegion owns its mmap range and FD; callers synchronize concurrent
@@ -170,12 +191,14 @@ impl SharedRegion {
         }
         let ptr = NonNull::new(p.cast::<u8>()).ok_or(Error::Exhausted)?;
         Ok(Self {
-            ptr,
-            mapped_len,
+            mapping: Arc::new(SharedMapping {
+                ptr,
+                mapped_len,
+                fd,
+            }),
             len,
             writable,
             dmabuf_sync,
-            fd,
         })
     }
 
@@ -192,7 +215,7 @@ impl SharedRegion {
     }
 
     pub fn mapped_len(&self) -> usize {
-        self.mapped_len
+        self.mapping.mapped_len
     }
 
     pub fn writable(&self) -> bool {
@@ -200,21 +223,45 @@ impl SharedRegion {
     }
 
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
-        self.fd.as_raw_fd()
+        self.mapping.fd.as_raw_fd()
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.mapping.ptr.as_ptr()
     }
 
     pub fn as_mut_ptr(&self) -> Option<*mut u8> {
-        self.writable.then_some(self.ptr.as_ptr())
+        self.writable.then_some(self.mapping.ptr.as_ptr())
+    }
+
+    /// Borrow a subrange for scatter-gather zero-copy TX when backed by non-`dmabuf_sync` storage.
+    pub fn tx_buffer_ref(&self, offset: usize, len: usize) -> Result<Option<TxBufferRef>> {
+        let end = offset.checked_add(len).ok_or(Error::AccessViolation)?;
+        if end > self.len {
+            return Err(Error::AccessViolation);
+        }
+        if self.dmabuf_sync || len == 0 {
+            return Ok(None);
+        }
+        // SAFETY: `offset..end` is verified inside `self.len <= self.mapping.mapped_len`, and
+        // `self.mapping` keeps the mapping live until the transport drops `TxBufferRef`.
+        let buf = unsafe {
+            TxBufferRef::from_raw_parts(
+                self.mapping.clone(),
+                self.mapping.ptr.as_ptr().add(offset),
+                len,
+            )
+        };
+        Ok(Some(buf))
     }
 
     /// Start explicit `DMA_BUF_IOCTL_SYNC` read bracketing when backed by a synced dma-buf.
     pub fn sync_read_start(&self) -> Result<()> {
         if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)?;
+            ioctl_dmabuf_sync(
+                self.mapping.fd.as_raw_fd(),
+                DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            )?;
         }
         Ok(())
     }
@@ -222,7 +269,10 @@ impl SharedRegion {
     /// End explicit `DMA_BUF_IOCTL_SYNC` read bracketing when backed by a synced dma-buf.
     pub fn sync_read_end(&self) -> Result<()> {
         if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)?;
+            ioctl_dmabuf_sync(
+                self.mapping.fd.as_raw_fd(),
+                DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+            )?;
         }
         Ok(())
     }
@@ -230,7 +280,10 @@ impl SharedRegion {
     /// Start explicit `DMA_BUF_IOCTL_SYNC` write bracketing when backed by a synced dma-buf.
     pub fn sync_write_start(&self) -> Result<()> {
         if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)?;
+            ioctl_dmabuf_sync(
+                self.mapping.fd.as_raw_fd(),
+                DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
+            )?;
         }
         Ok(())
     }
@@ -238,7 +291,10 @@ impl SharedRegion {
     /// End explicit `DMA_BUF_IOCTL_SYNC` write bracketing when backed by a synced dma-buf.
     pub fn sync_write_end(&self) -> Result<()> {
         if self.dmabuf_sync {
-            ioctl_dmabuf_sync(self.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)?;
+            ioctl_dmabuf_sync(
+                self.mapping.fd.as_raw_fd(),
+                DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE,
+            )?;
         }
         Ok(())
     }
@@ -258,7 +314,11 @@ impl SharedRegion {
         // SAFETY: `offset..end` is verified within `self.len <= self.mapped_len`;
         // `ptr::copy` is safe even if a caller passes a slice derived from `as_mut_ptr`.
         unsafe {
-            std::ptr::copy(self.ptr.as_ptr().add(offset), out.as_mut_ptr(), out.len());
+            std::ptr::copy(
+                self.mapping.ptr.as_ptr().add(offset),
+                out.as_mut_ptr(),
+                out.len(),
+            );
         }
         self.sync_read_end()?;
         Ok(())
@@ -282,19 +342,14 @@ impl SharedRegion {
         // SAFETY: `self.writable` guarantees `PROT_WRITE`, `offset..end` is within
         // `self.len <= self.mapped_len`; `ptr::copy` tolerates overlap safely.
         unsafe {
-            std::ptr::copy(data.as_ptr(), self.ptr.as_ptr().add(offset), data.len());
+            std::ptr::copy(
+                data.as_ptr(),
+                self.mapping.ptr.as_ptr().add(offset),
+                data.len(),
+            );
         }
         self.sync_write_end()?;
         Ok(())
-    }
-}
-
-impl Drop for SharedRegion {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.mapped_len` came from a single successful `mmap`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.mapped_len);
-        }
     }
 }
 

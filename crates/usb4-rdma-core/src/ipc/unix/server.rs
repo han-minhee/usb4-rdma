@@ -42,7 +42,7 @@ pub struct ServerClient {
 impl ServerClient {
     pub(super) fn wake_client_if_waiting(&self) {
         fence(Ordering::SeqCst);
-        if self.map.client_waiting().load(Ordering::SeqCst) != 0 {
+        if self.map.client_waiting().load(Ordering::Relaxed) != 0 {
             usb4_stream_hal::os::wake_fd(self.client_wake_fd.as_raw_fd());
         }
     }

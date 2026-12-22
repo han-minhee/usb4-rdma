@@ -167,7 +167,7 @@ struct Peer {
     last_offer: u64,
     pending_eager_acks: usize,
     control: VecDeque<Header>,
-    rma_reply: Option<PendingRmaReply>,
+    rma_reply: VecDeque<PendingRmaReply>,
     reply_bytes: Vec<u8>,
 }
 

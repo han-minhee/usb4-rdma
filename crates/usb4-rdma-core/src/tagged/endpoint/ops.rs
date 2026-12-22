@@ -89,7 +89,7 @@ impl Endpoint {
             last_offer: 0,
             pending_eager_acks: 0,
             control: VecDeque::with_capacity(CREDITS * 2),
-            rma_reply: None,
+            rma_reply: VecDeque::with_capacity(8),
             reply_bytes: Vec::new(),
         });
         Ok((self.peers.len() - 1) as u64)
@@ -354,13 +354,23 @@ impl Endpoint {
                     active = true;
                 }
             }
-            if let Some((header, body)) = session.link.incoming() {
+            for _ in 0..16 {
+                let Some((header, body)) = session.link.incoming() else {
+                    break;
+                };
                 if let Some(peer) = session.peer {
                     if session.link.is_rdma_ready() {
                         let max_chunk = session.link.payload_capacity();
                         self.inbound(peer, header, body, max_chunk)?;
                         session.link.consume();
                         active = true;
+                        session.link.progress()?;
+                        let eager_acks = session.link.take_ack_eager();
+                        if eager_acks > 0 {
+                            self.retire_eager(peer, eager_acks)?;
+                        }
+                    } else {
+                        break;
                     }
                 } else if let Some((peer, rkey)) = self.verify_hello(&session, header, body)? {
                     session.peer = Some(peer);
@@ -368,6 +378,9 @@ impl Endpoint {
                     self.peers[peer].connected = true;
                     session.link.consume();
                     active = true;
+                    break;
+                } else {
+                    break;
                 }
             }
             if session.peer.is_none() && session.started.elapsed() > CONNECT_TIMEOUT {
@@ -681,7 +694,7 @@ impl Endpoint {
             link.stage(header, &[])?;
             return Ok(true);
         }
-        if let Some(mut reply) = self.peers[peer].rma_reply {
+        if let Some(mut reply) = self.peers[peer].rma_reply.front().copied() {
             if reply.status == 0
                 && reply.len != 0
                 && self
@@ -691,7 +704,7 @@ impl Endpoint {
             {
                 reply.status = ACCESS;
                 reply.len = 0;
-                self.peers[peer].rma_reply = Some(reply);
+                self.peers[peer].rma_reply[0] = reply;
             }
             let mut header = reply.header();
             let can_send = if header.body <= EAGER_LIMIT {
@@ -700,7 +713,7 @@ impl Endpoint {
                 link.can_send_bulk()
             };
             if can_send {
-                self.peers[peer].rma_reply = None;
+                self.peers[peer].rma_reply.pop_front();
                 self.attach_eager_ack(peer, &mut header);
                 let memory = &self.memory;
                 link.stage_with(header, None, |dst| reply.write_body(memory, dst))?;
@@ -940,10 +953,11 @@ impl Endpoint {
             }
             Kind::RmaRead | Kind::RmaWrite => {
                 let peer = &mut self.peers[peer];
-                if peer.rma_reply.is_some() {
+                if peer.rma_reply.len() >= 8 {
                     return Err(invalid());
                 }
-                peer.rma_reply = Some(rma::parse_target(&mut self.memory, h, body, max_chunk)?);
+                peer.rma_reply
+                    .push_back(rma::parse_target(&mut self.memory, h, body, max_chunk)?);
             }
             Kind::RmaResult => {
                 let index = self

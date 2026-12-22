@@ -51,7 +51,13 @@ impl ServiceState {
                 if d.listener != 0 && d.listener != expected_seq {
                     return Ok(false);
                 }
+                let has_queued_rts = self.outgoing.iter().any(|o| {
+                    o.kind == Kind::Rts && o.destination == d.peer && o.connection == d.connection
+                });
                 if send_len <= EAGER_INLINE_MAX {
+                    if has_queued_rts {
+                        return Ok(false);
+                    }
                     let mut h = self.header(Kind::Rts, d);
                     h.flags |= FLAG_EAGER;
                     h.remote_offset = d.listener;
@@ -96,6 +102,8 @@ impl ServiceState {
                     j.limit = send_len;
                     j.cursor = 0;
                     j.started = now;
+                    self.send_index
+                        .insert((d.peer, d.connection, d.request, d.offset), (ci, si));
                     self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
                     return Ok(true);
                 }
@@ -132,7 +140,9 @@ impl ServiceState {
                 } else {
                     WINDOW as u64
                 };
-                Self::push(&mut self.outgoing, h)?;
+                if has_queued_rts || !fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
+                    Self::push(&mut self.outgoing, h)?;
+                }
             }
             j.phase = 1;
             progressed = true;
@@ -154,7 +164,7 @@ impl ServiceState {
             }
         }
         if j.phase == 2 {
-            for _ in 0..64 {
+            for _ in 0..16 {
                 let n = (j.limit - j.progress).min(CHUNK);
                 let mut h = self.header(Kind::Data, d);
                 h.offset += (j.cursor + j.progress) as u64;
@@ -163,7 +173,12 @@ impl ServiceState {
                     let mrs = &self.mrs;
                     let mut fill =
                         |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
-                    match fabric.try_send_direct_at(h, n, now, &mut fill) {
+                    let res = match mrs.tx_buffer_local(ci, d.local_mr_id, read_off, n) {
+                        Ok(Some(buf)) => fabric.try_send_zero_copy_at(h, buf, now, &mut fill),
+                        Ok(None) => fabric.try_send_direct_at(h, n, now, &mut fill),
+                        Err(e) => Err(e),
+                    };
+                    match res {
                         Ok(b) => b,
                         Err(Error::AccessViolation | Error::UnsupportedAccess | Error::Stale) => {
                             self.complete(ci, si, d, STATUS_LOCAL_LEN_ERR)?;
@@ -185,6 +200,10 @@ impl ServiceState {
                 progressed = true;
                 if j.progress == j.limit {
                     j.phase = 3;
+                    self.send_index.insert(
+                        (d.peer, d.connection, d.request, d.offset + j.cursor as u64),
+                        (ci, si),
+                    );
                     break;
                 }
                 if j.limit == 0 {
@@ -281,7 +300,7 @@ impl ServiceState {
         let header_base = self.header(Kind::Data, d);
         let ps = self.pipe_sends.get_mut(&(ci, si)).unwrap();
         let mrs = &self.mrs;
-        for _ in 0..64 {
+        for _ in 0..16 {
             let next_chunk = ps
                 .windows
                 .iter()
@@ -296,7 +315,11 @@ impl ServiceState {
             h.offset = data_off as u64;
             let read_off = d.local_offset + data_off as u64;
             let mut fill = |out: &mut [u8]| mrs.read_local(ci, d.local_mr_id, read_off, out);
-            if !fabric.try_send_direct_at(h, n, now, &mut fill)? {
+            let sent = match mrs.tx_buffer_local(ci, d.local_mr_id, read_off, n)? {
+                Some(buf) => fabric.try_send_zero_copy_at(h, buf, now, &mut fill)?,
+                None => fabric.try_send_direct_at(h, n, now, &mut fill)?,
+            };
+            if !sent {
                 break;
             }
             ps.windows[w_idx].sent += n;

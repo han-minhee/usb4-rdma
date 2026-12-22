@@ -56,6 +56,7 @@ impl Service {
                 rdma_write_acks: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 rdma_errors: FastMap::with_capacity_and_hasher(64, Default::default()),
                 recv_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
+                send_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 read_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 write_index: FastMap::with_capacity_and_hasher(LIMIT, Default::default()),
                 inbound_writes: FastMap::with_capacity_and_hasher(
@@ -134,6 +135,7 @@ impl Service {
         let mut last_expire = last_ctrl_poll;
         let mut last_now = last_expire;
         let mut idle_spins: u32 = 0;
+        let mut active_ticks: u32 = 0;
         let mut spinning = true;
 
         loop {
@@ -193,7 +195,7 @@ impl Service {
                 }
             }
 
-            let now = if check_accept || ctrl_mask != 0 || (idle_spins & 15) == 0 {
+            let now = if check_accept || ctrl_mask != 0 || ((idle_spins | active_ticks) & 15) == 0 {
                 let t = Instant::now();
                 last_now = t;
                 t
@@ -209,6 +211,7 @@ impl Service {
             match self.tick(now, check_accept, ctrl_mask, expire_inbound) {
                 Ok(true) => {
                     idle_spins = 0;
+                    active_ticks = active_ticks.wrapping_add(1);
                     spinning = true;
                     active = now;
                 }
@@ -218,11 +221,13 @@ impl Service {
                             || now.saturating_duration_since(active) < budget) =>
                 {
                     idle_spins = idle_spins.wrapping_add(1);
+                    active_ticks = 0;
                     std::hint::spin_loop();
                 }
                 Ok(false) => {
                     spinning = false;
                     idle_spins = 0;
+                    active_ticks = 0;
                     pollfds.clear();
                     pollfds.push(libc::pollfd {
                         fd: self.state.server.raw_fd(),
@@ -371,8 +376,11 @@ impl Service {
             self.fabric.flush_tx()?;
             progress = true;
         }
-        if !self.state.read_responders.is_empty() {
-            progress |= self.state.advance_read_responders(&mut self.fabric, now)?;
+        if !self.state.read_responders.is_empty()
+            && self.state.advance_read_responders(&mut self.fabric, now)?
+        {
+            self.fabric.flush_tx()?;
+            progress = true;
         }
         let mut oob_failed = false;
         if self.fabric.ready()
@@ -663,8 +671,11 @@ impl Service {
                 .retain(|_, w| now.saturating_duration_since(w.started) <= timeout);
         }
 
-        if !self.state.read_responders.is_empty() {
-            progress |= self.state.advance_read_responders(&mut self.fabric, now)?;
+        if !self.state.read_responders.is_empty()
+            && self.state.advance_read_responders(&mut self.fabric, now)?
+        {
+            self.fabric.flush_tx()?;
+            progress = true;
         }
 
         let mut i = 0;
