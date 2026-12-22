@@ -1,0 +1,18 @@
+name: Hardware qualification report
+description: Report physical USB4/Thunderbolt link or collective test results
+title: "[Qualification] "
+body:
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and OS topology
+      description: Host families, cable/link speed, kernel/driver versions, and transport backend.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Commands and measurements
+      description: Share redacted `usb4-rdma-ctl doctor` and `bench` results.
+    validations:
+      required: true

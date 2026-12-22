@@ -21,7 +21,7 @@
 
 - Marked `usb4_stream_hal::TransportKind` as `#[non_exhaustive]` to match `0.1.1` public enum hardening.
 - Wire protocol and daemon IPC versions remain `v2`, and `--backend auto` is now the default for `usb4-rdmad` (`--backend rdma` rejects unsupported peers without silent downgrade).
-- Cross-OS `USB4-IP` (`gpu02 ↔ mac01`, `mac01 ↔ gpu01`) and Linux GPU-to-GPU (`gpu02 ↔ gpu01`) `auto` negotiation and `verify`/`bench` suites passed live; macOS `IBV_TRANSPORT_THUNDERBOLT` (`rdma_ctl enable`) and physical Linux ↔ macOS cable `USB4-IP` qualification remain experimental pending hardware attachment ([roadmap](docs/ROADMAP.md)).
+- Cross-OS `USB4-IP` (Linux ↔ macOS) and Linux GPU-to-GPU (Linux ↔ Linux) `auto` negotiation and `verify`/`bench` suites passed live; macOS `IBV_TRANSPORT_THUNDERBOLT` (`rdma_ctl enable`) and physical Linux ↔ macOS cable `USB4-IP` qualification remain experimental pending hardware attachment ([roadmap](docs/ROADMAP.md)).
 
 ## [0.1.1] - 2026-12-11
 
