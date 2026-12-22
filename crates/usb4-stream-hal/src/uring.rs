@@ -1,6 +1,6 @@
-//! Registered-buffer `io_uring` adapter. Kernel stream copies still occur on USB4STREAM.
+//! Registered-buffer `io_uring` adapter with ping-pong TX/RX halves and linked poll->read.
 use crate::{Event, FastPoll, LinkCapabilities, StreamTransport};
-use io_uring::{IoUring, opcode, types};
+use io_uring::{IoUring, opcode, squeue, types};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -16,7 +16,9 @@ use usb4_proto::{
     protocol::{FrameHeader, MAX_FRAME, Packet, PacketPool},
 };
 
-const TX_CAP: usize = 16;
+const TX_HALF_CAP: usize = 8;
+const TX_TOTAL_CAP: usize = TX_HALF_CAP * 2;
+const RX_HALF_CAP: usize = 4;
 
 // The pointer is stable and the allocation is never borrowed as a whole while the
 // kernel owns a range. Only the ring owner accesses the data; extra Arcs are leases.
@@ -68,16 +70,21 @@ pub struct UringLink {
     rings_enabled: bool,
     file: File,
     registered_fd: bool,
-    tx: Option<Arc<RegisteredBuffer>>,
-    rx: Option<Arc<RegisteredBuffer>>,
+    // Ping-pong registered buffers: indices 0, 1 for TX; 2, 3 for RX (1.575 MiB total per link).
+    tx: [Option<Arc<RegisteredBuffer>>; 2],
+    rx: [Option<Arc<RegisteredBuffer>>; 2],
     caps: LinkCapabilities,
-    tx_len: usize,
-    tx_pos: usize,
+    tx_fill: usize,
+    tx_flight: Option<usize>,
+    tx_len: [usize; 2],
+    tx_pos: [usize; 2],
+    rx_cur: usize,
     framer: Framer,
     active: [bool; 4],
     cancel_sent: [bool; 4],
     leases: [Option<Arc<RegisteredBuffer>>; 2],
     wait: [bool; 2],
+    poll_failed: [bool; 2],
     next: u64,
     head_written: usize,
     pending: VecDeque<(u64, usize)>,
@@ -120,30 +127,35 @@ impl UringLink {
             builder.setup_sqpoll(2000);
             (builder.build(64)?, true)
         } else {
-            // Create SINGLE_ISSUER | DEFER_TASKRUN rings disabled so UringLink remains Send
-            // and binds to its reactor thread lazily on first use.
+            // Avoid DEFER_TASKRUN so CQEs wake ring_fd immediately inside ppoll/poll.
             let mut single = IoUring::builder();
-            single
-                .setup_single_issuer()
-                .setup_defer_taskrun()
-                .setup_taskrun_flag()
-                .setup_r_disabled();
+            single.setup_single_issuer().setup_r_disabled();
             match single.build(64) {
                 Ok(ring) => (ring, false),
                 Err(_) => (IoUring::builder().build(64)?, true),
             }
         };
-        let tx = RegisteredBuffer::new(MAX_FRAME * TX_CAP);
-        let rx = RegisteredBuffer::new(MAX_FRAME * 8);
+        let tx0 = RegisteredBuffer::new(MAX_FRAME * TX_HALF_CAP);
+        let tx1 = RegisteredBuffer::new(MAX_FRAME * TX_HALF_CAP);
+        let rx0 = RegisteredBuffer::new(MAX_FRAME * RX_HALF_CAP);
+        let rx1 = RegisteredBuffer::new(MAX_FRAME * RX_HALF_CAP);
         let registered_fd = if rings_enabled {
             let iov = [
                 libc::iovec {
-                    iov_base: tx.pointer.as_ptr().cast(),
-                    iov_len: tx.size,
+                    iov_base: tx0.pointer.as_ptr().cast(),
+                    iov_len: tx0.size,
                 },
                 libc::iovec {
-                    iov_base: rx.pointer.as_ptr().cast(),
-                    iov_len: rx.size,
+                    iov_base: tx1.pointer.as_ptr().cast(),
+                    iov_len: tx1.size,
+                },
+                libc::iovec {
+                    iov_base: rx0.pointer.as_ptr().cast(),
+                    iov_len: rx0.size,
+                },
+                libc::iovec {
+                    iov_base: rx1.pointer.as_ptr().cast(),
+                    iov_len: rx1.size,
                 },
             ];
             // SAFETY: boxed allocations are stable and retained until every I/O is
@@ -161,20 +173,24 @@ impl UringLink {
             rings_enabled,
             file,
             registered_fd,
-            tx: Some(tx),
-            rx: Some(rx),
+            tx: [Some(tx0), Some(tx1)],
+            rx: [Some(rx0), Some(rx1)],
             caps,
-            tx_len: 0,
-            tx_pos: 0,
+            tx_fill: 0,
+            tx_flight: None,
+            tx_len: [0, 0],
+            tx_pos: [0, 0],
+            rx_cur: 0,
             framer: Framer::default(),
             active: [false; 4],
             cancel_sent: [false; 4],
             leases: [None, None],
             wait: [false; 2],
+            poll_failed: [false; 2],
             next: 1,
             head_written: 0,
-            pending: VecDeque::with_capacity(TX_CAP),
-            completed: VecDeque::with_capacity(TX_CAP),
+            pending: VecDeque::with_capacity(TX_TOTAL_CAP),
+            completed: VecDeque::with_capacity(TX_TOTAL_CAP),
             closing: false,
             closed: false,
             closed_emitted: false,
@@ -187,16 +203,26 @@ impl UringLink {
             return Ok(());
         }
         let ring = self.ring.as_ref().ok_or(Error::Disconnected)?;
-        let tx = self.tx.as_ref().ok_or(Error::Disconnected)?;
-        let rx = self.rx.as_ref().ok_or(Error::Disconnected)?;
+        let tx0 = self.tx[0].as_ref().ok_or(Error::Disconnected)?;
+        let tx1 = self.tx[1].as_ref().ok_or(Error::Disconnected)?;
+        let rx0 = self.rx[0].as_ref().ok_or(Error::Disconnected)?;
+        let rx1 = self.rx[1].as_ref().ok_or(Error::Disconnected)?;
         let iov = [
             libc::iovec {
-                iov_base: tx.pointer.as_ptr().cast(),
-                iov_len: tx.size,
+                iov_base: tx0.pointer.as_ptr().cast(),
+                iov_len: tx0.size,
             },
             libc::iovec {
-                iov_base: rx.pointer.as_ptr().cast(),
-                iov_len: rx.size,
+                iov_base: tx1.pointer.as_ptr().cast(),
+                iov_len: tx1.size,
+            },
+            libc::iovec {
+                iov_base: rx0.pointer.as_ptr().cast(),
+                iov_len: rx0.size,
+            },
+            libc::iovec {
+                iov_base: rx1.pointer.as_ptr().cast(),
+                iov_len: rx1.size,
             },
         ];
         // SAFETY: allocations remain live and pinned until unregistered or quarantined in Drop.
@@ -221,118 +247,160 @@ impl UringLink {
     }
 
     fn has_tx_space(&mut self, needed: usize) -> bool {
-        if self.closing || self.closed || self.pending.len() + self.completed.len() >= TX_CAP {
+        if self.closing || self.closed || self.pending.len() + self.completed.len() >= TX_TOTAL_CAP
+        {
             return false;
         }
-        let tx = self.tx.as_ref().unwrap();
-        if self.tx_len + needed <= tx.size {
+        let idx = self.tx_fill;
+        if self.tx_flight == Some(idx) {
+            return false;
+        }
+        let tx = self.tx[idx].as_ref().unwrap();
+        if self.tx_len[idx] + needed <= tx.size {
             return true;
         }
-        if !self.active[1] && self.tx_pos > 0 {
-            // SAFETY: no write SQE is active, and the reactor owns the entire TX allocation.
-            unsafe {
-                tx.mutate(0..tx.size, |bytes| {
-                    bytes.copy_within(self.tx_pos..self.tx_len, 0)
-                })
-            };
-            self.tx_len -= self.tx_pos;
-            self.tx_pos = 0;
+        if self.tx_pos[idx] > 0 {
+            let pos = self.tx_pos[idx];
+            let len = self.tx_len[idx];
+            // SAFETY: tx_flight != Some(idx), so the reactor exclusively owns this TX half.
+            unsafe { tx.mutate(0..tx.size, |bytes| bytes.copy_within(pos..len, 0)) };
+            self.tx_len[idx] -= pos;
+            self.tx_pos[idx] = 0;
         }
-        self.tx_len + needed <= tx.size
+        self.tx_len[idx] + needed <= tx.size
     }
 
-    fn push(&mut self, entry: io_uring::squeue::Entry, index: usize) -> Result<()> {
+    fn push(
+        &mut self,
+        entry: squeue::Entry,
+        index: usize,
+        lease: Option<Arc<RegisteredBuffer>>,
+    ) -> Result<()> {
         let ring = self.ring.as_mut().ok_or(Error::Disconnected)?;
         // SAFETY: entry pointers reference registered, stable buffers. Single owner
-        // serializes the SQ and never reuses an active read/write buffer.
+        // serializes the SQ and never reuses an active read/write buffer half.
         unsafe { ring.submission().push(&entry) }.map_err(|_| Error::Exhausted)?;
         self.active[index] = true;
-        match index {
-            0 => self.leases[0] = self.rx.clone(),
-            1 => self.leases[1] = self.tx.clone(),
-            _ => {}
+        if index < 2 {
+            self.leases[index] = lease;
         }
         Ok(())
     }
 
-    fn schedule(&mut self) -> Result<()> {
+    fn build_read_sqe(&self, buf_idx: usize, offset: usize, len: u32) -> squeue::Entry {
+        let rx = self.rx[buf_idx].as_ref().unwrap();
+        // SAFETY: caller guarantees `offset <= rx.size` and this RX half is idle.
+        let ptr = unsafe { rx.pointer.as_ptr().add(offset) };
+        let reg_idx = (2 + buf_idx) as u16;
+        if self.registered_fd {
+            opcode::ReadFixed::new(types::Fixed(0), ptr, len, reg_idx)
+                .offset(u64::MAX)
+                .build()
+                .user_data(1)
+        } else {
+            opcode::ReadFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, reg_idx)
+                .offset(u64::MAX)
+                .build()
+                .user_data(1)
+        }
+    }
+
+    fn build_write_sqe(&self, buf_idx: usize) -> squeue::Entry {
+        let tx = self.tx[buf_idx].as_ref().unwrap();
+        // SAFETY: caller guarantees `tx_pos[buf_idx] < tx_len[buf_idx] <= tx.size`.
+        let ptr = unsafe { tx.pointer.as_ptr().add(self.tx_pos[buf_idx]) };
+        let len = (self.tx_len[buf_idx] - self.tx_pos[buf_idx]) as u32;
+        if self.registered_fd {
+            opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_idx as u16)
+                .offset(u64::MAX)
+                .build()
+                .user_data(2)
+        } else {
+            opcode::WriteFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, buf_idx as u16)
+                .offset(u64::MAX)
+                .build()
+                .user_data(2)
+        }
+    }
+
+    fn build_poll_sqe(&self, events: i16, user_data: u64, link_next: bool) -> squeue::Entry {
+        let mut entry = if self.registered_fd {
+            opcode::PollAdd::new(types::Fixed(0), events as u32)
+                .build()
+                .user_data(user_data)
+        } else {
+            opcode::PollAdd::new(types::Fd(self.file.as_raw_fd()), events as u32)
+                .build()
+                .user_data(user_data)
+        };
+        if link_next {
+            entry = entry.flags(squeue::Flags::IO_LINK);
+        }
+        entry
+    }
+
+    fn next_tx_to_submit(&self) -> Option<usize> {
+        if self.tx_flight.is_some() {
+            return None;
+        }
+        let first = self.tx_fill ^ 1;
+        if self.tx_pos[first] < self.tx_len[first] {
+            Some(first)
+        } else if self.tx_pos[self.tx_fill] < self.tx_len[self.tx_fill] {
+            Some(self.tx_fill)
+        } else {
+            None
+        }
+    }
+
+    fn schedule(&mut self, allow_rx: bool) -> Result<()> {
         if self.closing || self.closed {
             return Ok(());
         }
         let mut pushed = false;
-        let raw_fd = self.file.as_raw_fd();
-        let fixed_fd = self.registered_fd;
-        if !self.active[0] && !self.active[2] {
-            if self.wait[0] {
-                let entry = if fixed_fd {
-                    opcode::PollAdd::new(types::Fixed(0), libc::POLLIN as u32)
-                        .build()
-                        .user_data(3)
+        if allow_rx && !self.active[0] && !self.active[2] {
+            let rx_idx = self.rx_cur;
+            let rx = self.rx[rx_idx].as_ref().unwrap();
+            // SAFETY: no active ReadFixed on `rx_idx` and no borrowed frames live across `schedule()`.
+            unsafe { rx.mutate(0..rx.size, |bytes| self.framer.compact(bytes)) };
+            let end = self.framer.end();
+            let capacity = rx.size;
+            if capacity > end {
+                let len = (capacity - end) as u32;
+                let lease = self.rx[rx_idx].clone();
+                if self.wait[0] {
+                    self.poll_failed[0] = false;
+                    let poll_entry = self.build_poll_sqe(libc::POLLIN, 3, true);
+                    let read_entry = self.build_read_sqe(rx_idx, end, len);
+                    self.push(poll_entry, 2, None)?;
+                    self.push(read_entry, 0, lease)?;
                 } else {
-                    opcode::PollAdd::new(types::Fd(raw_fd), libc::POLLIN as u32)
-                        .build()
-                        .user_data(3)
-                };
-                self.push(entry, 2)?;
-                pushed = true;
-            } else {
-                let rx = self.rx.as_ref().unwrap();
-                // SAFETY: this path has no active RX operation and no borrowed frames.
-                unsafe { rx.mutate(0..rx.size, |bytes| self.framer.compact(bytes)) };
-                let end = self.framer.end();
-                let capacity = rx.size;
-                let ptr = rx.pointer.as_ptr();
-                // SAFETY: end is within this registered buffer and no read is active.
-                let ptr = unsafe { ptr.add(end) };
-                if capacity > end {
-                    let entry = if fixed_fd {
-                        opcode::ReadFixed::new(types::Fixed(0), ptr, (capacity - end) as u32, 1)
-                            .offset(u64::MAX)
-                            .build()
-                            .user_data(1)
-                    } else {
-                        opcode::ReadFixed::new(types::Fd(raw_fd), ptr, (capacity - end) as u32, 1)
-                            .offset(u64::MAX)
-                            .build()
-                            .user_data(1)
-                    };
-                    self.push(entry, 0)?;
-                    pushed = true;
+                    let read_entry = self.build_read_sqe(rx_idx, end, len);
+                    self.push(read_entry, 0, lease)?;
                 }
+                pushed = true;
             }
         }
-        if self.tx_pos < self.tx_len && !self.active[1] && !self.active[3] {
-            if self.wait[1] {
-                let entry = if fixed_fd {
-                    opcode::PollAdd::new(types::Fixed(0), libc::POLLOUT as u32)
-                        .build()
-                        .user_data(4)
-                } else {
-                    opcode::PollAdd::new(types::Fd(raw_fd), libc::POLLOUT as u32)
-                        .build()
-                        .user_data(4)
-                };
-                self.push(entry, 3)?;
-                pushed = true;
-            } else {
-                let ptr = self.tx.as_ref().unwrap().pointer.as_ptr();
-                // SAFETY: valid initialized TX range is retained until write completion.
-                let ptr = unsafe { ptr.add(self.tx_pos) };
-                let len = (self.tx_len - self.tx_pos) as u32;
-                let entry = if fixed_fd {
-                    opcode::WriteFixed::new(types::Fixed(0), ptr, len, 0)
-                        .offset(u64::MAX)
-                        .build()
-                        .user_data(2)
-                } else {
-                    opcode::WriteFixed::new(types::Fd(raw_fd), ptr, len, 0)
-                        .offset(u64::MAX)
-                        .build()
-                        .user_data(2)
-                };
-                self.push(entry, 1)?;
-                pushed = true;
+        if !self.active[1]
+            && !self.active[3]
+            && let Some(tx_idx) = self.next_tx_to_submit()
+        {
+            let lease = self.tx[tx_idx].clone();
+            self.tx_flight = Some(tx_idx);
+            if self.tx_fill == tx_idx {
+                self.tx_fill ^= 1;
             }
+            if self.wait[1] {
+                self.poll_failed[1] = false;
+                let poll_entry = self.build_poll_sqe(libc::POLLOUT, 4, true);
+                let write_entry = self.build_write_sqe(tx_idx);
+                self.push(poll_entry, 3, None)?;
+                self.push(write_entry, 1, lease)?;
+            } else {
+                let write_entry = self.build_write_sqe(tx_idx);
+                self.push(write_entry, 1, lease)?;
+            }
+            pushed = true;
         }
         if pushed {
             Self::submit_retry(self.ring.as_ref().unwrap())?;
@@ -345,9 +413,6 @@ impl UringLink {
         let mut n = 0;
         {
             let ring = self.ring.as_mut().ok_or(Error::Disconnected)?;
-            if ring.submission().taskrun() {
-                Self::submit_retry(ring)?;
-            }
             for c in ring.completion() {
                 completions[n] = (c.user_data(), c.result());
                 n += 1;
@@ -365,16 +430,34 @@ impl UringLink {
             if id <= 2 {
                 self.leases[id as usize - 1].take();
             }
-            if result == -libc::ECANCELED && self.closing {
-                continue;
+            if result == -libc::ECANCELED {
+                if self.closing {
+                    continue;
+                }
+                if id <= 2 && self.poll_failed[id as usize - 1] {
+                    self.poll_failed[id as usize - 1] = false;
+                    if id == 2 {
+                        self.tx_flight = None;
+                    }
+                    continue;
+                }
             }
             if result == -libc::EINTR {
+                if id == 2 {
+                    self.tx_flight = None;
+                }
                 continue;
             }
             if result < 0 {
+                if id == 2 {
+                    self.tx_flight = None;
+                }
                 if result == -libc::EAGAIN && (id == 1 || id == 2) {
                     self.wait[id as usize - 1] = true;
                     continue;
+                }
+                if id == 3 || id == 4 {
+                    self.poll_failed[id as usize - 3] = true;
                 }
                 first_error
                     .get_or_insert_with(|| std::io::Error::from_raw_os_error(-result).into());
@@ -382,24 +465,25 @@ impl UringLink {
             }
             match id {
                 1 => {
+                    self.wait[0] = false;
                     if result == 0 {
                         self.closed = true;
                         continue;
                     }
-                    if let Err(error) = self
-                        .framer
-                        .filled(result as usize, self.rx.as_ref().unwrap().size)
-                    {
+                    let rx_size = self.rx[self.rx_cur].as_ref().unwrap().size;
+                    if let Err(error) = self.framer.filled(result as usize, rx_size) {
                         first_error.get_or_insert(error);
                     }
                 }
                 2 => {
+                    self.wait[1] = false;
+                    let idx = self.tx_flight.take().unwrap_or(self.tx_fill ^ 1);
                     if result == 0 {
                         first_error.get_or_insert(Error::Disconnected);
                         continue;
                     }
                     let written = result as usize;
-                    self.tx_pos += written;
+                    self.tx_pos[idx] += written;
                     self.head_written += written;
                     while let Some(&(pid, pbytes)) = self.pending.front() {
                         if self.head_written < pbytes {
@@ -409,13 +493,14 @@ impl UringLink {
                         self.pending.pop_front();
                         self.completed.push_back((pid, pbytes));
                     }
-                    if self.tx_pos == self.tx_len {
-                        self.tx_pos = 0;
-                        self.tx_len = 0;
+                    if self.tx_pos[idx] == self.tx_len[idx] {
+                        self.tx_pos[idx] = 0;
+                        self.tx_len[idx] = 0;
                     }
                 }
                 3 | 4 => {
-                    self.wait[id as usize - 3] = false;
+                    let slot = id as usize - 3;
+                    self.wait[slot] = false;
                     let fatal = result & (libc::POLLERR | libc::POLLNVAL) as i32 != 0;
                     let hup = if result & libc::POLLHUP as i32 != 0 {
                         if result & libc::POLLIN as i32 == 0 {
@@ -432,6 +517,7 @@ impl UringLink {
                         false
                     };
                     if fatal || hup {
+                        self.poll_failed[slot] = true;
                         first_error.get_or_insert_with(|| {
                             std::io::Error::from_raw_os_error(libc::EPIPE).into()
                         });
@@ -450,21 +536,31 @@ impl StreamTransport for UringLink {
     }
 
     fn raw_fd(&self) -> Option<RawFd> {
-        Some(self.file.as_raw_fd())
+        self.ring.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn has_pending_tx(&self) -> bool {
-        self.tx_pos < self.tx_len || self.active[1] || self.active[3]
+        // io_uring signals both TX and RX completions via POLLIN on ring_fd; POLLOUT would spin.
+        false
+    }
+
+    fn has_pending_rx(&self) -> bool {
+        !self.completed.is_empty() || !self.framer.is_empty()
     }
 
     fn can_submit_direct(&self) -> bool {
-        !self.closing && !self.closed && self.pending.len() + self.completed.len() < TX_CAP
+        !self.closing
+            && !self.closed
+            && self.tx_flight != Some(self.tx_fill)
+            && self.pending.len() + self.completed.len() < TX_TOTAL_CAP
     }
 
     fn can_submit_data(&self) -> bool {
         self.can_submit_direct()
             && self.pending.len() + self.completed.len()
-                < TX_CAP.saturating_sub((TX_CAP / 8).max(1)).max(1)
+                < TX_TOTAL_CAP
+                    .saturating_sub((TX_TOTAL_CAP / 8).max(1))
+                    .max(1)
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
@@ -482,10 +578,12 @@ impl StreamTransport for UringLink {
         }
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Error::Exhausted)?;
-        let tx = self.tx.as_ref().unwrap();
-        // SAFETY: a submitted write can only read the prefix ending before this range.
-        let n = unsafe { tx.mutate(self.tx_len..self.tx_len + needed, |bytes| p.encode(bytes)) }?;
-        self.tx_len += n;
+        let idx = self.tx_fill;
+        let tx = self.tx[idx].as_ref().unwrap();
+        let start = self.tx_len[idx];
+        // SAFETY: `tx_flight != Some(idx)` guarantees exclusive ownership of this TX half.
+        let n = unsafe { tx.mutate(start..start + needed, |bytes| p.encode(bytes)) }?;
+        self.tx_len[idx] += n;
         self.pending.push_back((id, n));
         Ok(Some(id))
     }
@@ -505,14 +603,16 @@ impl StreamTransport for UringLink {
         }
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Error::Exhausted)?;
-        let tx = self.tx.as_ref().unwrap();
-        // SAFETY: a submitted write can only read the prefix ending before this range.
+        let idx = self.tx_fill;
+        let tx = self.tx[idx].as_ref().unwrap();
+        let start = self.tx_len[idx];
+        // SAFETY: `tx_flight != Some(idx)` guarantees exclusive ownership of this TX half.
         let n = unsafe {
-            tx.mutate(self.tx_len..self.tx_len + needed, |bytes| {
+            tx.mutate(start..start + needed, |bytes| {
                 Packet::encode_with(header, bytes, fill)
             })
         }?;
-        self.tx_len += n;
+        self.tx_len[idx] += n;
         self.pending.push_back((id, n));
         Ok(Some(id))
     }
@@ -528,44 +628,89 @@ impl StreamTransport for UringLink {
         &mut self,
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
     ) -> Result<FastPoll> {
+        let mut delivered = false;
+        let mut event = None;
+        let _ = self.poll_fast_batch(
+            1,
+            &mut |h, payload| {
+                let ok = on_rx(h, payload)?;
+                if ok {
+                    delivered = true;
+                }
+                Ok(ok)
+            },
+            &mut |ev| {
+                event = Some(ev);
+                Ok(())
+            },
+        )?;
+        Ok(if let Some(ev) = event {
+            FastPoll::Event(ev)
+        } else if delivered {
+            FastPoll::Delivered
+        } else {
+            FastPoll::None
+        })
+    }
+
+    fn poll_fast_batch(
+        &mut self,
+        max: usize,
+        on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
+        on_event: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<usize> {
         self.ensure_enabled()?;
         self.drain()?;
-        if self.completed.len() >= TX_CAP
-            && let Some((id, bytes)) = self.completed.pop_front()
-        {
-            return Ok(FastPoll::Event(Event::Sent(id, bytes)));
-        }
-        let frame = if self.active[0] {
-            None
-        } else {
-            // SAFETY: the original read CQE retired before this borrow, and scheduling is deferred.
-            let bytes = unsafe { self.rx.as_ref().unwrap().bytes() };
-            self.framer.frame(bytes)?
-        };
-        if let Some((header, payload)) = frame {
-            let result = if on_rx(header, payload)? {
-                FastPoll::Delivered
-            } else {
-                FastPoll::Event(Event::Received(self.pool.packet(header, payload)?))
+        let mut count = 0usize;
+        while count < max && self.completed.len() >= TX_TOTAL_CAP {
+            let Some((id, bytes)) = self.completed.pop_front() else {
+                break;
             };
-            self.framer.consume();
-            return Ok(result);
+            on_event(Event::Sent(id, bytes))?;
+            count += 1;
         }
-        if let Some((id, bytes)) = self.completed.pop_front() {
-            return Ok(FastPoll::Event(Event::Sent(id, bytes)));
+        let mut rx_drained = false;
+        while count < max && !self.active[0] {
+            let rx_idx = self.rx_cur;
+            // SAFETY: the original read CQE retired before this borrow, and scheduling is deferred.
+            let bytes = unsafe { self.rx[rx_idx].as_ref().unwrap().bytes() };
+            let Some((header, payload)) = self.framer.frame(bytes)? else {
+                rx_drained = true;
+                break;
+            };
+            if on_rx(header, payload)? {
+                self.framer.consume();
+                count += 1;
+            } else {
+                let packet = self.pool.packet(header, payload)?;
+                self.framer.consume();
+                on_event(Event::Received(packet))?;
+                count += 1;
+            }
         }
-        if self.closed {
+        if !self.active[0] && !self.active[2] && self.framer.is_empty() {
+            rx_drained = true;
+        }
+        while count < max {
+            let Some((id, bytes)) = self.completed.pop_front() else {
+                break;
+            };
+            on_event(Event::Sent(id, bytes))?;
+            count += 1;
+        }
+        if count < max && self.closed {
             if !self.framer.is_empty() {
                 return Err(Error::Protocol("EOF inside stream frame"));
             }
-            if self.closed_emitted {
-                return Ok(FastPoll::None);
+            if !self.closed_emitted {
+                self.closed_emitted = true;
+                on_event(Event::Closed)?;
+                count += 1;
             }
-            self.closed_emitted = true;
-            return Ok(FastPoll::Event(Event::Closed));
+            return Ok(count);
         }
-        self.schedule()?;
-        Ok(FastPoll::None)
+        self.schedule(rx_drained)?;
+        Ok(count)
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -573,23 +718,25 @@ impl StreamTransport for UringLink {
             return Ok(());
         }
         self.ensure_enabled()?;
-        if self.tx_pos < self.tx_len && !self.active[1] && !self.active[3] && !self.wait[1] {
-            let ptr = self.tx.as_ref().unwrap().pointer.as_ptr();
-            // SAFETY: valid initialized TX range is retained until write completion.
-            let ptr = unsafe { ptr.add(self.tx_pos) };
-            let len = (self.tx_len - self.tx_pos) as u32;
-            let entry = if self.registered_fd {
-                opcode::WriteFixed::new(types::Fixed(0), ptr, len, 0)
-                    .offset(u64::MAX)
-                    .build()
-                    .user_data(2)
+        if !self.active[1]
+            && !self.active[3]
+            && let Some(tx_idx) = self.next_tx_to_submit()
+        {
+            let lease = self.tx[tx_idx].clone();
+            self.tx_flight = Some(tx_idx);
+            if self.tx_fill == tx_idx {
+                self.tx_fill ^= 1;
+            }
+            if self.wait[1] {
+                self.poll_failed[1] = false;
+                let poll_entry = self.build_poll_sqe(libc::POLLOUT, 4, true);
+                let write_entry = self.build_write_sqe(tx_idx);
+                self.push(poll_entry, 3, None)?;
+                self.push(write_entry, 1, lease)?;
             } else {
-                opcode::WriteFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, 0)
-                    .offset(u64::MAX)
-                    .build()
-                    .user_data(2)
-            };
-            self.push(entry, 1)?;
+                let write_entry = self.build_write_sqe(tx_idx);
+                self.push(write_entry, 1, lease)?;
+            }
             Self::submit_retry(self.ring.as_ref().unwrap())?;
         }
         Ok(())
@@ -653,11 +800,15 @@ impl Drop for UringLink {
         if self.ring.is_some() {
             // Kernel ownership is uncertain. Bounded per-link quarantine prevents
             // allocator reuse while outstanding operations may still access pages.
-            if let Some(b) = self.tx.take() {
-                std::mem::forget(b);
+            for slot in &mut self.tx {
+                if let Some(b) = slot.take() {
+                    std::mem::forget(b);
+                }
             }
-            if let Some(b) = self.rx.take() {
-                std::mem::forget(b);
+            for slot in &mut self.rx {
+                if let Some(b) = slot.take() {
+                    std::mem::forget(b);
+                }
             }
             self.ring.take();
         }
@@ -710,12 +861,12 @@ mod tests {
             }
             std::thread::yield_now();
         }
-        // Leave a read or readiness operation outstanding on a live peer, then cancel.
         assert!(rx.poll().unwrap().is_none());
         assert!(rx.active[0] || rx.active[2]);
         rx.shutdown().unwrap();
         assert!(rx.ring.is_none() && rx.leases.iter().all(Option::is_none));
     }
+
     #[test]
     fn peer_loss_reports_poll_error() {
         let (mut left, right) = pair();
@@ -733,5 +884,111 @@ mod tests {
             }
         }
         left.shutdown().unwrap();
+    }
+
+    #[test]
+    fn ping_pong_tx_and_ring_fd_wakeup() {
+        let (mut tx, mut rx) = pair();
+        assert_ne!(rx.raw_fd(), Some(rx.file.as_raw_fd()));
+        assert!(!rx.has_pending_tx());
+        // Arm RX ReadFixed so ring_fd wakes when data arrives.
+        assert!(rx.poll().unwrap().is_none());
+        let mut h = FrameHeader::control(Kind::Data, 0, 1, 1);
+        h.total = 4096;
+        let p = Packet::new(h, &[0x42; 4096]).unwrap();
+        assert_eq!(tx.try_submit(&p).unwrap(), Some(1));
+        tx.flush().unwrap();
+        // Second packet must encode into the alternate ping-pong TX half while first may be in flight.
+        assert_eq!(tx.try_submit(&p).unwrap(), Some(2));
+        let mut pfd = libc::pollfd {
+            fd: rx.raw_fd().unwrap(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single initialized pollfd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        assert!(ready > 0 && (pfd.revents & libc::POLLIN) != 0);
+        let mut got = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while got < 2 {
+            assert!(Instant::now() < deadline, "ping-pong batch deadline");
+            let _ = rx
+                .poll_fast_batch(
+                    8,
+                    &mut |_h, payload| {
+                        assert_eq!(payload, &[0x42; 4096]);
+                        got += 1;
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            let _ = tx.poll().unwrap();
+            tx.flush().unwrap();
+        }
+        tx.shutdown().unwrap();
+        rx.shutdown().unwrap();
+    }
+
+    #[test]
+    fn linked_poll_then_read_delivers_data() {
+        let (mut tx, mut rx) = pair();
+        rx.wait[0] = true;
+        assert!(rx.poll().unwrap().is_none());
+        assert!(rx.active[2] && rx.active[0]);
+        let mut h = FrameHeader::control(Kind::Data, 0, 1, 1);
+        h.total = 64;
+        let p = Packet::new(h, &[0x7E; 64]).unwrap();
+        assert!(tx.try_submit(&p).unwrap().is_some());
+        tx.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = false;
+        while !got {
+            assert!(Instant::now() < deadline, "linked poll+read deadline");
+            let _ = rx
+                .poll_fast_batch(
+                    4,
+                    &mut |_h, data| {
+                        assert_eq!(data, &[0x7E; 64]);
+                        got = true;
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        tx.shutdown().unwrap();
+        rx.shutdown().unwrap();
+    }
+
+    #[test]
+    fn multi_frame_read_drains_via_poll_fast_without_stall() {
+        let (mut tx, mut rx) = pair();
+        for seq in 0..2u64 {
+            let mut h = FrameHeader::control(Kind::Data, 0, 1, 1);
+            h.request = seq;
+            h.total = 128;
+            let p = Packet::new(h, &[seq as u8 + 1; 128]).unwrap();
+            assert!(tx.try_submit(&p).unwrap().is_some());
+        }
+        tx.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            assert!(Instant::now() < deadline, "multi-frame poll_fast stalled");
+            let _ = rx
+                .poll_fast(&mut |h, data| {
+                    assert_eq!(data, &[h.request as u8 + 1; 128]);
+                    got.push(h.request);
+                    Ok(true)
+                })
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(got, vec![0, 1]);
+        tx.shutdown().unwrap();
+        rx.shutdown().unwrap();
     }
 }

@@ -31,7 +31,10 @@ pub(super) struct WaitSpec<'a> {
     pub(super) worker_sleeping: &'a AtomicBool,
     pub(super) tx_head: &'a AlignedIndex,
     pub(super) tx_tail: &'a AlignedIndex,
+    pub(super) ctrl_tx_head: Option<&'a AlignedIndex>,
+    pub(super) ctrl_tx_tail: Option<&'a AlignedIndex>,
     pub(super) stop: &'a AtomicBool,
+    pub(super) idle_polls: u32,
 }
 
 pub(super) enum WaitOutcome {
@@ -44,8 +47,15 @@ pub(super) enum WaitOutcome {
 pub(super) fn wait_for_work(spec: WaitSpec<'_>) -> Result<WaitOutcome> {
     spec.worker_sleeping.store(true, Ordering::SeqCst);
     fence(Ordering::SeqCst);
-    let has_new_tx = !spec.tx_blocked
-        && spec.tx_head.val.load(Ordering::Acquire) != spec.tx_tail.val.load(Ordering::Acquire);
+    let has_new_ctrl = !spec.tx_blocked
+        && spec
+            .ctrl_tx_head
+            .zip(spec.ctrl_tx_tail)
+            .is_some_and(|(h, t)| h.val.load(Ordering::Acquire) != t.val.load(Ordering::Acquire));
+    let has_new_tx = has_new_ctrl
+        || (!spec.tx_blocked
+            && spec.tx_head.val.load(Ordering::Acquire)
+                != spec.tx_tail.val.load(Ordering::Acquire));
     if has_new_tx || spec.stop.load(Ordering::Acquire) {
         spec.worker_sleeping.store(false, Ordering::Relaxed);
         return Ok(WaitOutcome::Ready);
@@ -75,6 +85,8 @@ pub(super) fn wait_for_work(spec: WaitSpec<'_>) -> Result<WaitOutcome> {
         Duration::from_millis(10)
     } else if spec.link_fd.is_some() {
         Duration::from_millis(1)
+    } else if spec.idle_polls < 5000 {
+        Duration::from_micros(10)
     } else {
         Duration::from_micros(25)
     };
@@ -120,6 +132,7 @@ pub(super) fn worker_loop(
     let tx_wake = r.tx_wake.read_fd();
     let rx_wake = r.rx_wake.write_fd();
     let mut idle_spins: u32 = 0;
+    let mut idle_polls: u32 = 0;
     let mut pending_ids = VecDeque::with_capacity(RING_CAP);
 
     while !r.stop.load(Ordering::Acquire) {
@@ -278,19 +291,26 @@ pub(super) fn worker_loop(
             tx_wake,
             link_fd,
             want_rx: !rx_full,
-            want_tx: tx_pending || tx_queued,
-            tx_blocked: tx_pending && !backend.can_submit_direct(),
+            want_tx: tx_pending,
+            tx_blocked: tx_queued && !backend.can_submit_direct(),
             worker_sleeping: &r.worker_sleeping,
             tx_head: &r.tx_head,
             tx_tail: &r.tx_tail,
+            ctrl_tx_head: None,
+            ctrl_tx_tail: None,
             stop: &r.stop,
+            idle_polls,
         })? {
-            WaitOutcome::Idle => {}
+            WaitOutcome::Idle => {
+                idle_polls = idle_polls.saturating_add(1);
+            }
             WaitOutcome::Ready => {
+                idle_polls = 0;
                 active = Instant::now();
                 spinning = true;
             }
             WaitOutcome::LinkReadable => {
+                idle_polls = 0;
                 backend.drain_wake_fd();
                 active = Instant::now();
                 spinning = true;
@@ -313,6 +333,8 @@ pub(super) fn stream_worker_loop(
     let tx_wake = r.tx_wake.read_fd();
     let rx_wake = r.rx_wake.write_fd();
     let mut idle_spins: u32 = 0;
+    let mut idle_polls: u32 = 0;
+    let mut ctrl_encoded_t: usize = 0;
     let mut encoded_t: usize = 0;
     let mut framer = Framer::default();
     let mut cur_slab: usize = 0;
@@ -324,101 +346,235 @@ pub(super) fn stream_worker_loop(
     while !r.stop.load(Ordering::Acquire) {
         let mut progressed = false;
 
-        // Encode just before write/writev to keep frames hot in L2.
+        // Drain express control TX strictly before bulk TX unless a bulk frame is mid-write,
+        // preventing partial-frame interleaving while keeping latency frames ahead of bulk queues.
+        let mut ctrl_tx_h = r.ctrl_tx_head.val.load(Ordering::Relaxed);
+        let ctrl_tx_t = r.ctrl_tx_tail.val.load(Ordering::Acquire);
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
         let tx_t = r.tx_tail.val.load(Ordering::Acquire);
         let mut tx_blocked = false;
         let mut completed_bytes: u64 = 0;
-        let mut tx_done_count = 0usize;
-        while !tx_closed && tx_h != tx_t && tx_done_count < 4 {
-            let count = tx_t.wrapping_sub(tx_h).min(TX_WRITEV_IOVS);
+
+        let bulk_mid_frame = tx_h != tx_t && {
+            let idx = tx_h & (TX_RING_CAP - 1);
+            // SAFETY: Worker exclusively updates slot.written until advancing tx_head.
+            unsafe { (*r.tx_slots[idx].get()).written > 0 }
+        };
+
+        if !bulk_mid_frame {
+            while !tx_closed && ctrl_tx_h != ctrl_tx_t {
+                let count = ctrl_tx_t.wrapping_sub(ctrl_tx_h).min(TX_WRITEV_IOVS);
+                let batch_end = ctrl_tx_h.wrapping_add(count);
+                while {
+                    let rem = batch_end.wrapping_sub(ctrl_encoded_t);
+                    rem > 0 && rem <= CTRL_RING_CAP
+                } {
+                    let idx = ctrl_encoded_t & (CTRL_RING_CAP - 1);
+                    // SAFETY: Worker exclusively reads header/payload and writes header+CRC in
+                    // ctrl_tx_slots[idx] between ctrl_encoded_t and ctrl_tx_tail published by Service.
+                    let slot = unsafe { &mut *r.ctrl_tx_slots[idx].get() };
+                    let h = slot.header;
+                    let (start, wire_len) =
+                        Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
+                    slot.start = start;
+                    slot.wire_len = wire_len;
+                    slot.written = 0;
+                    ctrl_encoded_t = ctrl_encoded_t.wrapping_add(1);
+                }
+                let n = if count == 1 {
+                    let idx = ctrl_tx_h & (CTRL_RING_CAP - 1);
+                    // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
+                    let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
+                    let rem = slot.wire_len - slot.written;
+                    // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
+                    unsafe {
+                        libc::write(
+                            fd,
+                            slot.frame.as_ptr().add(slot.start + slot.written).cast(),
+                            rem,
+                        )
+                    }
+                } else {
+                    let mut iovs = [libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    }; TX_WRITEV_IOVS];
+                    for (k, iov) in iovs[..count].iter_mut().enumerate() {
+                        let idx = ctrl_tx_h.wrapping_add(k) & (CTRL_RING_CAP - 1);
+                        // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
+                        let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
+                        let rem = slot.wire_len - slot.written;
+                        // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
+                        iov.iov_base =
+                            unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
+                                .cast_mut()
+                                .cast();
+                        iov.iov_len = rem;
+                    }
+                    // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots for the call duration.
+                    unsafe { libc::writev(fd, iovs.as_ptr(), count as libc::c_int) }
+                };
+                if n == 0 {
+                    return Err(Error::Disconnected);
+                }
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        tx_blocked = true;
+                        break;
+                    }
+                    if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                        tx_closed = true;
+                        break;
+                    }
+                    return Err(err.into());
+                }
+                let mut rem_written = n as usize;
+                while rem_written > 0 && ctrl_tx_h != ctrl_tx_t {
+                    let idx = ctrl_tx_h & (CTRL_RING_CAP - 1);
+                    // SAFETY: Worker exclusively updates slot.written until advancing ctrl_tx_head.
+                    let slot = unsafe { &mut *r.ctrl_tx_slots[idx].get() };
+                    let total = slot.wire_len;
+                    let need = total - slot.written;
+                    if rem_written >= need {
+                        rem_written -= need;
+                        completed_bytes += total as u64;
+                        ctrl_tx_h = ctrl_tx_h.wrapping_add(1);
+                    } else {
+                        slot.written += rem_written;
+                        rem_written = 0;
+                    }
+                }
+                progressed = true;
+            }
+            if ctrl_tx_h != r.ctrl_tx_head.val.load(Ordering::Relaxed) {
+                r.ctrl_tx_head.val.store(ctrl_tx_h, Ordering::Release);
+            }
+        }
+
+        // Issue at most one bounded bulk writev per loop iteration before re-checking express TX and RX.
+        // If a bulk frame was left mid-write, finish that single frame before draining control so frames never interleave.
+        if !tx_closed && !tx_blocked && (bulk_mid_frame || ctrl_tx_h == ctrl_tx_t) && tx_h != tx_t {
+            let max_frames = if bulk_mid_frame {
+                1
+            } else {
+                BULK_WRITEV_FRAMES
+            };
+            let count = tx_t.wrapping_sub(tx_h).min(max_frames);
             let batch_end = tx_h.wrapping_add(count);
             while {
                 let rem = batch_end.wrapping_sub(encoded_t);
-                rem > 0 && rem <= RING_CAP
+                rem > 0 && rem <= TX_RING_CAP
             } {
-                let idx = encoded_t & (RING_CAP - 1);
+                let idx = encoded_t & (TX_RING_CAP - 1);
                 // SAFETY: Worker exclusively reads header/payload and writes header+CRC in
                 // tx_slots[idx] between encoded_t and tx_tail published by Service.
                 let slot = unsafe { &mut *r.tx_slots[idx].get() };
                 let h = slot.header;
-                let (start, wire_len) =
-                    Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
-                slot.start = start;
-                slot.wire_len = wire_len;
+                if slot.ext.is_some() {
+                    let (start, hdr_len) =
+                        Packet::encode_header_only_at(&mut slot.frame, HEADER, &h)?;
+                    slot.start = start;
+                    slot.hdr_len = hdr_len;
+                    slot.wire_len = hdr_len + slot.payload_len;
+                } else {
+                    let (start, wire_len) =
+                        Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
+                    slot.start = start;
+                    slot.hdr_len = wire_len;
+                    slot.wire_len = wire_len;
+                }
                 slot.written = 0;
                 encoded_t = encoded_t.wrapping_add(1);
             }
-            let n = if count == 1 {
-                let idx = tx_h & (RING_CAP - 1);
+            const MAX_BULK_IOVS: usize = BULK_WRITEV_FRAMES * 2;
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; MAX_BULK_IOVS];
+            let mut iov_n = 0usize;
+            for k in 0..count {
+                let idx = tx_h.wrapping_add(k) & (TX_RING_CAP - 1);
                 // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
                 let slot = unsafe { &*r.tx_slots[idx].get() };
-                let total = slot.wire_len;
-                let rem = total - slot.written;
-                // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
-                unsafe {
-                    libc::write(
-                        fd,
-                        slot.frame.as_ptr().add(slot.start + slot.written).cast(),
-                        rem,
-                    )
-                }
-            } else {
-                let mut iovs: [libc::iovec; TX_WRITEV_IOVS] = [libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                }; TX_WRITEV_IOVS];
-                for (k, iov) in iovs[..count].iter_mut().enumerate() {
-                    let idx = tx_h.wrapping_add(k) & (RING_CAP - 1);
-                    // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
-                    let slot = unsafe { &*r.tx_slots[idx].get() };
-                    let total = slot.wire_len;
-                    let rem = total - slot.written;
+                if let Some(ext) = slot.ext.as_ref() {
+                    if slot.written < slot.hdr_len {
+                        let ptr =
+                            // SAFETY: header slice [start+written..start+hdr_len] lives in slot.frame.
+                            unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                        iovs[iov_n] = libc::iovec {
+                            iov_base: ptr.cast_mut().cast(),
+                            iov_len: slot.hdr_len - slot.written,
+                        };
+                        iov_n += 1;
+                    }
+                    let payload_off = slot.written.saturating_sub(slot.hdr_len);
+                    let payload_rem = ext.len().saturating_sub(payload_off);
+                    if payload_rem > 0 {
+                        // SAFETY: `ext` keeps the MR mapping live and readable until dropped after writev.
+                        let ptr = unsafe { ext.as_ptr().add(payload_off) };
+                        iovs[iov_n] = libc::iovec {
+                            iov_base: ptr.cast_mut().cast(),
+                            iov_len: payload_rem,
+                        };
+                        iov_n += 1;
+                    }
+                } else {
+                    let rem = slot.wire_len - slot.written;
                     // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
-                    iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
-                        .cast_mut()
-                        .cast();
-                    iov.iov_len = rem;
+                    let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                    iovs[iov_n] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: rem,
+                    };
+                    iov_n += 1;
                 }
-                // SAFETY: iovs[..count] point to live buffers inside DirectTxSlots for the call duration.
-                unsafe { libc::writev(fd, iovs.as_ptr(), count as libc::c_int) }
+            }
+            let n = if iov_n == 1 {
+                // SAFETY: single live iovec buffer valid for duration of write syscall.
+                unsafe { libc::write(fd, iovs[0].iov_base, iovs[0].iov_len) }
+            } else {
+                // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges for the call duration.
+                unsafe { libc::writev(fd, iovs.as_ptr(), iov_n as libc::c_int) }
             };
             if n == 0 {
                 return Err(Error::Disconnected);
             }
             if n < 0 {
                 let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     tx_blocked = true;
-                    break;
+                } else if err.kind() != std::io::ErrorKind::Interrupted {
+                    if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                        tx_closed = true;
+                    } else {
+                        return Err(err.into());
+                    }
                 }
-                if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
-                    tx_closed = true;
-                    break;
+            } else {
+                let mut rem_written = n as usize;
+                while rem_written > 0 && tx_h != tx_t {
+                    let idx = tx_h & (TX_RING_CAP - 1);
+                    // SAFETY: Worker exclusively updates slot.written and drops ext before advancing tx_head.
+                    let slot = unsafe { &mut *r.tx_slots[idx].get() };
+                    let total = slot.wire_len;
+                    let need = total - slot.written;
+                    if rem_written >= need {
+                        rem_written -= need;
+                        slot.ext = None;
+                        slot.written = 0;
+                        completed_bytes += total as u64;
+                        tx_h = tx_h.wrapping_add(1);
+                    } else {
+                        slot.written += rem_written;
+                        rem_written = 0;
+                    }
                 }
-                return Err(err.into());
+                progressed = true;
             }
-            let mut rem_written = n as usize;
-            while rem_written > 0 && tx_h != tx_t {
-                let idx = tx_h & (RING_CAP - 1);
-                // SAFETY: Worker exclusively updates slot.written until advancing tx_head.
-                let slot = unsafe { &mut *r.tx_slots[idx].get() };
-                let total = slot.wire_len;
-                let need = total - slot.written;
-                if rem_written >= need {
-                    rem_written -= need;
-                    completed_bytes += total as u64;
-                    tx_h = tx_h.wrapping_add(1);
-                } else {
-                    slot.written += rem_written;
-                    rem_written = 0;
-                }
-            }
-            tx_done_count += 1;
-            progressed = true;
         }
         if completed_bytes > 0 {
             r.tx_completed_bytes
@@ -469,8 +625,12 @@ pub(super) fn stream_worker_loop(
                 };
                 let (header, payload) = frame;
                 let idx = *rx_t & (RING_CAP - 1);
-                let off = payload.as_ptr() as usize - base_ptr;
                 let len = payload.len();
+                let off = if len == 0 {
+                    0
+                } else {
+                    payload.as_ptr() as usize - base_ptr
+                };
                 // SAFETY: Worker exclusively writes free rx_slots[idx] before advancing rx_tail.
                 let slot = unsafe { &mut *r.rx_slots[idx].get() };
                 slot.kind = RxKind::Frame;
@@ -605,7 +765,12 @@ pub(super) fn stream_worker_loop(
                 wake_fd(rx_wake);
             }
         }
-        if eof && closed_pushed && (tx_closed || tx_h == r.tx_tail.val.load(Ordering::Acquire)) {
+        if eof
+            && closed_pushed
+            && (tx_closed
+                || (ctrl_tx_h == r.ctrl_tx_tail.val.load(Ordering::Acquire)
+                    && tx_h == r.tx_tail.val.load(Ordering::Acquire)))
+        {
             break;
         }
 
@@ -616,10 +781,13 @@ pub(super) fn stream_worker_loop(
                 .load(Ordering::Acquire)
                 != 0;
         let want_rx = !eof && !rx_full && !slabs_full;
-        let want_tx = !tx_closed && tx_h != r.tx_tail.val.load(Ordering::Acquire);
+        let want_tx = !tx_closed
+            && (ctrl_tx_h != r.ctrl_tx_tail.val.load(Ordering::Acquire)
+                || tx_h != r.tx_tail.val.load(Ordering::Acquire));
 
         if progressed {
             idle_spins = 0;
+            idle_polls = 0;
             spinning = true;
             if !want_tx {
                 active = Instant::now();
@@ -633,7 +801,10 @@ pub(super) fn stream_worker_loop(
                     let iters = if idle_spins >= 16 { 32 } else { 8 };
                     for _ in 0..iters {
                         std::hint::spin_loop();
-                        if !tx_blocked && r.tx_tail.val.load(Ordering::Acquire) != tx_h {
+                        if !tx_blocked
+                            && (r.ctrl_tx_tail.val.load(Ordering::Acquire) != ctrl_tx_h
+                                || r.tx_tail.val.load(Ordering::Acquire) != tx_h)
+                        {
                             break;
                         }
                     }
@@ -658,10 +829,16 @@ pub(super) fn stream_worker_loop(
             worker_sleeping: &r.worker_sleeping,
             tx_head: &r.tx_head,
             tx_tail: &r.tx_tail,
+            ctrl_tx_head: Some(&r.ctrl_tx_head),
+            ctrl_tx_tail: Some(&r.ctrl_tx_tail),
             stop: &r.stop,
+            idle_polls,
         })? {
-            WaitOutcome::Idle => {}
+            WaitOutcome::Idle => {
+                idle_polls = idle_polls.saturating_add(1);
+            }
             WaitOutcome::Ready | WaitOutcome::LinkReadable => {
+                idle_polls = 0;
                 active = Instant::now();
                 spinning = true;
             }

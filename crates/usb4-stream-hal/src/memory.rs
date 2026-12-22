@@ -1,8 +1,54 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     ptr::NonNull,
+    sync::Arc,
 };
 use usb4_proto::{Error, Result};
+
+/// Read-only reference to externally owned TX bytes kept alive for scatter-gather `writev`.
+#[derive(Clone)]
+pub struct TxBufferRef {
+    ptr: *const u8,
+    len: usize,
+    _owner: Arc<dyn Send + Sync + 'static>,
+}
+
+// SAFETY: `owner` keeps the backing mapping alive for at least as long as `TxBufferRef`;
+// callers uphold RDMA send immutability until the backing transport drains the frame.
+unsafe impl Send for TxBufferRef {}
+// SAFETY: `TxBufferRef` exposes only immutable pointer/length access synchronized by its transport.
+unsafe impl Sync for TxBufferRef {}
+
+impl TxBufferRef {
+    /// # Safety
+    /// `ptr..ptr+len` must stay mapped and readable for as long as `owner` is held alive.
+    pub unsafe fn from_raw_parts(
+        owner: Arc<dyn Send + Sync + 'static>,
+        ptr: *const u8,
+        len: usize,
+    ) -> Self {
+        Self {
+            ptr,
+            len,
+            _owner: owner,
+        }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
 
 /// Page-aligned host allocation owned until `Drop`.
 pub struct AlignedRegion {
