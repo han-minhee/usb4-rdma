@@ -54,7 +54,7 @@ const DMABUF_CACHE_CAP: usize = 32;
 
 const MAX_RECVS: usize = 8;
 
-const STAGE_SLOTS: usize = 2;
+const STAGE_SLOTS: usize = 4;
 
 const STAGE_SLOT_BYTES: usize = 16 * 1024 * 1024;
 

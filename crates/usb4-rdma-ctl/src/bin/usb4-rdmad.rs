@@ -79,9 +79,9 @@ impl Backend {
     const fn defaults(self) -> (u64, u64, bool) {
         match self {
             Self::Auto | Self::Rdma | Self::Usb4Ip => (0, 200, false),
-            Self::Usb4 => (200, 100, true),
+            Self::Usb4 | Self::Uring => (200, 100, true),
             Self::Usb4BusyPoll => (500, 50, true),
-            Self::Emulated | Self::EmulatedUring | Self::Uring => (0, 1000, false),
+            Self::Emulated | Self::EmulatedUring => (0, 1000, false),
         }
     }
 }
@@ -164,7 +164,7 @@ struct Cli {
     /// Enable `IORING_SETUP_SQPOLL` (requires `uring` or `emulated-uring`).
     #[arg(long, help_heading = "Tuning")]
     sqpoll: bool,
-    /// Post-progress spin budget in microseconds (usb4: 200, busy-poll: 500, otherwise: 0).
+    /// Post-progress spin budget in microseconds (usb4/uring: 200, busy-poll: 500, otherwise: 0).
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=1_000_000), help_heading = "Tuning")]
     spin_us: Option<u64>,
     /// Wire CRC32 mode (`header` skips software payload hashing; `full` hashes payload bytes too).
@@ -188,13 +188,13 @@ struct Cli {
     /// Skip automatic IPv4/MTU/UP netlink configuration on `--oob-iface`.
     #[arg(long, help_heading = "Tuning")]
     oob_no_configure: bool,
-    /// Active probe interval in microseconds (usb4: 100, busy-poll: 50, otherwise: 1000).
+    /// Active probe interval in microseconds (usb4/uring: 100, busy-poll: 50, otherwise: 1000).
     #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000), help_heading = "Tuning")]
     active_probe_us: Option<u64>,
-    /// Run each link on a dedicated I/O worker (default true for `usb4` and `usb4-busy-poll`).
+    /// Run each link on a dedicated I/O worker (default true for `usb4`, `uring`, and `usb4-busy-poll`).
     #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
     threaded: Option<bool>,
-    /// Pin the reactor and link workers to physical cores on the primary L3 cache/CCD (default true for `usb4` and `usb4-busy-poll`).
+    /// Pin the reactor and link workers to physical cores on the primary L3 cache/CCD (default true for `usb4`, `uring`, and `usb4-busy-poll`).
     #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
     pin_cores: Option<bool>,
     /// Wait for a coordinated stop on an inherited Unix stream descriptor.
@@ -726,7 +726,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     let active_probe_us = active_probe_us.unwrap_or(default_probe_us);
     let pin_cores = pin_cores.unwrap_or(matches!(
         effective_backend,
-        Backend::Usb4 | Backend::Usb4BusyPoll
+        Backend::Usb4 | Backend::Usb4BusyPoll | Backend::Uring
     ));
     let ccd_cores = if pin_cores {
         usb4_stream_hal::affinity::ccd_physical_cores()
