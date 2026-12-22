@@ -16,11 +16,7 @@ use std::{
 };
 use usb4_proto::{Error, Result, protocol::PacketPool};
 
-#[allow(unused_imports)]
-use super::discovery::*;
-#[allow(unused_imports)]
 use super::transport::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// Wire metadata exchanged over out-of-band TCP bootstrap to connect two RC QPs.

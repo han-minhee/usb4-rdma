@@ -13,11 +13,6 @@ use usb4_rdma_core::{
     QueuePair, WcOpcode, WcStatus,
 };
 
-#[allow(unused_imports)]
-use super::client::*;
-#[allow(unused_imports)]
-use super::server::*;
-#[allow(unused_imports)]
 use super::*;
 
 #[derive(Clone, Copy, ValueEnum)]

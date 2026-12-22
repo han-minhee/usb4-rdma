@@ -10,9 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(unused_imports)]
-use super::handles::*;
-#[allow(unused_imports)]
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

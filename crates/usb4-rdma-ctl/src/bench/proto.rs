@@ -42,8 +42,6 @@ pub enum ControlReq {
         iters: usize,
         peer_rkey: u64,
         #[serde(default)]
-        report_transfer_completion: bool,
-        #[serde(default)]
         inflight: usize,
     },
     RdmaDuplexStart,
@@ -136,23 +134,6 @@ pub fn recv_json<T: for<'de> Deserialize<'de>>(
 
 #[cfg(test)]
 mod tests {
-    use super::ControlReq;
-
-    #[test]
-    fn legacy_duplex_request_keeps_the_combined_reply() {
-        let request: ControlReq = serde_json::from_str(
-            r#"{"type":"RdmaDuplexWrite","size":4096,"iters":8,"peer_rkey":42}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            request,
-            ControlReq::RdmaDuplexWrite {
-                report_transfer_completion: false,
-                ..
-            }
-        ));
-    }
-
     #[test]
     fn recv_json_rejects_oversized_control_line() {
         use std::{

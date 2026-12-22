@@ -23,6 +23,14 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
+      - name: Verify copied licenses, headers, and no symlinks
+        run: |
+          if git ls-files -s | grep -q '^120000 '; then
+            echo "error: repository must not contain Git symlinks" >&2
+            exit 1
+          fi
+          for lic in crates/*/LICENSE; do cmp -s LICENSE "$lic"; done
+          cmp -s include/usb4_rpc.h crates/usb4-llama-rpc/include/usb4_rpc.h
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
@@ -50,7 +58,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show active-toolchain || rustup show
-      - name: Check and lint macOS crates
+      - name: Check, lint, and test macOS crates
         run: |
           cargo check --locked --workspace --exclude usb4-nccl-net --exclude usb4-ofi-provider --all-targets
           cargo clippy --locked --workspace --exclude usb4-nccl-net --exclude usb4-ofi-provider --all-targets -- -D warnings
+          cargo test --locked --workspace --exclude usb4-nccl-net --exclude usb4-ofi-provider

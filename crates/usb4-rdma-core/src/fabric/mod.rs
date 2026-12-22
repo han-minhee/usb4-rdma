@@ -20,7 +20,6 @@ mod route_table;
 mod routes;
 #[cfg(test)]
 mod tests;
-#[allow(unused_imports)]
 use route_table::*;
 
 type LocalRxCallback<'a> = &'a mut dyn FnMut(FrameHeader, &[u8]) -> Result<()>;

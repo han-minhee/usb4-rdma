@@ -8,11 +8,6 @@ use std::{
 };
 use usb4_rdma_core::{WcOpcode, WcStatus};
 
-#[allow(unused_imports)]
-use super::client::*;
-#[allow(unused_imports)]
-use super::helpers::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) fn run_server(
@@ -240,7 +235,6 @@ pub(super) fn handle_client(
                 size,
                 iters,
                 peer_rkey,
-                report_transfer_completion,
                 inflight,
             } => {
                 let r = rdma_state
@@ -285,12 +279,7 @@ pub(super) fn handle_client(
                     "expected RDMA duplex finish"
                 );
                 let bytes = (size as u64) * (iters as u64);
-                if report_transfer_completion {
-                    send_json(&mut writer, &ControlResp::RdmaDuplexTransferred { bytes })?;
-                    continue;
-                }
-                let crc = read_crc_mr(&r.mr, size, size)?;
-                send_done(&mut writer, crc, bytes)?;
+                send_json(&mut writer, &ControlResp::RdmaDuplexTransferred { bytes })?;
             }
             ControlReq::AllReduceTcp {
                 elems,

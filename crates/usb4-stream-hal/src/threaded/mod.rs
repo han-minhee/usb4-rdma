@@ -11,16 +11,12 @@ use std::{
 use usb4_proto::Result;
 
 mod rings;
-#[allow(unused_imports)]
 use rings::*;
 mod worker;
-#[allow(unused_imports)]
 use worker::*;
-mod transport;
-#[allow(unused_imports)]
-use transport::*;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 /// Offloads per-link `read()`, `write()`, `flush()`, and CRC32 encode/decode onto a
 /// dedicated OS thread communicating over lock-free cache-aligned SPSC rings.

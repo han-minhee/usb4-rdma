@@ -17,7 +17,6 @@ uring = ["dep:io-uring"]
 
 [dependencies]
 usb4-proto.workspace = true
-thiserror.workspace = true
 libc.workspace = true
 serde.workspace = true
 libloading.workspace = true

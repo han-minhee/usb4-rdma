@@ -5,7 +5,7 @@
 
 Userspace RDMA over direct USB4 or Thunderbolt cables (Linux `USB4STREAM`, macOS Thunderbolt RDMA via `librdma`, and cross-OS `USB4-IP` with automatic best-path selection). One daemon per host owns the endpoints and stripes traffic across cables.
 
-## Install v0.1.2
+## Install v0.1.3
 
 Add the SDK from your Rust project.
 
@@ -16,10 +16,10 @@ cargo add usb4-rdma
 Install the CLI and daemon with Rust 1.100 or later and a C toolchain.
 
 ```sh
-cargo install usb4-rdma-ctl --version 0.1.2 --locked
+cargo install usb4-rdma-ctl --version 0.1.3 --locked
 ```
 
-[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.2) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.2/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.2) · [Linux bundle](docs/RELEASE.md#install-the-linux-bundle)
+[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.3) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.3/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.3) · [Linux bundle](docs/RELEASE.md#install-the-linux-bundle)
 
 ![Clients and adapters use local IPC. The daemons communicate over USB4STREAM.](docs/usb4-rdma-topology.svg)
 

@@ -11,11 +11,7 @@ use usb4_rdma_core::ipc::*;
 use usb4_rdma_core::{AccessFlags, Error, pool::Pool};
 
 mod ffi;
-#[allow(unused_imports)]
-use ffi::*;
 mod ops;
-#[allow(unused_imports)]
-use ops::*;
 
 pub use ffi::accept;
 pub use ffi::close_listen;

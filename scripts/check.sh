@@ -4,6 +4,22 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Ensure no Git symlinks break Windows packaging and copied files stay in sync.
+if git ls-files -s | grep -q '^120000 '; then
+    echo "error: repository must not contain Git symlinks (mode 120000)" >&2
+    exit 1
+fi
+for lic in crates/*/LICENSE; do
+    if ! cmp -s LICENSE "$lic"; then
+        echo "error: $lic differs from root LICENSE" >&2
+        exit 1
+    fi
+done
+if ! cmp -s include/usb4_rpc.h crates/usb4-llama-rpc/include/usb4_rpc.h; then
+    echo "error: crates/usb4-llama-rpc/include/usb4_rpc.h differs from include/usb4_rpc.h" >&2
+    exit 1
+fi
+
 OS="$(uname -s)"
 if [ "$OS" = "Darwin" ]; then
     cargo fmt --all --check

@@ -404,16 +404,12 @@ pub mod verbs_ffi {
     }
 }
 mod discovery;
-#[allow(unused_imports)]
 use discovery::*;
 mod endpoint;
-#[allow(unused_imports)]
 use endpoint::*;
-mod transport;
-#[allow(unused_imports)]
-use transport::*;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 pub use discovery::RdmaDeviceInfo;
 pub use discovery::RdmaDiscoveryReport;

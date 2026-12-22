@@ -9,11 +9,6 @@ use usb4_proto::{
     protocol::{CHUNK, EAGER_INLINE_MAX, FLAG_HEADER_CRC, FrameHeader, HEADER, Packet},
 };
 
-#[allow(unused_imports)]
-use super::rings::*;
-#[allow(unused_imports)]
-use super::worker::*;
-#[allow(unused_imports)]
 use super::*;
 
 impl StreamTransport for ThreadedLink {

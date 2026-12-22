@@ -12,13 +12,6 @@ use usb4_proto::{
     protocol::{CHUNK, EAGER_INLINE_MAX, FrameHeader, HEADER, Kind, MAX_FRAME},
 };
 
-#[allow(unused_imports)]
-use super::transport::*;
-#[allow(unused_imports)]
-use super::worker::*;
-#[allow(unused_imports)]
-use super::*;
-
 pub(super) const RING_CAP: usize = 128;
 
 pub(super) const TX_RING_CAP: usize = 32;

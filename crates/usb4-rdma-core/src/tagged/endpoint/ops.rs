@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(unused_imports)]
 use super::*;
 
 impl Endpoint {

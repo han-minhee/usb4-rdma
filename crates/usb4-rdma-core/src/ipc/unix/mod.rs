@@ -11,14 +11,8 @@ use std::{
 };
 
 mod client;
-#[allow(unused_imports)]
-use client::*;
-mod server;
-#[allow(unused_imports)]
-use server::*;
 mod fd_pass;
-#[allow(unused_imports)]
-use fd_pass::*;
+mod server;
 #[cfg(test)]
 mod tests;
 

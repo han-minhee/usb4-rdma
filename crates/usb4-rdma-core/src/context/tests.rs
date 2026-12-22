@@ -1,4 +1,4 @@
-use super::*;
+use super::handles::resolve_default_socket;
 use std::ffi::OsString;
 use std::path::PathBuf;
 

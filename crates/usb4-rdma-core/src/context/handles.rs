@@ -19,9 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(unused_imports)]
 use super::inner::*;
-#[allow(unused_imports)]
 use super::*;
 
 /// Connection to a local `usb4-rdmad` daemon.

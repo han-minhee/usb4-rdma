@@ -15,8 +15,6 @@ use std::{
 };
 
 mod ops;
-#[allow(unused_imports)]
-use ops::*;
 
 const PEERS: usize = 8;
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3] - Unreleased
+
+### Highlights
+
+- **Zero-copy & pipelined data path**: Added zero-copy MR TX, express control rings, `io_uring` wakeups, FIFO pipelined sends in `usb4-rdma-core`, and pipelined RPC/NCCL rings with tuned `uring` defaults.
+- **Cross-platform packaging hygiene**: Replaced all 11 Git symlinks (`crates/*/LICENSE` and `crates/usb4-llama-rpc/include/usb4_rpc.h`) with byte-verified regular copies so Windows checkouts and `.crate` archives package full license and header files.
+- **API & codebase cleanup**: Removed the legacy `report_transfer_completion` duplex protocol shim, deprecated `--backend` CLI aliases (`thunderbolt-rdma`, `tcp`), and `tcp://` endpoint URI alias; removed 74 blanket glob-import shims and unused `thiserror` dependency in `usb4-stream-hal`; shared `usb4-rdma-ctl` helpers via library module and split daemon orchestration.
+
 ## [0.1.2] - 2026-12-18
 
 ### Highlights

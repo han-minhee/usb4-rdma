@@ -15,11 +15,6 @@ use usb4_proto::{
     protocol::{CHUNK, HEADER, MAX_FRAME, Packet},
 };
 
-#[allow(unused_imports)]
-use super::rings::*;
-#[allow(unused_imports)]
-use super::transport::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) struct WaitSpec<'a> {

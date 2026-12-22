@@ -4,12 +4,8 @@ use crate::ipc::*;
 use crate::{ChecksumMode, rdma::WcOpcode};
 use std::time::{Duration, Instant};
 
-mod inner;
-#[allow(unused_imports)]
-use inner::*;
 mod handles;
-#[allow(unused_imports)]
-use handles::*;
+mod inner;
 #[cfg(test)]
 mod tests;
 

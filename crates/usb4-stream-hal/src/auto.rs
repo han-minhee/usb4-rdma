@@ -5,7 +5,7 @@
 //!   upgrades to [`TransportKind::ThunderboltRdma`] when both sides support it, otherwise
 //!   falls back seamlessly to [`TransportKind::Usb4Ip`].
 //! - `rdma://<host>[:<port>][?dev=<rdma_dev>]`: requires RDMA Verbs after TCP bootstrap.
-//! - `usb4-ip://<host>[:<port>]` or `tcp://<host>[:<port>]`: forces [`TransportKind::Usb4Ip`].
+//! - `usb4-ip://<host>[:<port>]`: forces [`TransportKind::Usb4Ip`].
 //! - Any filesystem path (e.g. `/sys/kernel/config/thunderbolt/stream/...`): Linux `USB4STREAM`.
 
 use crate::{
@@ -86,13 +86,10 @@ pub fn parse_endpoint(raw: &str) -> Result<EndpointSpec> {
         let (addr, rdma_dev) = split_addr_and_dev(rest)?;
         return Ok(EndpointSpec::Rdma { addr, rdma_dev });
     }
-    if let Some(rest) = s
-        .strip_prefix("usb4-ip://")
-        .or_else(|| s.strip_prefix("tcp://"))
-    {
+    if let Some(rest) = s.strip_prefix("usb4-ip://") {
         if rest.contains('?') {
             return Err(Error::Config(format!(
-                "query parameters are not supported for usb4-ip/tcp endpoint: {raw}"
+                "query parameters are not supported for usb4-ip endpoint: {raw}"
             )));
         }
         let (addr, _) = split_addr_and_dev(rest)?;
@@ -159,21 +156,25 @@ impl LinkNegotiation {
         if b[0..4] != NEG_MAGIC {
             return Err(Error::Protocol("invalid link negotiation magic"));
         }
-        let version = u16::from_le_bytes(b[4..6].try_into().unwrap());
+        let version = u16::from_le_bytes([b[4], b[5]]);
         if version != NEG_VERSION {
             return Err(Error::Protocol("unsupported link negotiation version"));
         }
+        let mut gid = [0u8; 16];
+        gid.copy_from_slice(&b[20..36]);
         Ok(Self {
             mode: NegotiateMode::from_u8(b[6])?,
             flags: b[7],
-            qpn: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            psn: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            lid: u16::from_le_bytes(b[16..18].try_into().unwrap()),
+            qpn: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            psn: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            lid: u16::from_le_bytes([b[16], b[17]]),
             mtu: b[18],
             gid_index: b[19],
-            gid: b[20..36].try_into().unwrap(),
-            device_guid: u64::from_le_bytes(b[36..44].try_into().unwrap()),
-            speed_mbps: u32::from_le_bytes(b[44..48].try_into().unwrap()),
+            gid,
+            device_guid: u64::from_le_bytes([
+                b[36], b[37], b[38], b[39], b[40], b[41], b[42], b[43],
+            ]),
+            speed_mbps: u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
         })
     }
 
@@ -344,11 +345,12 @@ mod tests {
                 addr: "169.254.1.2:19400".into(),
             }
         );
-        assert_eq!(
-            parse_endpoint("tcp://10.0.0.1").unwrap(),
-            EndpointSpec::Usb4Ip {
-                addr: "10.0.0.1".into(),
-            }
+        assert!(
+            parse_endpoint("tcp://10.0.0.1").is_err()
+                || matches!(
+                    parse_endpoint("tcp://10.0.0.1"),
+                    Ok(EndpointSpec::Usb4Stream(_))
+                )
         );
         assert_eq!(
             parse_endpoint("/sys/kernel/config/thunderbolt/stream/0-1.0/u4rd").unwrap(),

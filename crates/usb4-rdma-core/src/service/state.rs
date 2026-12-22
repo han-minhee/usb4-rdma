@@ -7,9 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(unused_imports)]
-use super::ops::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(super) const LIMIT: usize = 2048;
