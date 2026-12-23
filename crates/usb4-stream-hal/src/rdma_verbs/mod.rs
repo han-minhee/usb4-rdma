@@ -522,7 +522,7 @@ impl VerbsApi {
         let mut lib = None;
         for path in candidates {
             // SAFETY: loading system RDMA verbs shared library from standard paths.
-            match unsafe { libloading::Library::new(path) } {
+            match unsafe { libloading::Library::new(*path) } {
                 Ok(l) => {
                     lib = Some(l);
                     break;
