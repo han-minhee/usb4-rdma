@@ -882,7 +882,6 @@ static int getinfo(uint32_t version, const char *node, const char *service, uint
         return -FI_ENODATA;
     const uint64_t tx_op_allowed = FI_COMPLETION | FI_INJECT | FI_TRANSMIT_COMPLETE | FI_DELIVERY_COMPLETE;
     const uint64_t rx_op_allowed = FI_COMPLETION | FI_PEEK | FI_CLAIM | FI_DISCARD;
-    const int supported_mr_mode = FI_MR_PROV_KEY | FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED;
     if (hints && ((hints->caps & ~caps) || hints->addr_format != FI_FORMAT_UNSPEC ||
                  (hints->ep_attr && ((hints->ep_attr->type != FI_EP_UNSPEC &&
                                       hints->ep_attr->type != FI_EP_RDM) ||
@@ -891,7 +890,7 @@ static int getinfo(uint32_t version, const char *node, const char *service, uint
                                           hints->domain_attr->threading != FI_THREAD_DOMAIN &&
                                           hints->domain_attr->threading != FI_THREAD_ENDPOINT) ||
                   hints->domain_attr->cq_data_size ||
-                  (hints->domain_attr->mr_mode & ~supported_mr_mode) ||
+                  (hints->domain_attr->mr_mode && !(hints->domain_attr->mr_mode & FI_MR_PROV_KEY)) ||
                   (hints->domain_attr->av_type != FI_AV_UNSPEC && hints->domain_attr->av_type != FI_AV_TABLE) ||
                   hints->domain_attr->data_progress == FI_PROGRESS_AUTO ||
                   hints->domain_attr->control_progress == FI_PROGRESS_AUTO)) ||
