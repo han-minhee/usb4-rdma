@@ -34,7 +34,7 @@ pub(crate) struct ContextInner {
     pub qp_send_seq: FastMap<u64, u64>,
     pub qp_ordered_ops: FastMap<u64, VecDeque<(u64, OrderedKind)>>,
     pub held_send_wcs: FastMap<u64, (u64, WorkCompletion)>,
-    pub recv_ordered_ops: FastMap<(u64, u64), VecDeque<u64>>,
+    pub recv_ordered_ops: FastMap<(u64, u64, bool), VecDeque<u64>>,
     pub held_recv_wcs: FastMap<u64, (u64, WorkCompletion)>,
     pub ops: Vec<PendingOp>,
     pub reap_slots: Vec<usize>,
@@ -77,12 +77,8 @@ impl ContextInner {
             OpKind::RdmaWrite { imm: Some(_), .. } => Some(OrderedKind::WriteImm),
             _ => None,
         };
-        let recv_tag = match op.kind {
-            OpKind::Recv {
-                tag,
-                standing: false,
-                ..
-            } => Some(tag),
+        let recv_key = match op.kind {
+            OpKind::Recv { tag, standing, .. } => Some((tag, standing)),
             _ => None,
         };
         self.ops.push(op);
@@ -91,9 +87,9 @@ impl ContextInner {
                 .entry(qp_id)
                 .or_default()
                 .push_back((id, kind));
-        } else if let Some(tag) = recv_tag {
+        } else if let Some((tag, standing)) = recv_key {
             self.recv_ordered_ops
-                .entry((qp_id, tag))
+                .entry((qp_id, tag, standing))
                 .or_default()
                 .push_back(id);
         }
@@ -302,13 +298,8 @@ impl ContextInner {
                     }
                     continue;
                 }
-                if let OpKind::Recv {
-                    tag,
-                    standing: false,
-                    ..
-                } = op.kind
-                {
-                    let key = (op.qp_id, tag);
+                if let OpKind::Recv { tag, standing, .. } = op.kind {
+                    let key = (op.qp_id, tag, standing);
                     let mut remove_q = false;
                     if let Some(q) = self.recv_ordered_ops.get_mut(&key) {
                         if q.front() == Some(&id) {
