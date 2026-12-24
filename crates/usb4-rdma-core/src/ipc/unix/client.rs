@@ -225,15 +225,12 @@ impl Client {
                 continue;
             }
             let s = self.map.slot(i)?;
-            if s.state.load(Ordering::Relaxed) != FREE {
+            if s.state.load(Ordering::Acquire) != FREE {
                 continue;
             }
-            if s.state
-                .compare_exchange(FREE, 7, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                continue;
-            }
+            // Single-owner client (&mut self, !Sync) exclusively claims FREE slots; the daemon
+            // only transitions POSTED/BUSY/CONSUMED slots and never mutates FREE.
+            s.state.store(7, Ordering::Relaxed);
             self.leased[i] = true;
             self.next_slot = (i + 1) & (SLOTS - 1);
             write_descriptor(s, d);
@@ -335,6 +332,59 @@ impl Client {
         }
         let s = self.map.slot(i)?;
         let d = descriptor(s);
+        s.state.store(FREE, Ordering::Release);
+        self.leased[i] = false;
+        Ok(d)
+    }
+
+    /// Copy inline completion payload (if `state == COMPLETE` and `FLAG_IPC_INLINE_READY`)
+    /// and release the slot with a single acquire read of `slot.state`.
+    pub(crate) fn finish_with_inline(
+        &mut self,
+        i: usize,
+        state: u32,
+        dst_addr: Option<usize>,
+        expected_len: Option<usize>,
+        cursor: &mut usize,
+        max_len: usize,
+    ) -> Result<Descriptor> {
+        if !matches!(state, COMPLETE | FAILED) {
+            return Err(Error::Protocol("request still active"));
+        }
+        if !self.leased.get(i).copied().unwrap_or(false) {
+            return Err(Error::Stale);
+        }
+        let s = self.map.slot(i)?;
+        let d = descriptor(s);
+        if state == COMPLETE
+            && (d.flags & FLAG_IPC_INLINE_READY) != 0
+            && let Some(addr) = dst_addr
+        {
+            d.validate()?;
+            let n = d.length as usize;
+            if let Some(win) = expected_len
+                && n != win
+            {
+                s.state.store(FREE, Ordering::Release);
+                self.leased[i] = false;
+                return Err(Error::Protocol("RDMA read inline payload length mismatch"));
+            }
+            if cursor.checked_add(n).is_none_or(|e| e > max_len) {
+                return Err(Error::Protocol("recv overflow"));
+            }
+            if n > 0 {
+                // SAFETY: caller acquired `COMPLETE` above, `dst_addr` stays writable until
+                // completion, and the application buffer is disjoint from the IPC arena.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        s.data.get().cast::<u8>(),
+                        (addr as *mut u8).add(*cursor),
+                        n,
+                    );
+                }
+                *cursor += n;
+            }
+        }
         s.state.store(FREE, Ordering::Release);
         self.leased[i] = false;
         Ok(d)

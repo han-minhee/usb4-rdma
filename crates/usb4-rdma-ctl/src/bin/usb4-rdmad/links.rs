@@ -286,35 +286,38 @@ fn open_emulated_link(
     );
     let path = dir.join(format!("link-{}.sock", l.id));
     let stream = usb4_sim::unix::open(&path, l.a == node, Duration::from_millis(c.timeout_ms))?;
-    let transport: Box<dyn StreamTransport> = if matches!(rt.backend, Backend::EmulatedUring) {
+    if matches!(rt.backend, Backend::EmulatedUring) {
         #[cfg(all(target_os = "linux", feature = "uring"))]
         {
-            let fd = std::os::fd::OwnedFd::from(stream);
-            Box::new(
-                usb4_stream_hal::uring::UringLink::from_file(
-                    std::fs::File::from(fd),
-                    caps,
-                    rt.sqpoll,
-                )?
-                .with_receive_capacity(rt.rx_cap),
-            )
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(stream));
+            if rt.threaded {
+                return Ok(Box::new(
+                    usb4_stream_hal::threaded::ThreadedLink::spawn_uring_pinned(
+                        file, caps, rt.spin_us, rt.sqpoll, None,
+                    )?
+                    .with_receive_capacity(rt.rx_cap),
+                ));
+            }
+            return Ok(Box::new(
+                usb4_stream_hal::uring::UringLink::from_file(file, caps, rt.sqpoll)?
+                    .with_receive_capacity(rt.rx_cap),
+            ));
         }
         #[cfg(not(all(target_os = "linux", feature = "uring")))]
         {
             anyhow::bail!("emulated-uring requires Linux with the uring feature");
         }
-    } else {
-        let fd = std::os::fd::OwnedFd::from(stream);
-        let file = usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
-        let raw = file.as_raw_fd();
-        let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
-        Box::new(
-            StreamLink::new(io, caps)
-                .with_raw_fd(raw)
-                .with_tx_capacity(64)
-                .with_receive_capacity(rt.rx_cap),
-        )
-    };
+    }
+    let fd = std::os::fd::OwnedFd::from(stream);
+    let file = usb4_stream_hal::stream::ReadyFile::from_file(std::fs::File::from(fd))?;
+    let raw = file.as_raw_fd();
+    let io: Box<dyn usb4_stream_hal::stream::StreamIo> = Box::new(file);
+    let transport: Box<dyn StreamTransport> = Box::new(
+        StreamLink::new(io, caps)
+            .with_raw_fd(raw)
+            .with_tx_capacity(64)
+            .with_receive_capacity(rt.rx_cap),
+    );
     let transport = if rt.threaded {
         Box::new(
             usb4_stream_hal::threaded::ThreadedLink::spawn(transport, rt.spin_us)?
@@ -337,19 +340,21 @@ fn open_native_link(
     if matches!(rt.backend, Backend::Uring) {
         #[cfg(all(target_os = "linux", feature = "uring"))]
         {
+            if rt.threaded {
+                let file = usb4_stream_hal::stream::open_device(&device)
+                    .with_context(|| format!("open USB4STREAM device {}", device.display()))?;
+                return Ok(Box::new(
+                    usb4_stream_hal::threaded::ThreadedLink::spawn_uring_pinned(
+                        file, caps, rt.spin_us, rt.sqpoll, pin_core,
+                    )?
+                    .with_receive_capacity(rt.rx_cap),
+                ));
+            }
             let link = usb4_stream_hal::uring::UringLink::open(&device, caps, rt.sqpoll)
                 .with_context(|| {
                     format!("open USB4STREAM device {} with io_uring", device.display())
                 })?;
-            let mut transport: Box<dyn StreamTransport> =
-                Box::new(link.with_receive_capacity(rt.rx_cap));
-            if rt.threaded {
-                transport = Box::new(
-                    usb4_stream_hal::threaded::ThreadedLink::spawn(transport, rt.spin_us)?
-                        .with_receive_capacity(rt.rx_cap),
-                );
-            }
-            Ok(transport)
+            Ok(Box::new(link.with_receive_capacity(rt.rx_cap)))
         }
         #[cfg(not(all(target_os = "linux", feature = "uring")))]
         {

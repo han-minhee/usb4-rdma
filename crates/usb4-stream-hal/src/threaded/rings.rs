@@ -28,6 +28,10 @@ pub(super) const RX_SLAB_COUNT: usize = 4;
 
 pub(super) const RX_SLAB_BYTES: usize = MAX_FRAME * 8;
 
+#[cfg(all(target_os = "linux", feature = "uring"))]
+// 4 x 4*MAX_FRAME = ~1.05 MiB per link, keeping 4 registered links under an 8 MiB RLIMIT_MEMLOCK.
+pub(super) const URING_RX_SLAB_BYTES: usize = MAX_FRAME * 4;
+
 #[repr(C, align(64))]
 pub(super) struct AlignedIndex {
     pub(super) val: AtomicUsize,

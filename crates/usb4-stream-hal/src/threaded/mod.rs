@@ -17,6 +17,8 @@ use worker::*;
 #[cfg(test)]
 mod tests;
 mod transport;
+#[cfg(all(target_os = "linux", feature = "uring"))]
+mod uring_worker;
 
 /// Offloads per-link `read()`, `write()`, `flush()`, and CRC32 encode/decode onto a
 /// dedicated OS thread communicating over lock-free cache-aligned SPSC rings.
@@ -106,47 +108,7 @@ impl ThreadedLink {
         poll_ready: bool,
         pin_core: Option<usize>,
     ) -> Result<Self> {
-        let tx_wake = WakeChannel::new()?;
-        let rx_wake = WakeChannel::new()?;
-        let ctrl_tx_slots: Vec<UnsafeCell<CtrlTxSlot>> = (0..CTRL_RING_CAP)
-            .map(|_| UnsafeCell::new(CtrlTxSlot::new()))
-            .collect();
-        let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..TX_RING_CAP)
-            .map(|_| UnsafeCell::new(DirectTxSlot::new()))
-            .collect();
-        let rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..RING_CAP)
-            .map(|_| UnsafeCell::new(DirectRxSlot::new()))
-            .collect();
-        let rx_slabs: Vec<Box<[UnsafeCell<u8>]>> = (0..RX_SLAB_COUNT)
-            .map(|_| {
-                (0..RX_SLAB_BYTES)
-                    .map(|_| UnsafeCell::new(0u8))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            })
-            .collect();
-        let rings = Arc::new(DirectRings {
-            ctrl_tx_head: AlignedIndex::new(0),
-            ctrl_tx_tail: AlignedIndex::new(0),
-            ctrl_tx_slots: ctrl_tx_slots.into_boxed_slice(),
-            tx_head: AlignedIndex::new(0),
-            tx_tail: AlignedIndex::new(0),
-            tx_slots: tx_slots.into_boxed_slice(),
-            rx_head: AlignedIndex::new(0),
-            rx_tail: AlignedIndex::new(0),
-            rx_slots: rx_slots.into_boxed_slice(),
-            rx_slabs: rx_slabs.into_boxed_slice(),
-            slab_live: std::array::from_fn(|_| AlignedIndex::new(0)),
-            tx_completed_bytes: AtomicU64::new(0),
-            worker_sleeping: AtomicBool::new(false),
-            service_sleeping: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            error: AtomicBool::new(false),
-            cause: Mutex::new(None),
-            tx_wake,
-            rx_wake,
-        });
+        let rings = Self::alloc_direct_rings(RX_SLAB_BYTES)?;
         let r = rings.clone();
         let handle = thread::Builder::new()
             .name(format!("u4rd-link-{}", caps.peer))
@@ -174,6 +136,126 @@ impl ThreadedLink {
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
             handle: Some(handle),
         })
+    }
+
+    /// Spawn a zero-copy `io_uring` worker directly over an opened stream descriptor.
+    ///
+    /// Keeps express control TX ahead of bulk TX, submits zero-copy UMA MR payloads via
+    /// scatter-gather `Writev` (`TxBufferRef` held until the write CQE retires), and reads
+    /// directly into registered `rx_slabs` via `ReadFixed` without an intermediate payload copy.
+    #[cfg(all(target_os = "linux", feature = "uring"))]
+    pub fn spawn_uring_pinned(
+        file: std::fs::File,
+        mut caps: LinkCapabilities,
+        spin_us: u64,
+        sqpoll: bool,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: FD remains owned; fcntl updates its file-status flags.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: live FD and validated existing flags.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        caps.fixed_buffers = true;
+        caps.sqpoll = sqpoll;
+        let rings = Self::alloc_direct_rings(URING_RX_SLAB_BYTES)?;
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let r = rings.clone();
+        let handle = thread::Builder::new()
+            .name(format!("u4rd-uring-{}", caps.peer))
+            .spawn(move || {
+                // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+                }
+                if let Some(cpu) = pin_core {
+                    crate::affinity::pin_current_thread(cpu);
+                }
+                let mut state = match uring_worker::UringWorker::new(file, r.clone(), sqpoll) {
+                    Ok(s) => {
+                        let _ = init_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = state.run(spin_us) {
+                    *r.cause.lock().unwrap() = Some(e);
+                    r.error.store(true, Ordering::Release);
+                    r.rx_wake.wake();
+                }
+                state.shutdown();
+            })?;
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                caps,
+                mode: RingKind::Direct(rings),
+                cached_tx_head: Cell::new(0),
+                cached_ctrl_tx_head: Cell::new(0),
+                next_tx_id: 1,
+                pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+                handle: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(usb4_proto::Error::Disconnected)
+            }
+        }
+    }
+
+    fn alloc_direct_rings(rx_slab_bytes: usize) -> Result<Arc<DirectRings>> {
+        let tx_wake = WakeChannel::new()?;
+        let rx_wake = WakeChannel::new()?;
+        let ctrl_tx_slots: Vec<UnsafeCell<CtrlTxSlot>> = (0..CTRL_RING_CAP)
+            .map(|_| UnsafeCell::new(CtrlTxSlot::new()))
+            .collect();
+        let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..TX_RING_CAP)
+            .map(|_| UnsafeCell::new(DirectTxSlot::new()))
+            .collect();
+        let rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..RING_CAP)
+            .map(|_| UnsafeCell::new(DirectRxSlot::new()))
+            .collect();
+        let rx_slabs: Vec<Box<[UnsafeCell<u8>]>> = (0..RX_SLAB_COUNT)
+            .map(|_| {
+                (0..rx_slab_bytes)
+                    .map(|_| UnsafeCell::new(0u8))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .collect();
+        Ok(Arc::new(DirectRings {
+            ctrl_tx_head: AlignedIndex::new(0),
+            ctrl_tx_tail: AlignedIndex::new(0),
+            ctrl_tx_slots: ctrl_tx_slots.into_boxed_slice(),
+            tx_head: AlignedIndex::new(0),
+            tx_tail: AlignedIndex::new(0),
+            tx_slots: tx_slots.into_boxed_slice(),
+            rx_head: AlignedIndex::new(0),
+            rx_tail: AlignedIndex::new(0),
+            rx_slots: rx_slots.into_boxed_slice(),
+            rx_slabs: rx_slabs.into_boxed_slice(),
+            slab_live: std::array::from_fn(|_| AlignedIndex::new(0)),
+            tx_completed_bytes: AtomicU64::new(0),
+            worker_sleeping: AtomicBool::new(false),
+            service_sleeping: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            error: AtomicBool::new(false),
+            cause: Mutex::new(None),
+            tx_wake,
+            rx_wake,
+        }))
     }
 }
 

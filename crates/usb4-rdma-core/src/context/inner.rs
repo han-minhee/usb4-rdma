@@ -209,14 +209,19 @@ impl ContextInner {
         let mut ops = std::mem::take(&mut self.ops);
         let mut finished = std::mem::take(&mut self.finished_ops);
         let mut timed_out_mr_live = false;
+        let single_op = ops.len() == 1;
         let result = (|| {
             for op in &mut ops {
                 let id = op.id;
-                let ordered_kind = match op.kind {
-                    OpKind::Send { .. } => Some(OrderedKind::Send),
-                    OpKind::RdmaWrite { imm: None, .. } => Some(OrderedKind::Write),
-                    OpKind::RdmaWrite { imm: Some(_), .. } => Some(OrderedKind::WriteImm),
-                    _ => None,
+                let ordered_kind = if single_op {
+                    None
+                } else {
+                    match op.kind {
+                        OpKind::Send { .. } => Some(OrderedKind::Send),
+                        OpKind::RdmaWrite { imm: None, .. } => Some(OrderedKind::Write),
+                        OpKind::RdmaWrite { imm: Some(_), .. } => Some(OrderedKind::WriteImm),
+                        _ => None,
+                    }
                 };
                 if let Some(kind) = ordered_kind
                     && !self.can_step_ordered(op.qp_id, id, kind)
@@ -529,32 +534,23 @@ impl ContextInner {
                             self.client.consume(slot)?;
                             return Ok(None);
                         }
-                        COMPLETE | FAILED => {
-                            if self.client.state(slot)? == COMPLETE
-                                && mr_id == 0
-                                && let LocalTarget::RawPtr { addr } = op.target
-                            {
-                                let (payload, inline_d) = self.client.completed_payload(slot)?;
-                                if inline_d.flags & FLAG_IPC_INLINE_READY != 0
-                                    && !payload.is_empty()
-                                {
-                                    let n = payload.len();
-                                    if op.cursor.checked_add(n).is_none_or(|e| e > op.total_len) {
-                                        return Err(Error::Protocol("recv overflow"));
-                                    }
-                                    // SAFETY: application target remains writable until completion
-                                    // and is disjoint from the IPC shared-memory slot.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            payload.as_ptr(),
-                                            (addr as *mut u8).add(op.cursor),
-                                            n,
-                                        );
-                                    }
-                                    op.cursor += n;
+                        state @ (COMPLETE | FAILED) => {
+                            let dst_addr = if mr_id == 0 {
+                                match op.target {
+                                    LocalTarget::RawPtr { addr } => Some(addr),
+                                    LocalTarget::SharedMr { .. } => None,
                                 }
-                            }
-                            let d = self.client.finish(slot)?;
+                            } else {
+                                None
+                            };
+                            let d = self.client.finish_with_inline(
+                                slot,
+                                state,
+                                dst_addr,
+                                None,
+                                &mut op.cursor,
+                                op.total_len,
+                            )?;
                             op.slot = None;
                             if d.status != STATUS_OK {
                                 return Ok(Some(WorkCompletion {
@@ -772,33 +768,26 @@ impl ContextInner {
                             self.client.consume(slot)?;
                             i += 1;
                         }
-                        COMPLETE | FAILED => {
-                            let state = self.client.state(slot)?;
-                            if state == COMPLETE
-                                && let LocalTarget::RawPtr { addr } = op.target
-                            {
-                                let (payload, inline_d) = self.client.completed_payload(slot)?;
-                                if inline_d.flags & FLAG_IPC_INLINE_READY != 0 {
-                                    if payload.len() != win {
-                                        let _ = self.client.finish(slot);
-                                        op.in_flight.remove(i);
-                                        return Err(Error::Protocol(
-                                            "RDMA read inline payload length mismatch",
-                                        ));
-                                    }
-                                    if win > 0 {
-                                        // SAFETY: borrowed destination stays valid until completion.
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(
-                                                payload.as_ptr(),
-                                                (addr as *mut u8).add(off),
-                                                win,
-                                            );
-                                        }
-                                    }
+                        state @ (COMPLETE | FAILED) => {
+                            let dst_addr = match op.target {
+                                LocalTarget::RawPtr { addr } => Some(addr),
+                                LocalTarget::SharedMr { .. } => None,
+                            };
+                            let mut cur = off;
+                            let d = match self.client.finish_with_inline(
+                                slot,
+                                state,
+                                dst_addr,
+                                Some(win),
+                                &mut cur,
+                                off + win,
+                            ) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    op.in_flight.remove(i);
+                                    return Err(e);
                                 }
-                            }
-                            let d = self.client.finish(slot)?;
+                            };
                             op.in_flight.remove(i);
                             op.started = now;
                             if d.status != STATUS_OK {

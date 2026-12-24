@@ -70,15 +70,14 @@ pub struct UringLink {
     rings_enabled: bool,
     file: File,
     registered_fd: bool,
-    // Ping-pong registered buffers: indices 0, 1 for TX; 2, 3 for RX (1.575 MiB total per link).
+    // Ping-pong registered TX buffers (indices 0, 1) and one RX buffer (index 2).
     tx: [Option<Arc<RegisteredBuffer>>; 2],
-    rx: [Option<Arc<RegisteredBuffer>>; 2],
+    rx: Option<Arc<RegisteredBuffer>>,
     caps: LinkCapabilities,
     tx_fill: usize,
     tx_flight: Option<usize>,
     tx_len: [usize; 2],
     tx_pos: [usize; 2],
-    rx_cur: usize,
     framer: Framer,
     active: [bool; 4],
     cancel_sent: [bool; 4],
@@ -138,7 +137,6 @@ impl UringLink {
         let tx0 = RegisteredBuffer::new(MAX_FRAME * TX_HALF_CAP);
         let tx1 = RegisteredBuffer::new(MAX_FRAME * TX_HALF_CAP);
         let rx0 = RegisteredBuffer::new(MAX_FRAME * RX_HALF_CAP);
-        let rx1 = RegisteredBuffer::new(MAX_FRAME * RX_HALF_CAP);
         let registered_fd = if rings_enabled {
             let iov = [
                 libc::iovec {
@@ -152,10 +150,6 @@ impl UringLink {
                 libc::iovec {
                     iov_base: rx0.pointer.as_ptr().cast(),
                     iov_len: rx0.size,
-                },
-                libc::iovec {
-                    iov_base: rx1.pointer.as_ptr().cast(),
-                    iov_len: rx1.size,
                 },
             ];
             // SAFETY: boxed allocations are stable and retained until every I/O is
@@ -174,13 +168,12 @@ impl UringLink {
             file,
             registered_fd,
             tx: [Some(tx0), Some(tx1)],
-            rx: [Some(rx0), Some(rx1)],
+            rx: Some(rx0),
             caps,
             tx_fill: 0,
             tx_flight: None,
             tx_len: [0, 0],
             tx_pos: [0, 0],
-            rx_cur: 0,
             framer: Framer::default(),
             active: [false; 4],
             cancel_sent: [false; 4],
@@ -205,8 +198,7 @@ impl UringLink {
         let ring = self.ring.as_ref().ok_or(Error::Disconnected)?;
         let tx0 = self.tx[0].as_ref().ok_or(Error::Disconnected)?;
         let tx1 = self.tx[1].as_ref().ok_or(Error::Disconnected)?;
-        let rx0 = self.rx[0].as_ref().ok_or(Error::Disconnected)?;
-        let rx1 = self.rx[1].as_ref().ok_or(Error::Disconnected)?;
+        let rx0 = self.rx.as_ref().ok_or(Error::Disconnected)?;
         let iov = [
             libc::iovec {
                 iov_base: tx0.pointer.as_ptr().cast(),
@@ -219,10 +211,6 @@ impl UringLink {
             libc::iovec {
                 iov_base: rx0.pointer.as_ptr().cast(),
                 iov_len: rx0.size,
-            },
-            libc::iovec {
-                iov_base: rx1.pointer.as_ptr().cast(),
-                iov_len: rx1.size,
             },
         ];
         // SAFETY: allocations remain live and pinned until unregistered or quarantined in Drop.
@@ -287,18 +275,17 @@ impl UringLink {
         Ok(())
     }
 
-    fn build_read_sqe(&self, buf_idx: usize, offset: usize, len: u32) -> squeue::Entry {
-        let rx = self.rx[buf_idx].as_ref().unwrap();
-        // SAFETY: caller guarantees `offset <= rx.size` and this RX half is idle.
+    fn build_read_sqe(&self, offset: usize, len: u32) -> squeue::Entry {
+        let rx = self.rx.as_ref().unwrap();
+        // SAFETY: caller guarantees `offset <= rx.size` and the RX buffer is idle.
         let ptr = unsafe { rx.pointer.as_ptr().add(offset) };
-        let reg_idx = (2 + buf_idx) as u16;
         if self.registered_fd {
-            opcode::ReadFixed::new(types::Fixed(0), ptr, len, reg_idx)
+            opcode::ReadFixed::new(types::Fixed(0), ptr, len, 2)
                 .offset(u64::MAX)
                 .build()
                 .user_data(1)
         } else {
-            opcode::ReadFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, reg_idx)
+            opcode::ReadFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, 2)
                 .offset(u64::MAX)
                 .build()
                 .user_data(1)
@@ -359,23 +346,22 @@ impl UringLink {
         }
         let mut pushed = false;
         if allow_rx && !self.active[0] && !self.active[2] {
-            let rx_idx = self.rx_cur;
-            let rx = self.rx[rx_idx].as_ref().unwrap();
-            // SAFETY: no active ReadFixed on `rx_idx` and no borrowed frames live across `schedule()`.
+            let rx = self.rx.as_ref().unwrap();
+            // SAFETY: no active ReadFixed on `rx` and no borrowed frames live across `schedule()`.
             unsafe { rx.mutate(0..rx.size, |bytes| self.framer.compact(bytes)) };
             let end = self.framer.end();
             let capacity = rx.size;
             if capacity > end {
                 let len = (capacity - end) as u32;
-                let lease = self.rx[rx_idx].clone();
+                let lease = self.rx.clone();
                 if self.wait[0] {
                     self.poll_failed[0] = false;
                     let poll_entry = self.build_poll_sqe(libc::POLLIN, 3, true);
-                    let read_entry = self.build_read_sqe(rx_idx, end, len);
+                    let read_entry = self.build_read_sqe(end, len);
                     self.push(poll_entry, 2, None)?;
                     self.push(read_entry, 0, lease)?;
                 } else {
-                    let read_entry = self.build_read_sqe(rx_idx, end, len);
+                    let read_entry = self.build_read_sqe(end, len);
                     self.push(read_entry, 0, lease)?;
                 }
                 pushed = true;
@@ -470,7 +456,7 @@ impl UringLink {
                         self.closed = true;
                         continue;
                     }
-                    let rx_size = self.rx[self.rx_cur].as_ref().unwrap().size;
+                    let rx_size = self.rx.as_ref().unwrap().size;
                     if let Err(error) = self.framer.filled(result as usize, rx_size) {
                         first_error.get_or_insert(error);
                     }
@@ -546,6 +532,10 @@ impl StreamTransport for UringLink {
 
     fn has_pending_rx(&self) -> bool {
         !self.completed.is_empty() || !self.framer.is_empty()
+    }
+
+    fn spins_in_userspace(&self) -> bool {
+        true
     }
 
     fn can_submit_direct(&self) -> bool {
@@ -671,9 +661,8 @@ impl StreamTransport for UringLink {
         }
         let mut rx_drained = false;
         while count < max && !self.active[0] {
-            let rx_idx = self.rx_cur;
             // SAFETY: the original read CQE retired before this borrow, and scheduling is deferred.
-            let bytes = unsafe { self.rx[rx_idx].as_ref().unwrap().bytes() };
+            let bytes = unsafe { self.rx.as_ref().unwrap().bytes() };
             let Some((header, payload)) = self.framer.frame(bytes)? else {
                 rx_drained = true;
                 break;
@@ -805,10 +794,8 @@ impl Drop for UringLink {
                     std::mem::forget(b);
                 }
             }
-            for slot in &mut self.rx {
-                if let Some(b) = slot.take() {
-                    std::mem::forget(b);
-                }
+            if let Some(b) = self.rx.take() {
+                std::mem::forget(b);
             }
             self.ring.take();
         }

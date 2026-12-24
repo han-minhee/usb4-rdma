@@ -1,9 +1,6 @@
-//! Bounded lazy-unpinning LRU registration cache for GPU/UMA memory regions.
+//! Bounded lazy-unpinning O(1) LRU registration cache for GPU/UMA memory regions.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    hash::Hash,
-};
+use std::{collections::HashMap, hash::Hash};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
@@ -12,13 +9,23 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
-/// Bounded LRU cache retaining pinned/registered buffers across repeated collective steps.
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) LRU cache retaining pinned/registered buffers across repeated collective steps.
 /// Entries stay pinned until displaced by capacity pressure, explicitly invalidated, or dropped.
 /// Capacity is clamped to at least 1.
 pub struct RegistrationCache<K, V> {
     capacity: usize,
-    entries: HashMap<K, V>,
-    lru: VecDeque<K>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     stats: CacheStats,
 }
 
@@ -27,8 +34,11 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
         let capacity = capacity.max(1);
         Self {
             capacity,
-            entries: HashMap::with_capacity(capacity),
-            lru: VecDeque::with_capacity(capacity),
+            index: HashMap::with_capacity(capacity),
+            nodes: Vec::with_capacity(capacity),
+            free: Vec::with_capacity(capacity),
+            head: None,
+            tail: None,
             stats: CacheStats::default(),
         }
     }
@@ -38,32 +48,99 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     pub fn stats(&self) -> CacheStats {
         self.stats
     }
 
-    fn touch(&mut self, key: &K) {
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("live LRU node");
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                self.nodes[p].as_mut().expect("live prev node").next = next;
+            }
+            None => self.head = next,
         }
-        self.lru.push_back(key.clone());
+        match next {
+            Some(n) => {
+                self.nodes[n].as_mut().expect("live next node").prev = prev;
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_back(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let node = self.nodes[idx].as_mut().expect("live LRU node");
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(t) => {
+                self.nodes[t].as_mut().expect("live tail node").next = Some(idx);
+            }
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_back(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_back(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) -> LruNode<K, V> {
+        self.detach(idx);
+        let node = self.nodes[idx].take().expect("live LRU node");
+        self.free.push(idx);
+        node
+    }
+
+    fn alloc_slot(&mut self, key: K, value: V) -> usize {
+        let node = LruNode {
+            key,
+            value,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_back(idx);
+        idx
+    }
+
+    fn evict_lru(&mut self) -> Option<(K, V)> {
+        let oldest = self.head?;
+        let node = self.remove_slot(oldest);
+        self.index.remove(&node.key);
+        self.stats.evictions += 1;
+        Some((node.key, node.value))
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        if self.entries.contains_key(key) {
-            self.stats.hits += 1;
-            self.touch(key);
-            self.entries.get(key)
-        } else {
-            None
-        }
+        let idx = *self.index.get(key)?;
+        self.stats.hits += 1;
+        self.move_to_back(idx);
+        self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
     pub fn get_or_insert_with<E>(
@@ -71,55 +148,64 @@ impl<K: Eq + Hash + Clone, V> RegistrationCache<K, V> {
         key: K,
         create: impl FnOnce() -> Result<V, E>,
     ) -> Result<&V, E> {
-        if self.entries.contains_key(&key) {
+        if let Some(&idx) = self.index.get(&key) {
             self.stats.hits += 1;
-            self.touch(&key);
-            return Ok(self.entries.get(&key).expect("key present"));
+            self.move_to_back(idx);
+            return Ok(&self.nodes[idx].as_ref().expect("key present").value);
         }
         self.stats.misses += 1;
-        if self.entries.len() >= self.capacity
-            && let Some(oldest) = self.lru.pop_front()
-            && self.entries.remove(&oldest).is_some()
-        {
-            self.stats.evictions += 1;
+        if self.index.len() >= self.capacity {
+            let _ = self.evict_lru();
         }
         let value = create()?;
-        self.lru.push_back(key.clone());
-        self.entries.insert(key.clone(), value);
-        Ok(self.entries.get(&key).expect("inserted"))
+        let idx = self.alloc_slot(key.clone(), value);
+        self.index.insert(key, idx);
+        Ok(&self.nodes[idx].as_ref().expect("inserted").value)
     }
 
     /// Insert or replace an entry, returning any replaced value or LRU-evicted `(key, value)`.
     pub fn put(&mut self, key: K, value: V) -> Option<(K, V)> {
-        self.touch(&key);
-        if let Some(previous) = self.entries.insert(key.clone(), value) {
+        if let Some(&idx) = self.index.get(&key) {
+            let previous = std::mem::replace(
+                &mut self.nodes[idx].as_mut().expect("live LRU node").value,
+                value,
+            );
+            self.move_to_back(idx);
             return Some((key, previous));
         }
-        if self.entries.len() > self.capacity
-            && let Some(oldest) = self.lru.pop_front()
-            && let Some(evicted) = self.entries.remove(&oldest)
-        {
-            self.stats.evictions += 1;
-            return Some((oldest, evicted));
-        }
-        None
+        let evicted = if self.index.len() >= self.capacity {
+            self.evict_lru()
+        } else {
+            None
+        };
+        let idx = self.alloc_slot(key.clone(), value);
+        self.index.insert(key, idx);
+        evicted
     }
 
     pub fn invalidate(&mut self, key: &K) -> Option<V> {
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
-        }
-        self.entries.remove(key)
+        let idx = self.index.remove(key)?;
+        Some(self.remove_slot(idx).value)
     }
 
     pub fn take_all(&mut self) -> Vec<(K, V)> {
-        self.lru.clear();
-        self.entries.drain().collect()
+        self.index.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+        self.nodes
+            .drain(..)
+            .flatten()
+            .map(|n| (n.key, n.value))
+            .collect()
     }
 
     pub fn clear(&mut self) {
-        self.lru.clear();
-        self.entries.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
     }
 }
 

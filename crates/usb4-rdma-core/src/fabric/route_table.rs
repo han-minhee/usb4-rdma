@@ -55,7 +55,11 @@ impl Port {
             .sum::<u64>()
             * CHUNK as u64
             + self.inflight_bytes;
-        ((queued as u128).saturating_mul(self.cost_scale_fp as u128) >> 20) as u64
+        if let Some(prod) = queued.checked_mul(self.cost_scale_fp) {
+            prod >> 20
+        } else {
+            ((queued as u128).saturating_mul(self.cost_scale_fp as u128) >> 20) as u64
+        }
     }
 }
 

@@ -149,6 +149,12 @@ pub trait StreamTransport: Send {
 
     fn drain_wake_fd(&self) {}
 
+    /// True when polling inspects userspace rings (e.g. `io_uring` CQs) without
+    /// calling a blocking or contended kernel syscall.
+    fn spins_in_userspace(&self) -> bool {
+        false
+    }
+
     fn poll_fast_batch(
         &mut self,
         max: usize,
