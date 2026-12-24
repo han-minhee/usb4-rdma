@@ -196,8 +196,29 @@ impl ServiceState {
         &mut self,
         ci: usize,
         si: usize,
+        d: Descriptor,
+        status: i32,
+    ) -> Result<()> {
+        self.complete_inner(ci, si, d, status, true)
+    }
+
+    pub(super) fn complete_unindexed(
+        &mut self,
+        ci: usize,
+        si: usize,
+        d: Descriptor,
+        status: i32,
+    ) -> Result<()> {
+        self.complete_inner(ci, si, d, status, false)
+    }
+
+    fn complete_inner(
+        &mut self,
+        ci: usize,
+        si: usize,
         mut d: Descriptor,
         status: i32,
+        remove_index: bool,
     ) -> Result<()> {
         if !self.pipe_sends.is_empty() {
             self.pipe_sends.remove(&(ci, si));
@@ -209,22 +230,24 @@ impl ServiceState {
             if j.mr_pinned {
                 self.finish_mr_operation(ci, d.local_mr_id);
             }
-            if j.d.op == OP_RECV && matches!(j.phase, 1 | 3) {
-                self.recv_index
-                    .remove(&(j.d.peer, j.d.connection, j.d.request));
-            } else if j.d.op == OP_SEND && j.phase == 3 {
-                self.send_index.remove(&(
-                    j.d.peer,
-                    j.d.connection,
-                    j.d.request,
-                    j.d.offset + j.cursor as u64,
-                ));
-            } else if j.d.op == OP_RDMA_READ && j.phase == 1 {
-                self.read_index
-                    .remove(&(j.d.peer, j.d.connection, j.d.request));
-            } else if j.d.op == OP_RDMA_WRITE && j.phase == 1 {
-                self.write_index
-                    .remove(&(j.d.peer, j.d.connection, j.d.request));
+            if remove_index {
+                if j.d.op == OP_RECV && matches!(j.phase, 1 | 3) {
+                    self.recv_index
+                        .remove(&(j.d.peer, j.d.connection, j.d.request));
+                } else if j.d.op == OP_SEND && j.phase == 3 {
+                    self.send_index.remove(&(
+                        j.d.peer,
+                        j.d.connection,
+                        j.d.request,
+                        j.d.offset + j.cursor as u64,
+                    ));
+                } else if j.d.op == OP_RDMA_READ && j.phase == 1 {
+                    self.read_index
+                        .remove(&(j.d.peer, j.d.connection, j.d.request));
+                } else if j.d.op == OP_RDMA_WRITE && j.phase == 1 {
+                    self.write_index
+                        .remove(&(j.d.peer, j.d.connection, j.d.request));
+                }
             }
         }
         d.status = status;
@@ -477,7 +500,7 @@ impl ServiceState {
             self.recv_index.remove(&key);
             j.d.offset = j.d.total;
             j.d.length = 0;
-            self.complete(ci, si, j.d, STATUS_OK)?;
+            self.complete_unindexed(ci, si, j.d, STATUS_OK)?;
         }
         Ok(())
     }
@@ -621,7 +644,7 @@ impl ServiceState {
                             reply.offset = j.d.total;
                             reply.length = 0;
                         }
-                        self.complete(ci, si, reply, STATUS_OK)?;
+                        self.complete_unindexed(ci, si, reply, STATUS_OK)?;
                         return Ok(());
                     }
                     j.phase = 1;
@@ -686,7 +709,7 @@ impl ServiceState {
                         ack.aux = j.d.length as u64;
                         Self::push(&mut self.outgoing, ack)?;
                         j.d.offset += j.d.length as u64;
-                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        self.complete_unindexed(ci, si, j.d, STATUS_OK)?;
                         return Ok(());
                     }
                     j.phase = 2;
@@ -809,7 +832,7 @@ impl ServiceState {
                         if h.aux != j.d.length as u64 {
                             return Err(Error::Protocol("RDMA write ACK size"));
                         }
-                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        self.complete_unindexed(ci, si, j.d, STATUS_OK)?;
                         return Ok(());
                     }
                     if self.rdma_write_acks.len() >= LIMIT {
@@ -942,7 +965,7 @@ impl ServiceState {
                 if j.cursor == window {
                     self.read_index.remove(&key);
                     if j.d.local_mr_id != 0 || (j.d.flags & FLAG_IPC_INLINE_READY) != 0 {
-                        self.complete(ci, si, j.d, STATUS_OK)?;
+                        self.complete_unindexed(ci, si, j.d, STATUS_OK)?;
                         return Ok(());
                     } else {
                         j.phase = 2;

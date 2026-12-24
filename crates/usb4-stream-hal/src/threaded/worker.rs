@@ -1,5 +1,5 @@
 use crate::os::{drain_fd, wait_fds, wake_fd};
-use crate::{Event, FastPoll, StreamTransport};
+use crate::{Event, StreamTransport};
 use std::{
     collections::VecDeque,
     os::fd::{AsRawFd, RawFd},
@@ -124,6 +124,7 @@ pub(super) fn worker_loop(
     let mut spinning = true;
     let link_fd = backend.raw_fd();
     let busy_poll = link_fd.is_none();
+    let userspace_spin = backend.spins_in_userspace();
     let tx_wake = r.tx_wake.read_fd();
     let rx_wake = r.rx_wake.write_fd();
     let mut idle_spins: u32 = 0;
@@ -170,80 +171,79 @@ pub(super) fn worker_loop(
             continue;
         }
 
-        let mut rx_t = r.rx_tail.val.load(Ordering::Relaxed);
+        let rx_h = r.rx_head.val.load(Ordering::Acquire);
+        let start_rx_t = r.rx_tail.val.load(Ordering::Relaxed);
+        let avail_rx = RING_CAP
+            .saturating_sub(start_rx_t.wrapping_sub(rx_h))
+            .min(64);
         let mut pushed_rx = false;
-        for _ in 0..64 {
-            let rx_h = r.rx_head.val.load(Ordering::Acquire);
-            if rx_t.wrapping_sub(rx_h) >= RING_CAP {
-                break;
-            }
-            let idx = rx_t & (RING_CAP - 1);
-            // SAFETY: Worker exclusively writes free rx_slots[rx_tail] before publishing rx_tail.
-            let slot = unsafe { &mut *r.rx_slots[idx].get() };
-            let mut delivered_inline = false;
-            let mut fast_res = None;
-            let fast = backend.poll_fast(&mut |h, payload| {
-                if payload.len() > CHUNK {
-                    return Ok(false);
+        if avail_rx > 0 {
+            let rx_t = std::cell::Cell::new(start_rx_t);
+            let pushed = std::cell::Cell::new(false);
+            let mut on_rx =
+                |h: usb4_proto::protocol::FrameHeader, payload: &[u8]| -> Result<bool> {
+                    if payload.len() > CHUNK {
+                        return Ok(false);
+                    }
+                    let cur = rx_t.get();
+                    let idx = cur & (RING_CAP - 1);
+                    // SAFETY: Worker exclusively writes free rx_slots[cur] within avail_rx
+                    // before publishing rx_tail.
+                    let slot = unsafe { &mut *r.rx_slots[idx].get() };
+                    slot.kind = RxKind::Frame;
+                    slot.header = h;
+                    slot.len = payload.len();
+                    slot.payload[..payload.len()].copy_from_slice(payload);
+                    rx_t.set(cur.wrapping_add(1));
+                    pushed.set(true);
+                    Ok(true)
+                };
+            let mut on_event = |ev: Event| -> Result<()> {
+                let cur = rx_t.get();
+                let idx = cur & (RING_CAP - 1);
+                // SAFETY: Worker exclusively writes free rx_slots[cur] within avail_rx
+                // before publishing rx_tail.
+                let slot = unsafe { &mut *r.rx_slots[idx].get() };
+                match ev {
+                    Event::Sent(id, bytes) => {
+                        let (expected, outer) = pending_ids
+                            .pop_front()
+                            .ok_or(Error::Protocol("unexpected link completion"))?;
+                        if id != expected {
+                            return Err(Error::Protocol("link completion order"));
+                        }
+                        slot.id = outer;
+                        slot.kind = RxKind::Sent;
+                        slot.len = bytes;
+                    }
+                    Event::Received(p) => {
+                        let d = p.data();
+                        slot.kind = RxKind::Frame;
+                        slot.header = p.header;
+                        slot.len = d.len();
+                        slot.payload[..d.len()].copy_from_slice(d);
+                    }
+                    Event::Closed => {
+                        slot.kind = RxKind::Closed;
+                    }
                 }
-                slot.kind = RxKind::Frame;
-                slot.header = h;
-                slot.len = payload.len();
-                slot.payload[..payload.len()].copy_from_slice(payload);
-                delivered_inline = true;
-                Ok(true)
-            })?;
-            if !delivered_inline {
-                fast_res = Some(fast);
-            }
-            if delivered_inline {
-                rx_t = rx_t.wrapping_add(1);
+                rx_t.set(cur.wrapping_add(1));
+                pushed.set(true);
+                Ok(())
+            };
+            let batch_res = backend.poll_fast_batch(avail_rx, &mut on_rx, &mut on_event);
+            if pushed.get() {
+                r.rx_tail.val.store(rx_t.get(), Ordering::Release);
+                fence(Ordering::SeqCst);
+                if r.service_sleeping.load(Ordering::Relaxed) {
+                    wake_fd(rx_wake);
+                }
                 pushed_rx = true;
                 progressed = true;
-                continue;
             }
-            match fast_res.unwrap() {
-                FastPoll::None => break,
-                FastPoll::Delivered => unreachable!(),
-                FastPoll::Event(Event::Sent(id, bytes)) => {
-                    let (expected, outer) = pending_ids
-                        .pop_front()
-                        .ok_or(Error::Protocol("unexpected link completion"))?;
-                    if id != expected {
-                        return Err(Error::Protocol("link completion order"));
-                    }
-                    slot.id = outer;
-                    slot.kind = RxKind::Sent;
-                    slot.len = bytes;
-                    rx_t = rx_t.wrapping_add(1);
-                    pushed_rx = true;
-                    progressed = true;
-                }
-                FastPoll::Event(Event::Received(p)) => {
-                    let d = p.data();
-                    slot.kind = RxKind::Frame;
-                    slot.header = p.header;
-                    slot.len = d.len();
-                    slot.payload[..d.len()].copy_from_slice(d);
-                    rx_t = rx_t.wrapping_add(1);
-                    pushed_rx = true;
-                    progressed = true;
-                }
-                FastPoll::Event(Event::Closed) => {
-                    slot.kind = RxKind::Closed;
-                    rx_t = rx_t.wrapping_add(1);
-                    pushed_rx = true;
-                    break;
-                }
-            }
+            batch_res?;
         }
-        if pushed_rx {
-            r.rx_tail.val.store(rx_t, Ordering::Release);
-            fence(Ordering::SeqCst);
-            if r.service_sleeping.load(Ordering::Relaxed) {
-                wake_fd(rx_wake);
-            }
-        }
+        let _ = pushed_rx;
 
         if progressed {
             idle_spins = 0;
@@ -264,7 +264,7 @@ pub(super) fn worker_loop(
         if spinning {
             idle_spins = idle_spins.wrapping_add(1);
             if (idle_spins & 31) != 0 || active.elapsed() < budget {
-                if !busy_poll {
+                if !busy_poll && !userspace_spin {
                     // Brief backoff so IRQ-driven streams do not hammer kernel read() -> mutex_trylock.
                     let iters = if idle_spins >= 16 { 32 } else { 8 };
                     for _ in 0..iters {
