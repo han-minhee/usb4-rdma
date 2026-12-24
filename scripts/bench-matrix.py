@@ -72,9 +72,9 @@ def monitor_snapshot(
     ssh_target: str | None = None,
 ) -> dict:
     if ssh_target:
-        cp = ssh_cmd(ssh_target, f"{shlex.quote(str(ctl))} monitor --socket {shlex.quote(sock)} --links")
+        cp = ssh_cmd(ssh_target, f"{shlex.quote(str(ctl))} --json monitor --socket {shlex.quote(sock)} --links")
         return json.loads(cp.stdout)
-    cp = run_cmd([str(ctl), "monitor", "--socket", sock, "--links"])
+    cp = run_cmd([str(ctl), "--json", "monitor", "--socket", sock, "--links"])
     return json.loads(cp.stdout)
 
 
@@ -137,7 +137,7 @@ def wait_emulated_ready(ctl: Path, sock: Path, timeout_s: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if sock.exists():
-            cp = run_cmd([str(ctl), "monitor", "--socket", str(sock), "--links"], check=False)
+            cp = run_cmd([str(ctl), "--json", "monitor", "--socket", str(sock), "--links"], check=False)
             if cp.returncode == 0:
                 data = json.loads(cp.stdout)
                 if data.get("fabric_ready"):
@@ -248,7 +248,6 @@ def run_emulated_matrix(args, scenarios: list[str]) -> dict:
                     str(ctl),
                     "bench",
                     "client",
-                    "--peer",
                     peer,
                     "--socket",
                     str(socks[0]),
@@ -615,7 +614,7 @@ def run_physical_matrix(args, scenarios: list[str]) -> dict:
             before = monitor_snapshot(ctl0, sock0, args.node0_ssh)
             remote_json = f"/tmp/u4rd-matrix-{name}.json"
             cmd = (
-                f"{shlex.quote(str(ctl0))} bench client --peer {shlex.quote(peer)} "
+                f"{shlex.quote(str(ctl0))} bench client {shlex.quote(peer)} "
                 f"--socket {shlex.quote(sock0)} --mr-bytes {args.mr_bytes} "
                 f"--json {shlex.quote(remote_json)} {' '.join(shlex.quote(x) for x in extra)}"
             )

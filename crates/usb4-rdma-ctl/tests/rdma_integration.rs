@@ -805,6 +805,7 @@ fn checksum_modes_fast_paths_and_dmabuf_registration() {
 
         let monitor_out = std::process::Command::new(env!("CARGO_BIN_EXE_usb4-rdma-ctl"))
             .args([
+                "--json",
                 "monitor",
                 "--socket",
                 &cluster.socket(0).to_string_lossy(),

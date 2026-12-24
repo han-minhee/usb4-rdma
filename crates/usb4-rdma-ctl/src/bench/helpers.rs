@@ -72,7 +72,6 @@ pub(crate) enum Command {
     /// Run benchmark initiator and compare USB4 RDMA vs Ethernet TCP.
     Client {
         /// Server control TCP address (`host[:port]`, default port `19400`).
-        #[arg(short = 'p', long)]
         peer: String,
         /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
         #[arg(short = 's', long)]

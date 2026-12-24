@@ -9,7 +9,7 @@ Start `usb4-rdmad` on node 0 and `usb4-rdmad -n 1` on node 1, then run:
 usb4-rdma-ctl bench server --once
 
 # Node 0 (initiator)
-usb4-rdma-ctl bench client -p <node1-ip>
+usb4-rdma-ctl bench client <node1-ip>
 ```
 
 Both commands detect the local socket. Override it with `--socket` (or `USB4_RDMA_SOCKET`). The peer port defaults to `19400`. Use `--inflight <1..32>` to pipeline bandwidth operations. Sizes accept `K`, `M`, and `G` (e.g. `--lat-sizes 64,4K,64K --bw-total-bytes 64M`).

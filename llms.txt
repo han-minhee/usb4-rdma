@@ -8,6 +8,6 @@ Add the SDK with `cargo add usb4-rdma`. Install the CLI and daemon with `cargo i
 - [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md) · [OOB TUN](crates/usb4-rdma-core/src/oob.rs) · [Host power & coupling](crates/usb4-stream-hal/src/power.rs)
 - [SDK exports](crates/usb4-rdma/src/lib.rs) · [One-sided round trip](crates/usb4-rdma/examples/round_trip.rs)
 - [Daemon and backends](crates/usb4-rdma-ctl/src/bin/usb4-rdmad/main.rs) · [Control CLI](crates/usb4-rdma-ctl/src/main.rs) · [Framework launchers](adapters/launch_common.py)
-- `usb4-rdma-ctl` commands: `bench`, `doctor`, `init`, `teardown`, `couple`, `monitor`, `topology`
+- `usb4-rdma-ctl` commands (`--json`): `bench`, `doctor`, `init` (incl. `--teardown`), `couple`, `monitor`, `topology`
 - [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md)
 - [Workspace checks](docs/DEVELOPMENT.md) · [Release procedure](docs/RELEASE.md)
