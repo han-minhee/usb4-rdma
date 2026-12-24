@@ -356,8 +356,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Wait until both daemons report fabric_ready=true.
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            r0 = ssh(args.host_a, f"{shlex.quote(remote_dir)}/usb4-rdma-ctl monitor --socket {shlex.quote(sock_a)} --links", check=False)
-            r1 = ssh(args.host_b, f"{shlex.quote(remote_dir)}/usb4-rdma-ctl monitor --socket {shlex.quote(sock_b)} --links", check=False)
+            r0 = ssh(args.host_a, f"{shlex.quote(remote_dir)}/usb4-rdma-ctl --json monitor --socket {shlex.quote(sock_a)} --links", check=False)
+            r1 = ssh(args.host_b, f"{shlex.quote(remote_dir)}/usb4-rdma-ctl --json monitor --socket {shlex.quote(sock_b)} --links", check=False)
             if all(r.returncode == 0 and json.loads(r.stdout).get("fabric_ready") is True
                    for r in (r0, r1)):
                 break
@@ -378,7 +378,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Run benchmark client on Host A.
         cli_cmd = (
             f"{shlex.quote(remote_dir)}/usb4-rdma-ctl bench client "
-            f"--peer {shlex.quote(args.eth_b)}:{args.port} "
+            f"{shlex.quote(args.eth_b)}:{args.port} "
             f"--socket {shlex.quote(sock_a)} "
             f"--suite {args.suite} --only {args.only} "
             f"--bw-total-bytes {args.bw_total_bytes} "

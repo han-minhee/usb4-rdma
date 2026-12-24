@@ -43,7 +43,6 @@ fn bench_client_server_smoke_emulated_and_tcp() {
         .args([
             "bench",
             "client",
-            "--peer",
             &addr,
             "--socket",
             cluster.socket(0).to_str().unwrap(),
@@ -123,7 +122,6 @@ fn bench_extended_scenarios_smoke_emulated() {
         let mut args = vec![
             "bench",
             "client",
-            "--peer",
             &addr,
             "--socket",
             cluster.socket(0).to_str().unwrap(),
@@ -253,7 +251,7 @@ fn client_rejects_invalid_sizes_before_connecting() {
         ("--inflight", "33"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_usb4-rdma-ctl"))
-            .args(["bench", "client", "--peer", "127.0.0.1:1", flag, value])
+            .args(["bench", "client", "127.0.0.1:1", flag, value])
             .output()
             .unwrap();
         assert!(!output.status.success());

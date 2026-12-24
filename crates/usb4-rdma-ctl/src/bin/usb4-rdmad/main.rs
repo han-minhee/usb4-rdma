@@ -201,27 +201,85 @@ struct Cli {
     shutdown_timeout_ms: Option<u64>,
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_backend_env(raw: &str) -> anyhow::Result<Backend> {
+    <Backend as ValueEnum>::from_str(raw, true)
+        .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_BACKEND '{raw}': {e}"))
+}
+
+fn parse_checksum_env(raw: &str) -> anyhow::Result<ChecksumArg> {
+    <ChecksumArg as ValueEnum>::from_str(raw, true)
+        .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_CHECKSUM '{raw}': {e}"))
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let config = cli
+        .config
+        .or_else(|| env_nonempty("USB4_RDMA_CONFIG").map(PathBuf::from));
+    let node = if cli.node != 0 {
+        cli.node
+    } else if let Some(raw) = env_nonempty("USB4_RDMA_NODE") {
+        raw.parse::<u32>()
+            .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_NODE '{raw}': {e}"))?
+    } else {
+        0
+    };
+    let socket = cli
+        .socket
+        .or_else(|| env_nonempty("USB4_RDMA_SOCKET").map(PathBuf::from));
+    let backend = match cli.backend {
+        Some(b) => Some(b),
+        None => env_nonempty("USB4_RDMA_BACKEND")
+            .map(|s| parse_backend_env(&s))
+            .transpose()?,
+    };
+    let peer = cli.peer.or_else(|| env_nonempty("USB4_RDMA_PEER"));
+    let checksum = if cli.checksum != ChecksumArg::Header {
+        cli.checksum
+    } else if let Some(raw) = env_nonempty("USB4_RDMA_CHECKSUM") {
+        parse_checksum_env(&raw)?
+    } else {
+        ChecksumArg::Header
+    };
+    let default_max_mr = 2usize * 1024 * 1024 * 1024;
+    let max_mr_bytes = if cli.max_mr_bytes != default_max_mr {
+        cli.max_mr_bytes
+    } else if let Some(raw) = env_nonempty("USB4_RDMA_MAX_MR_BYTES") {
+        parse_byte_size_usize(&raw)
+            .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_MAX_MR_BYTES '{raw}': {e}"))?
+    } else {
+        default_max_mr
+    };
+    let oob_iface = cli
+        .oob_iface
+        .or_else(|| env_nonempty("USB4_RDMA_OOB_IFACE"));
+
     cmd_serve(ServeOpts {
-        config: cli.config.as_deref(),
-        node: cli.node,
-        socket: cli.socket,
-        backend: cli.backend,
+        config: config.as_deref(),
+        node,
+        socket,
+        backend,
         emulated_dir: cli.emulated_dir.as_deref(),
         endpoints: &cli.endpoints,
-        peer: cli.peer.as_deref(),
+        peer: peer.as_deref(),
         listen_port: cli.listen_port,
         rdma_device: cli.rdma_device.as_deref(),
         epoch: cli.epoch,
         configfs: &cli.configfs,
-        max_mr_bytes: cli.max_mr_bytes,
+        max_mr_bytes,
         sqpoll: cli.sqpoll,
         spin_us: cli.spin_us,
-        checksum: cli.checksum,
+        checksum,
         cpu_dma_latency_us: cli.cpu_dma_latency_us,
         allow_cstates: cli.allow_cstates,
-        oob_iface: cli.oob_iface,
+        oob_iface,
         oob_subnet: cli.oob_subnet,
         oob_mtu: cli.oob_mtu,
         oob_no_configure: cli.oob_no_configure,

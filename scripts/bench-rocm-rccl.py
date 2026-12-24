@@ -34,7 +34,7 @@ def read_u4rd_counters(daemon_bin: str, sock: str) -> dict | None:
     if not sock or not os.path.exists(sock):
         return None
     out = subprocess.check_output(
-        [daemon_bin, "monitor", "--socket", sock, "--links"], text=True
+        [daemon_bin, "--json", "monitor", "--socket", sock, "--links"], text=True
     )
     return json.loads(out)
 

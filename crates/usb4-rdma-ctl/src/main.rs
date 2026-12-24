@@ -19,6 +19,9 @@ use usb4_stream_hal::{configfs, power};
     about = "USB4 RDMA link management, monitoring, and benchmarks"
 )]
 struct Cli {
+    /// Emit machine-readable JSON output where supported.
+    #[arg(long, default_value_t = false)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -39,8 +42,11 @@ enum Command {
         /// USB4STREAM ConfigFS root directory.
         #[arg(long, default_value = "/sys/kernel/config/thunderbolt/stream")]
         configfs: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
-    /// Preview or apply USB4STREAM ConfigFS endpoint provisioning.
+    /// Preview, apply, or tear down USB4STREAM ConfigFS endpoint provisioning.
     Init {
         /// Thunderbolt stream service ID from `doctor` (auto-selected when only one exists).
         #[arg(long)]
@@ -60,6 +66,9 @@ enum Command {
         /// Tear down any existing ConfigFS endpoint before applying (resets USB4 hop credits).
         #[arg(long)]
         reset: bool,
+        /// Remove the endpoint directory instead of provisioning it.
+        #[arg(long, conflicts_with = "reset")]
+        teardown: bool,
         /// Write the ConfigFS attributes instead of only printing a preview.
         #[arg(long)]
         apply: bool,
@@ -83,40 +92,19 @@ enum Command {
             help_heading = "Advanced"
         )]
         sysfs: PathBuf,
-    },
-    /// Remove a provisioned USB4STREAM ConfigFS endpoint to release and reset hop credits.
-    Teardown {
-        /// Thunderbolt stream service ID (auto-selected when only one exists).
-        #[arg(long)]
-        service: Option<String>,
-        /// ConfigFS endpoint name (max 8 bytes).
-        #[arg(long, default_value = "u4rd")]
-        name: String,
-        /// USB4STREAM ConfigFS root directory.
-        #[arg(
-            long,
-            default_value = "/sys/kernel/config/thunderbolt/stream",
-            help_heading = "Advanced"
-        )]
-        configfs: PathBuf,
-        /// Thunderbolt sysfs root directory for `--service` auto-detection.
-        #[arg(
-            long,
-            default_value = "/sys/bus/thunderbolt/devices",
-            help_heading = "Advanced"
-        )]
-        sysfs: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Preview, apply, or tear down Linux 7.5+ USB4STREAM ConfigFS hardware-hop coupling.
     Couple {
         /// ConfigFS coupling entry name.
-        #[arg(long)]
         name: String,
         /// First remote stream service ID (e.g. `0-1.0`).
-        #[arg(long, required_unless_present = "teardown")]
+        #[arg(required_unless_present = "teardown")]
         left: Option<String>,
         /// Second remote stream service ID (e.g. `1-1.0`).
-        #[arg(long, required_unless_present = "teardown")]
+        #[arg(required_unless_present = "teardown")]
         right: Option<String>,
         /// Tear down existing coupling before recreating it (resets hop credits).
         #[arg(long)]
@@ -134,6 +122,9 @@ enum Command {
             help_heading = "Advanced"
         )]
         configfs: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Query live daemon readiness and frame/payload counters.
     Monitor {
@@ -143,6 +134,9 @@ enum Command {
         /// Include per-link payload counters in local config link order.
         #[arg(short = 'l', long)]
         links: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Generate or inspect cluster topology files.
     #[command(subcommand)]
@@ -160,8 +154,8 @@ enum TopologyKind {
 enum TopologyCommand {
     /// Generate a cluster topology TOML configuration.
     Generate {
-        /// Topology family.
-        #[arg(long, value_enum)]
+        /// Topology family (chain, ring, or mesh).
+        #[arg(value_enum)]
         kind: TopologyKind,
         /// Number of nodes (2..=64; >= 3 for ring).
         #[arg(long, default_value_t = 3)]
@@ -185,19 +179,24 @@ enum TopologyCommand {
     /// Validate a topology TOML and report shortest-path ECMP routes and virtual channels.
     Inspect {
         /// Cluster topology TOML file.
-        #[arg(short = 'c', long)]
         config: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let as_json = cli.json;
+    match cli.command {
         Command::Bench(command) => bench::run(command),
         Command::Doctor {
             sysfs,
             configfs,
             require_40g,
-        } => cmd_doctor(&sysfs, &configfs, require_40g),
+            json,
+        } => cmd_doctor(&sysfs, &configfs, require_40g, as_json || json),
         Command::Init {
             service,
             name,
@@ -207,28 +206,32 @@ fn main() -> anyhow::Result<()> {
             throttling_ns,
             busy_poll,
             reset,
+            teardown,
             apply,
             configfs,
             sysfs,
-        } => cmd_init(InitOpts {
-            service,
-            name,
-            in_hopid,
-            out_hopid,
-            ring_size,
-            throttling_ns,
-            busy_poll,
-            reset,
-            apply,
-            configfs: &configfs,
-            sysfs: &sysfs,
-        }),
-        Command::Teardown {
-            service,
-            name,
-            configfs,
-            sysfs,
-        } => cmd_teardown(service, name, &configfs, &sysfs),
+            json,
+        } => {
+            let as_json = as_json || json;
+            if teardown {
+                cmd_teardown(service, name, &configfs, &sysfs, apply, as_json)
+            } else {
+                cmd_init(InitOpts {
+                    service,
+                    name,
+                    in_hopid,
+                    out_hopid,
+                    ring_size,
+                    throttling_ns,
+                    busy_poll,
+                    reset,
+                    apply,
+                    configfs: &configfs,
+                    sysfs: &sysfs,
+                    as_json,
+                })
+            }
+        }
         Command::Couple {
             name,
             left,
@@ -237,6 +240,7 @@ fn main() -> anyhow::Result<()> {
             teardown,
             apply,
             configfs,
+            json,
         } => cmd_couple(CoupleOpts {
             name,
             left,
@@ -245,13 +249,23 @@ fn main() -> anyhow::Result<()> {
             teardown,
             apply,
             configfs: &configfs,
+            as_json: as_json || json,
         }),
-        Command::Monitor { socket, links } => cmd_monitor(socket, links),
-        Command::Topology(command) => cmd_topology(command),
+        Command::Monitor {
+            socket,
+            links,
+            json,
+        } => cmd_monitor(socket, links, as_json || json),
+        Command::Topology(command) => cmd_topology(command, as_json),
     }
 }
 
-fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Result<()> {
+fn cmd_doctor(
+    sysfs: &Path,
+    configfs: &Path,
+    require_40g: bool,
+    as_json: bool,
+) -> anyhow::Result<()> {
     let mut report = configfs::doctor(sysfs, configfs)?;
     if !cfg!(target_os = "linux") {
         report.notes.clear();
@@ -317,7 +331,23 @@ fn cmd_doctor(sysfs: &Path, configfs: &Path, require_40g: bool) -> anyhow::Resul
         "hard": to_opt(report.memlock_hard),
         "sufficient_for_uring": sufficient,
     });
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "OS: {} | Recommended backend: {recommended_backend} | 40G+: {two_lane_40g} | 80G+: {usb4_v2_80g}",
+            std::env::consts::OS
+        );
+        println!(
+            "USB4STREAM configfs: {} | Services: {} | Links: {} | RDMA devices: {} | USB4-IP ifaces: {}",
+            report.configfs_available,
+            report.services.len(),
+            report.links.len(),
+            thunderbolt_rdma.devices.len(),
+            usb4_ip_interfaces.len()
+        );
+        println!("Memlock sufficient for io_uring: {sufficient}");
+    }
     anyhow::ensure!(
         !require_40g || two_lane_40g,
         "no bidirectional >= 40 Gbit/s link observed"
@@ -337,6 +367,7 @@ struct InitOpts<'a> {
     apply: bool,
     configfs: &'a Path,
     sysfs: &'a Path,
+    as_json: bool,
 }
 
 struct CoupleOpts<'a> {
@@ -347,6 +378,7 @@ struct CoupleOpts<'a> {
     teardown: bool,
     apply: bool,
     configfs: &'a Path,
+    as_json: bool,
 }
 
 fn resolve_init_service(
@@ -388,6 +420,7 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         apply,
         configfs,
         sysfs,
+        as_json,
     } = opts;
     let service = if let Some(service) = service {
         service
@@ -411,7 +444,21 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
     if reset {
         report["reset"] = true.into();
     }
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "endpoint {}/{} (in_hopid={}, out_hopid={}, ring={}, throttling_ns={}, busy_poll={}, reset={})",
+            p.service,
+            p.name,
+            p.in_hopid,
+            p.out_hopid,
+            p.ring_size,
+            p.throttling_ns,
+            busy_poll,
+            reset
+        );
+    }
     if apply {
         let device = if reset {
             p.reset_and_apply_with_busy_poll(configfs, busy_poll)?
@@ -425,28 +472,30 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         let out_hop = std::fs::read_to_string(ep_dir.join("out_hopid"))
             .ok()
             .map(|s| s.trim().to_string());
-        match (in_hop.as_deref(), out_hop.as_deref()) {
-            (Some(in_id), Some(out_id)) => {
-                println!(
-                    "device={} in_hopid={in_id} out_hopid={out_id}",
-                    device.display()
-                );
-                if p.in_hopid == -1 || p.out_hopid == -1 {
-                    let mut peer_cmd = format!(
-                        "peer: sudo usb4-rdma-ctl init --in-hopid {out_id} --out-hopid {in_id} --apply"
+        if !as_json {
+            match (in_hop.as_deref(), out_hop.as_deref()) {
+                (Some(in_id), Some(out_id)) => {
+                    println!(
+                        "device={} in_hopid={in_id} out_hopid={out_id}",
+                        device.display()
                     );
-                    if p.name != "u4rd" {
-                        peer_cmd.push_str(&format!(" --name {}", p.name));
+                    if p.in_hopid == -1 || p.out_hopid == -1 {
+                        let mut peer_cmd = format!(
+                            "peer: sudo usb4-rdma-ctl init --in-hopid {out_id} --out-hopid {in_id} --apply"
+                        );
+                        if p.name != "u4rd" {
+                            peer_cmd.push_str(&format!(" --name {}", p.name));
+                        }
+                        if busy_poll {
+                            peer_cmd.push_str(" --busy-poll");
+                        }
+                        println!("{peer_cmd}");
                     }
-                    if busy_poll {
-                        peer_cmd.push_str(" --busy-poll");
-                    }
-                    println!("{peer_cmd}");
                 }
+                _ => println!("device={}", device.display()),
             }
-            _ => println!("device={}", device.display()),
         }
-    } else {
+    } else if !as_json {
         println!("preview only; pass --apply to provision host USB4STREAM endpoints");
     }
     Ok(())
@@ -457,6 +506,8 @@ fn cmd_teardown(
     name: String,
     configfs: &Path,
     sysfs: &Path,
+    apply: bool,
+    as_json: bool,
 ) -> anyhow::Result<()> {
     let service = if let Some(service) = service {
         service
@@ -472,15 +523,26 @@ fn cmd_teardown(
         ring_size: 256,
         throttling_ns: 0,
     };
-    let removed = p.teardown(configfs)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "service": p.service,
-            "name": p.name,
-            "removed": removed,
-        })
-    );
+    let removed = if apply { p.teardown(configfs)? } else { false };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "service": p.service,
+                "name": p.name,
+                "teardown": true,
+                "applied": apply,
+                "removed": removed,
+            })
+        );
+    } else if apply {
+        println!("teardown {}/{}: removed={removed}", p.service, p.name);
+    } else {
+        println!(
+            "preview only; pass --apply to tear down {}/{}",
+            p.service, p.name
+        );
+    }
     Ok(())
 }
 
@@ -493,6 +555,7 @@ fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
         teardown,
         apply,
         configfs,
+        as_json,
     } = opts;
     if teardown {
         anyhow::ensure!(
@@ -508,7 +571,9 @@ fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
             "reset": reset,
             "teardown": true,
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         if apply {
             let dir = configfs.join("coupling").join(&name);
             let removed = if dir.exists() {
@@ -517,30 +582,41 @@ fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
             } else {
                 false
             };
-            println!("coupling_removed={removed}");
-        } else {
-            println!("preview only; pass --apply to write Linux 7.5+ USB4STREAM coupling");
+            if !as_json {
+                println!("coupling {name}: removed={removed}");
+            }
+        } else if !as_json {
+            println!("preview only; pass --apply to remove coupling {name}");
         }
         return Ok(());
     }
-    let left = left.ok_or_else(|| anyhow::anyhow!("--left is required"))?;
-    let right = right.ok_or_else(|| anyhow::anyhow!("--right is required"))?;
+    let left = left.ok_or_else(|| anyhow::anyhow!("LEFT service ID is required"))?;
+    let right = right.ok_or_else(|| anyhow::anyhow!("RIGHT service ID is required"))?;
     let c = configfs::Coupling { name, left, right };
     c.validate()?;
     let mut report = serde_json::to_value(&c)?;
     report["reset"] = reset.into();
     report["teardown"] = false.into();
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "coupling {} ({} <-> {}, reset={reset})",
+            c.name, c.left, c.right
+        );
+    }
     if apply {
         let dir = c.apply(configfs, reset)?;
-        println!("coupling={}", dir.display());
-    } else {
+        if !as_json {
+            println!("coupling={}", dir.display());
+        }
+    } else if !as_json {
         println!("preview only; pass --apply to write Linux 7.5+ USB4STREAM coupling");
     }
     Ok(())
 }
 
-fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
+fn cmd_monitor(socket: Option<PathBuf>, links: bool, as_json: bool) -> anyhow::Result<()> {
     let socket = resolve_socket(socket);
     let mut c = usb4_rdma_core::ipc::Client::connect(&socket)?;
     let slot = c
@@ -612,17 +688,41 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool) -> anyhow::Result<()> {
         "link_count": meta.link_count,
         "hardware_acceptance": false,
     });
-    if links {
-        report["links"] = link_stats.into();
-        report["config_digest"] = c
-            .welcome
-            .digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-            .into();
+    if as_json {
+        if links {
+            report["links"] = link_stats.into();
+            report["config_digest"] = c
+                .welcome
+                .digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                .into();
+        }
+        println!("{report}");
+    } else {
+        println!(
+            "node={} epoch={} ready={} links={} hops={} tx_frames={} rx_frames={} tx_bytes={} rx_bytes={} checksum={}",
+            c.welcome.node,
+            c.welcome.epoch,
+            d.flags == 1,
+            meta.link_count,
+            meta.max_hops,
+            d.connection,
+            d.request,
+            d.total,
+            d.offset,
+            if meta.checksum_full { "full" } else { "header" }
+        );
+        if links {
+            for (i, ls) in link_stats.iter().enumerate() {
+                println!(
+                    "  link[{i}] tx_bytes={} rx_bytes={}",
+                    ls["submitted_payload_bytes"], ls["received_payload_bytes"]
+                );
+            }
+        }
     }
-    println!("{report}");
     anyhow::ensure!(
         d.status == 0,
         "monitor request failed with status {}",
@@ -683,7 +783,7 @@ fn inspect_topology_value(
     }))
 }
 
-fn cmd_topology(command: TopologyCommand) -> anyhow::Result<()> {
+fn cmd_topology(command: TopologyCommand, as_json: bool) -> anyhow::Result<()> {
     match command {
         TopologyCommand::Generate {
             kind,
@@ -722,11 +822,24 @@ fn cmd_topology(command: TopologyCommand) -> anyhow::Result<()> {
             };
             print!("{}", cluster.to_toml()?);
         }
-        TopologyCommand::Inspect { config } => {
+        TopologyCommand::Inspect { config, json } => {
+            let as_json = as_json || json;
             let cluster = usb4_rdma_core::config::Cluster::load(&config)?;
             let routes = usb4_rdma_core::Routes::new(&cluster)?;
             let value = inspect_topology_value(&cluster, &routes)?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!(
+                    "epoch={} nodes={} links={} max_hops={} transit_vcs={} acyclic=true digest={}",
+                    routes.epoch,
+                    cluster.nodes.len(),
+                    cluster.links.len(),
+                    routes.max_hops(),
+                    routes.transit_vc_count(),
+                    value["digest"].as_str().unwrap_or("")
+                );
+            }
         }
     }
     Ok(())
@@ -738,13 +851,30 @@ mod tests {
 
     #[test]
     fn cli_shortcuts_and_subcommands() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
         assert!(matches!(
-            Cli::try_parse_from(["usb4-rdma-ctl", "monitor", "-s", "n0.sock", "-l"])
-                .unwrap()
-                .command,
-            Command::Monitor {
-                socket: Some(_),
-                links: true
+            Cli::try_parse_from(["usb4-rdma-ctl", "--json", "monitor", "-s", "n0.sock", "-l"])
+                .unwrap(),
+            Cli {
+                json: true,
+                command: Command::Monitor {
+                    socket: Some(_),
+                    links: true,
+                    json: false,
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["usb4-rdma-ctl", "monitor", "--json", "-s", "n0.sock", "-l"])
+                .unwrap(),
+            Cli {
+                json: false,
+                command: Command::Monitor {
+                    socket: Some(_),
+                    links: true,
+                    json: true,
+                }
             }
         ));
         assert!(matches!(
@@ -753,7 +883,8 @@ mod tests {
                 .command,
             Command::Monitor {
                 socket: None,
-                links: false
+                links: false,
+                json: false,
             }
         ));
         assert!(matches!(
@@ -761,7 +892,6 @@ mod tests {
                 "usb4-rdma-ctl",
                 "bench",
                 "client",
-                "-p",
                 "198.51.100.2",
                 "--socket",
                 "n0.sock",
@@ -777,15 +907,15 @@ mod tests {
                 "usb4-rdma-ctl",
                 "bench",
                 "client",
-                "-p",
                 "198.51.100.2",
-                "--socket",
-                "n0.sock",
+                "--json",
+                "out.json",
             ])
             .unwrap()
             .command,
-            Command::Bench(bench::Command::Client { .. })
+            Command::Bench(bench::Command::Client { json: Some(_), .. })
         ));
+        assert!(Cli::try_parse_from(["usb4-rdma-ctl", "teardown"]).is_err());
     }
 
     #[test]
@@ -831,7 +961,6 @@ mod tests {
                 "usb4-rdma-ctl",
                 "topology",
                 "generate",
-                "--kind",
                 "ring",
                 "--nodes",
                 "4",
@@ -848,15 +977,9 @@ mod tests {
             })
         ));
         assert!(matches!(
-            Cli::try_parse_from([
-                "usb4-rdma-ctl",
-                "topology",
-                "inspect",
-                "-c",
-                "examples/ring.toml",
-            ])
-            .unwrap()
-            .command,
+            Cli::try_parse_from(["usb4-rdma-ctl", "topology", "inspect", "examples/ring.toml",])
+                .unwrap()
+                .command,
             Command::Topology(TopologyCommand::Inspect { .. })
         ));
 
@@ -888,10 +1011,11 @@ mod tests {
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["usb4-rdma-ctl", "teardown", "--service", "0-1.0"])
+            Cli::try_parse_from(["usb4-rdma-ctl", "init", "--teardown", "--service", "0-1.0"])
                 .unwrap()
                 .command,
-            Command::Teardown {
+            Command::Init {
+                teardown: true,
                 service: Some(_),
                 ..
             }
@@ -900,11 +1024,8 @@ mod tests {
             Cli::try_parse_from([
                 "usb4-rdma-ctl",
                 "couple",
-                "--name",
                 "hop0",
-                "--left",
                 "0-1.0",
-                "--right",
                 "1-1.0",
                 "--reset",
             ])

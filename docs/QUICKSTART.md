@@ -33,7 +33,7 @@ On host B, run the printed command with the hop IDs swapped:
 sudo "$(command -v usb4-rdma-ctl)" init --in-hopid <A_OUT> --out-hopid <A_IN> --apply
 ```
 
-Run `usb4-rdma-ctl doctor` to verify `/dev/tbstream*` permissions, `host_tuning` warnings (ASPM, `thunderbolt_net`, C-state latency, UMA VRAM/GTT), and `usb4_v2_80g` link negotiation. Pass `init --reset` (or `teardown`) between jobs to reset USB4 hop credit counters, or `couple` on Linux 7.5+ for hardware-hop coupling. For multi-cable bonds, pass distinct `--name` values (e.g. `--name u4rd0`, `--name u4rd1`) and `--service` if multiple links exist.
+Run `usb4-rdma-ctl doctor` to verify `/dev/tbstream*` permissions, `host_tuning` warnings (ASPM, `thunderbolt_net`, C-state latency, UMA VRAM/GTT), and `usb4_v2_80g` link negotiation. Pass `init --reset` (or `init --teardown --apply`) between jobs to reset USB4 hop credit counters, or `couple` on Linux 7.5+ for hardware-hop coupling. For multi-cable bonds, pass distinct `--name` values (e.g. `--name u4rd0`, `--name u4rd1`) and `--service` if multiple links exist.
 
 ## 3. Start and verify
 
@@ -78,7 +78,7 @@ peer_socket="$PWD/demo-run/n1.sock"
 usb4-rdma-ctl monitor --links
 ```
 
-Wait for `"fabric_ready":true`, then run the [SDK example](../crates/usb4-rdma/examples/round_trip.rs) in a new project using the published crate.
+Wait for `fabric: ready` (or pass `--json` for `"fabric_ready":true`), then run the [SDK example](../crates/usb4-rdma/examples/round_trip.rs) in a new project using the published crate.
 
 ```sh
 cargo new --vcs none usb4-demo
@@ -98,7 +98,7 @@ The client clears its local buffer before reading back the peer’s bytes. On su
 
 ## Custom topologies and containers
 
-- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node chains, rings, or meshes (see [examples/two-node.toml](../examples/two-node.toml), [examples/chain.toml](../examples/chain.toml), and [examples/ring.toml](../examples/ring.toml)). Generate and inspect topologies with `usb4-rdma-ctl topology generate --kind <chain|ring|mesh> --nodes <N>` and `usb4-rdma-ctl topology inspect -c <file.toml>`.
+- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node chains, rings, or meshes (see [examples/two-node.toml](../examples/two-node.toml), [examples/chain.toml](../examples/chain.toml), and [examples/ring.toml](../examples/ring.toml)). Generate and inspect topologies with `usb4-rdma-ctl topology generate <chain|ring|mesh> --nodes <N>` and `usb4-rdma-ctl topology inspect <file.toml>`.
 - **Containers**: Grant ConfigFS read access, `/dev/tbstream*` read/write access, and access to the daemon socket under the same UID (`SO_PEERCRED`). For `--backend uring`, allow `io_uring_*` syscalls and `RLIMIT_MEMLOCK >= 8 MiB`.
 
 ## Troubleshooting
