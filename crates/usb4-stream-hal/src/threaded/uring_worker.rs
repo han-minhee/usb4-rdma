@@ -32,6 +32,10 @@ const MAX_TX_IOVS: usize = if MAX_BULK_IOVS > TX_WRITEV_IOVS {
 } else {
     TX_WRITEV_IOVS
 };
+// Pre-registered staging buffer for small/control TX batches (64 KiB/link keeps 4 links
+// at ~4.44 MiB registered total, well inside an 8 MiB RLIMIT_MEMLOCK).
+const TX_FIXED_BYTES: usize = 64 * 1024;
+const TX_FIXED_BUF_IDX: u16 = RX_SLAB_COUNT as u16;
 
 #[derive(Clone, Copy)]
 enum TxFlight {
@@ -47,6 +51,8 @@ pub(super) struct UringWorker {
     registered_fd: bool,
     // Heap-pinned iovec array read by the kernel during an active Writev SQE.
     tx_iovs: ManuallyDrop<Box<[libc::iovec; MAX_TX_IOVS]>>,
+    // Pre-registered contiguous buffer for WriteFixed on small control/inline TX batches.
+    tx_fixed: ManuallyDrop<Box<[u8]>>,
     active: [bool; 4],
     cancel_sent: [bool; 4],
     wait: [bool; 2],
@@ -78,12 +84,23 @@ impl UringWorker {
                 Err(_) => IoUring::builder().build(64)?,
             }
         };
-        let iov: [libc::iovec; RX_SLAB_COUNT] = std::array::from_fn(|idx| libc::iovec {
-            iov_base: rings.rx_slabs[idx][0].get().cast(),
-            iov_len: URING_RX_SLAB_BYTES,
-        });
-        // SAFETY: `rings` holds all `rx_slabs` allocations stably until shutdown unregisters them
-        // or quarantines `rings` if cancellation times out.
+        let mut tx_fixed = vec![0u8; TX_FIXED_BYTES].into_boxed_slice();
+        let mut iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; RX_SLAB_COUNT + 1];
+        for (idx, slot) in iov[..RX_SLAB_COUNT].iter_mut().enumerate() {
+            *slot = libc::iovec {
+                iov_base: rings.rx_slabs[idx][0].get().cast(),
+                iov_len: URING_RX_SLAB_BYTES,
+            };
+        }
+        iov[RX_SLAB_COUNT] = libc::iovec {
+            iov_base: tx_fixed.as_mut_ptr().cast(),
+            iov_len: TX_FIXED_BYTES,
+        };
+        // SAFETY: `rings.rx_slabs` and `tx_fixed` are heap-stable until shutdown unregisters
+        // them or quarantines them via ManuallyDrop if cancellation times out.
         unsafe { ring.submitter().register_buffers(&iov) }?;
         let registered_fd = ring.submitter().register_files(&[file.as_raw_fd()]).is_ok();
         if !sqpoll {
@@ -103,6 +120,7 @@ impl UringWorker {
             rings: ManuallyDrop::new(rings),
             registered_fd,
             tx_iovs: ManuallyDrop::new(tx_iovs),
+            tx_fixed: ManuallyDrop::new(tx_fixed),
             active: [false; 4],
             cancel_sent: [false; 4],
             wait: [false; 2],
@@ -165,6 +183,21 @@ impl UringWorker {
                 .offset(u64::MAX)
                 .build()
                 .user_data(1)
+        }
+    }
+
+    fn build_write_fixed_sqe(&self, len: u32) -> squeue::Entry {
+        let ptr = self.tx_fixed.as_ptr().cast_mut();
+        if self.registered_fd {
+            opcode::WriteFixed::new(types::Fixed(0), ptr, len, TX_FIXED_BUF_IDX)
+                .offset(u64::MAX)
+                .build()
+                .user_data(2)
+        } else {
+            opcode::WriteFixed::new(types::Fd(self.file.as_raw_fd()), ptr, len, TX_FIXED_BUF_IDX)
+                .offset(u64::MAX)
+                .build()
+                .user_data(2)
         }
     }
 
@@ -474,11 +507,13 @@ impl UringWorker {
                 slot.written = 0;
                 self.ctrl_encoded_t = self.ctrl_encoded_t.wrapping_add(1);
             }
+            let mut total_bytes = 0usize;
             for k in 0..count {
                 let idx = ctrl_tx_h.wrapping_add(k) & (CTRL_RING_CAP - 1);
                 // SAFETY: worker exclusively owns slots in `[ctrl_tx_h..ctrl_tx_t)`.
                 let slot = unsafe { &*self.rings.ctrl_tx_slots[idx].get() };
                 let rem = slot.wire_len - slot.written;
+                total_bytes += rem;
                 // SAFETY: `slot.frame` remains live and immutable until `ctrl_tx_head` advances.
                 let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
                 self.tx_iovs[k] = libc::iovec {
@@ -486,6 +521,25 @@ impl UringWorker {
                     iov_len: rem,
                 };
             }
+            let write_entry = if total_bytes <= TX_FIXED_BYTES {
+                let mut off = 0usize;
+                for k in 0..count {
+                    let iov = self.tx_iovs[k];
+                    // SAFETY: `iov` points to live immutable bytes in `ctrl_tx_slots` and
+                    // `total_bytes <= TX_FIXED_BYTES` bounds the destination.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            iov.iov_base.cast::<u8>(),
+                            self.tx_fixed.as_mut_ptr().add(off),
+                            iov.iov_len,
+                        );
+                    }
+                    off += iov.iov_len;
+                }
+                self.build_write_fixed_sqe(total_bytes as u32)
+            } else {
+                self.build_write_sqe(count)
+            };
             self.tx_flight = TxFlight::Ctrl {
                 start_h: ctrl_tx_h,
                 count,
@@ -493,11 +547,9 @@ impl UringWorker {
             if self.wait[1] {
                 self.poll_failed[1] = false;
                 let poll_entry = self.build_poll_sqe(libc::POLLOUT, 4);
-                let write_entry = self.build_write_sqe(count);
                 self.push_sqe(poll_entry, 3)?;
                 self.push_sqe(write_entry, 1)?;
             } else {
-                let write_entry = self.build_write_sqe(count);
                 self.push_sqe(write_entry, 1)?;
             }
             return Ok(true);
@@ -537,17 +589,22 @@ impl UringWorker {
                 self.encoded_t = self.encoded_t.wrapping_add(1);
             }
             let mut iov_n = 0usize;
+            let mut has_ext = false;
+            let mut total_bytes = 0usize;
             for k in 0..count {
                 let idx = tx_h.wrapping_add(k) & (TX_RING_CAP - 1);
                 // SAFETY: worker exclusively owns slots in `[tx_h..tx_t)`.
                 let slot = unsafe { &*self.rings.tx_slots[idx].get() };
                 if let Some(ext) = slot.ext.as_ref() {
+                    has_ext = true;
                     if slot.written < slot.hdr_len {
                         // SAFETY: header slice lives in `slot.frame` until `tx_head` advances.
                         let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                        let len = slot.hdr_len - slot.written;
+                        total_bytes += len;
                         self.tx_iovs[iov_n] = libc::iovec {
                             iov_base: ptr.cast_mut().cast(),
-                            iov_len: slot.hdr_len - slot.written,
+                            iov_len: len,
                         };
                         iov_n += 1;
                     }
@@ -556,6 +613,7 @@ impl UringWorker {
                     if payload_rem > 0 {
                         // SAFETY: `ext` keeps the MR mapping live and readable until dropped after CQE.
                         let ptr = unsafe { ext.as_ptr().add(payload_off) };
+                        total_bytes += payload_rem;
                         self.tx_iovs[iov_n] = libc::iovec {
                             iov_base: ptr.cast_mut().cast(),
                             iov_len: payload_rem,
@@ -564,6 +622,7 @@ impl UringWorker {
                     }
                 } else {
                     let rem = slot.wire_len - slot.written;
+                    total_bytes += rem;
                     // SAFETY: `slot.frame` stays live and immutable until `tx_head` advances.
                     let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
                     self.tx_iovs[iov_n] = libc::iovec {
@@ -573,6 +632,25 @@ impl UringWorker {
                     iov_n += 1;
                 }
             }
+            let write_entry = if !has_ext && total_bytes <= TX_FIXED_BYTES {
+                let mut off = 0usize;
+                for k in 0..iov_n {
+                    let iov = self.tx_iovs[k];
+                    // SAFETY: `iov` points to live immutable bytes in `tx_slots` and
+                    // `total_bytes <= TX_FIXED_BYTES` bounds the destination.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            iov.iov_base.cast::<u8>(),
+                            self.tx_fixed.as_mut_ptr().add(off),
+                            iov.iov_len,
+                        );
+                    }
+                    off += iov.iov_len;
+                }
+                self.build_write_fixed_sqe(total_bytes as u32)
+            } else {
+                self.build_write_sqe(iov_n)
+            };
             self.tx_flight = TxFlight::Bulk {
                 start_h: tx_h,
                 count,
@@ -580,11 +658,9 @@ impl UringWorker {
             if self.wait[1] {
                 self.poll_failed[1] = false;
                 let poll_entry = self.build_poll_sqe(libc::POLLOUT, 4);
-                let write_entry = self.build_write_sqe(iov_n);
                 self.push_sqe(poll_entry, 3)?;
                 self.push_sqe(write_entry, 1)?;
             } else {
-                let write_entry = self.build_write_sqe(iov_n);
                 self.push_sqe(write_entry, 1)?;
             }
             return Ok(true);
@@ -794,7 +870,7 @@ impl UringWorker {
                 let _ = self.drain_cqes(&mut dummy);
                 if start.elapsed() > Duration::from_secs(1) {
                     // Kernel ownership is uncertain; quarantine ring and leave ManuallyDrop
-                    // buffers (`rings`, `tx_iovs`, `file`) leaked to prevent UAF.
+                    // buffers (`tx_fixed`, `tx_iovs`, `file`, `rings`) leaked to prevent UAF.
                     std::mem::forget(self.ring.take());
                     return;
                 }
@@ -810,6 +886,7 @@ impl UringWorker {
         // SAFETY: all SQEs have retired and buffers/FD are unregistered; this runs at most once
         // because `self.shutdown_done` is checked and set above.
         unsafe {
+            ManuallyDrop::drop(&mut self.tx_fixed);
             ManuallyDrop::drop(&mut self.tx_iovs);
             ManuallyDrop::drop(&mut self.file);
             ManuallyDrop::drop(&mut self.rings);
