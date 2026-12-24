@@ -7,6 +7,8 @@ use std::{cell::Cell, io::Read, os::fd::OwnedFd};
 
 pub const DEFAULT_MAX_MR_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
 const FAST_MR_CAP: usize = 4096;
+// Below 4 KiB, copying into the inline frame avoids Arc refcount traffic and 2-iovec Writev.
+const ZERO_COPY_MIN_BYTES: usize = 4096;
 
 pub struct MappedMr {
     pub rkey: u64,
@@ -289,6 +291,9 @@ impl MrTable {
         offset: u64,
         len: usize,
     ) -> Result<Option<usb4_stream_hal::memory::TxBufferRef>> {
+        if len < ZERO_COPY_MIN_BYTES {
+            return Ok(None);
+        }
         let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         if mr.pending_dereg
             || (!mr.access.contains(AccessFlags::LOCAL_READ)
@@ -424,6 +429,9 @@ impl MrTable {
         offset: u64,
         len: usize,
     ) -> Result<Option<usb4_stream_hal::memory::TxBufferRef>> {
+        if len < ZERO_COPY_MIN_BYTES {
+            return Ok(None);
+        }
         let mr = self.get_mr(client, mr_id).ok_or(Error::Stale)?;
         let off = usize::try_from(offset).map_err(|_| Error::AccessViolation)?;
         mr.region.tx_buffer_ref(off, len)

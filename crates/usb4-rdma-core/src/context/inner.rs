@@ -81,6 +81,7 @@ impl ContextInner {
             OpKind::Recv { tag, standing, .. } => Some((tag, standing)),
             _ => None,
         };
+        let started = op.started;
         self.ops.push(op);
         if let Some(kind) = ordered_kind {
             self.qp_ordered_ops
@@ -93,7 +94,7 @@ impl ContextInner {
                 .or_default()
                 .push_back(id);
         }
-        self.last_now = Instant::now();
+        self.last_now = started;
         self.drive_all()
     }
 
