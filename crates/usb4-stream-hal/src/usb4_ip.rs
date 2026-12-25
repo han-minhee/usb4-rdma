@@ -28,7 +28,9 @@ const BEACON_BYTES: usize = 24;
 const LANE_MAGIC: [u8; 4] = *b"U4LN";
 const LANE_VERSION: u16 = 1;
 const LANE_BYTES: usize = 16;
+const LANE_FLAG_EXPRESS: u8 = 0x80;
 const TCP_BUF_STEPS: &[libc::c_int] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+const TCP_EXPRESS_BUF_STEPS: &[libc::c_int] = &[512 * 1024, 256 * 1024];
 const DEFAULT_NOTSENT_LOWAT: u32 = 256 * 1024;
 #[cfg(target_os = "macos")]
 const MACOS_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
@@ -707,7 +709,11 @@ fn connect_raw_with_timeout(
 
 /// Apply low-latency, high-throughput tuning (`TCP_NODELAY`, stepped socket buffers,
 /// optional `TCP_NOTSENT_LOWAT`, `TCP_QUICKACK`, `SO_BUSY_POLL`, `SO_NOSIGPIPE`, non-blocking).
-pub fn configure_tcp_socket_tuned(stream: &TcpStream, tuning: TcpTuning) -> Result<()> {
+fn configure_tcp_socket_with_buffers(
+    stream: &TcpStream,
+    buf_steps: &[libc::c_int],
+    tuning: TcpTuning,
+) -> Result<()> {
     stream.set_nodelay(true)?;
     let fd = stream.as_raw_fd();
     #[cfg(target_os = "macos")]
@@ -725,7 +731,7 @@ pub fn configure_tcp_socket_tuned(stream: &TcpStream, tuning: TcpTuning) -> Resu
         }
     }
     for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        for &size in TCP_BUF_STEPS {
+        for &size in buf_steps {
             // SAFETY: `fd` is live and `size` is an initialized `c_int`.
             let rc = unsafe {
                 libc::setsockopt(
@@ -789,9 +795,24 @@ pub fn configure_tcp_socket_tuned(stream: &TcpStream, tuning: TcpTuning) -> Resu
     Ok(())
 }
 
-/// Apply default low-latency, high-throughput tuning to a USB4-IP TCP socket.
+/// Apply low-latency, high-throughput tuning (`TCP_NODELAY`, stepped socket buffers,
+/// optional `TCP_NOTSENT_LOWAT`, `TCP_QUICKACK`, `SO_BUSY_POLL`, `SO_NOSIGPIPE`, non-blocking).
+pub fn configure_tcp_socket_tuned(stream: &TcpStream, tuning: TcpTuning) -> Result<()> {
+    configure_tcp_socket_with_buffers(stream, TCP_BUF_STEPS, tuning)
+}
+
+/// Apply default low-latency, high-throughput tuning to a USB4-IP bulk TCP socket.
 pub fn configure_tcp_socket(stream: &TcpStream) -> Result<()> {
     configure_tcp_socket_tuned(stream, TcpTuning::default())
+}
+
+/// Tune a paired USB4-IP express control TCP socket (smaller buffers, no `TCP_NOTSENT_LOWAT` cap).
+pub fn configure_tcp_express_socket(stream: &TcpStream) -> Result<()> {
+    let tuning = TcpTuning {
+        notsent_lowat: None,
+        ..TcpTuning::default()
+    };
+    configure_tcp_socket_with_buffers(stream, TCP_EXPRESS_BUF_STEPS, tuning)
 }
 
 /// Bind a reusable non-blocking TCP listener for `local_bind` (default `0.0.0.0:19400`).
@@ -962,22 +983,36 @@ fn decode_lane_header(b: &[u8; LANE_BYTES]) -> Result<(u64, u8, u8)> {
     Ok((epoch, lane_idx, total_lanes))
 }
 
-/// Accept sub-lanes `1..total_lanes` on the same listener, ordered strictly by `lane_idx`.
-pub fn accept_tcp_sub_lanes(
+/// Extra bulk sub-lanes (`1..total_lanes`) and optional paired express sockets (`0..total_lanes`).
+pub struct TcpLaneSet {
+    pub extra_bulk: Vec<TcpStream>,
+    pub express: Vec<Option<TcpStream>>,
+}
+
+/// Accept bulk sub-lanes `1..total_lanes` and optional express control sockets `0..total_lanes`
+/// (`lane_idx | 0x80`) on the same listener, tolerating arbitrary arrival order.
+pub fn accept_tcp_lanes(
     listener: &TcpListener,
     expected_peer_ip: Option<IpAddr>,
     epoch: u64,
     total_lanes: usize,
+    want_express: bool,
     timeout: Duration,
-) -> Result<Vec<TcpStream>> {
-    if total_lanes <= 1 {
-        return Ok(Vec::new());
+) -> Result<TcpLaneSet> {
+    let expected_bulk = total_lanes.saturating_sub(1);
+    let expected_express = if want_express { total_lanes } else { 0 };
+    let expected_total = expected_bulk + expected_express;
+    if expected_total == 0 {
+        return Ok(TcpLaneSet {
+            extra_bulk: Vec::new(),
+            express: (0..total_lanes).map(|_| None).collect(),
+        });
     }
-    let expected = total_lanes - 1;
-    let mut slots: Vec<Option<TcpStream>> = (0..expected).map(|_| None).collect();
+    let mut bulk_slots: Vec<Option<TcpStream>> = (0..expected_bulk).map(|_| None).collect();
+    let mut express_slots: Vec<Option<TcpStream>> = (0..total_lanes).map(|_| None).collect();
     let deadline = Instant::now() + timeout;
     let mut filled = 0usize;
-    while filled < expected {
+    while filled < expected_total {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(Error::Timeout);
@@ -998,38 +1033,72 @@ pub fn accept_tcp_sub_lanes(
         let mut hdr = [0u8; LANE_BYTES];
         stream.read_exact(&mut hdr)?;
         stream.set_read_timeout(None)?;
-        let (pe, lane_idx, ptotal) = decode_lane_header(&hdr)?;
-        if pe != epoch
-            || ptotal as usize != total_lanes
-            || lane_idx == 0
-            || lane_idx as usize >= total_lanes
-        {
+        let (pe, raw_lane, ptotal) = decode_lane_header(&hdr)?;
+        let is_express = (raw_lane & LANE_FLAG_EXPRESS) != 0;
+        let lane_idx = (raw_lane & !LANE_FLAG_EXPRESS) as usize;
+        if pe != epoch || ptotal as usize != total_lanes || lane_idx >= total_lanes {
             return Err(Error::Protocol("USB4-IP sub-lane header mismatch"));
         }
-        let slot = lane_idx as usize - 1;
-        if slots[slot].is_some() {
-            return Err(Error::Protocol("duplicate USB4-IP sub-lane index"));
+        if is_express {
+            if !want_express {
+                return Err(Error::Protocol("unexpected USB4-IP express sub-lane"));
+            }
+            if express_slots[lane_idx].is_some() {
+                return Err(Error::Protocol("duplicate USB4-IP express lane index"));
+            }
+            configure_tcp_express_socket(&stream)?;
+            express_slots[lane_idx] = Some(stream);
+        } else {
+            if lane_idx == 0 {
+                return Err(Error::Protocol("USB4-IP bulk lane 0 already established"));
+            }
+            let slot = lane_idx - 1;
+            if bulk_slots[slot].is_some() {
+                return Err(Error::Protocol("duplicate USB4-IP sub-lane index"));
+            }
+            configure_tcp_socket(&stream)?;
+            bulk_slots[slot] = Some(stream);
         }
-        configure_tcp_socket(&stream)?;
-        slots[slot] = Some(stream);
         filled += 1;
     }
-    Ok(slots.into_iter().map(Option::unwrap).collect())
+    Ok(TcpLaneSet {
+        extra_bulk: bulk_slots.into_iter().map(Option::unwrap).collect(),
+        express: express_slots,
+    })
 }
 
-/// Connect sub-lanes `1..total_lanes` to the same remote `SocketAddr` and announce `U4LN`.
-pub fn connect_tcp_sub_lanes(
-    remote: SocketAddr,
-    local_addr: Option<SocketAddr>,
+/// Accept sub-lanes `1..total_lanes` on the same listener, ordered strictly by `lane_idx`.
+pub fn accept_tcp_sub_lanes(
+    listener: &TcpListener,
+    expected_peer_ip: Option<IpAddr>,
     epoch: u64,
     total_lanes: usize,
     timeout: Duration,
 ) -> Result<Vec<TcpStream>> {
-    if total_lanes <= 1 {
-        return Ok(Vec::new());
-    }
+    Ok(accept_tcp_lanes(
+        listener,
+        expected_peer_ip,
+        epoch,
+        total_lanes,
+        false,
+        timeout,
+    )?
+    .extra_bulk)
+}
+
+/// Connect bulk sub-lanes `1..total_lanes` and optional express sockets `0..total_lanes`
+/// (`lane_idx | 0x80`) to the same remote `SocketAddr`.
+pub fn connect_tcp_lanes(
+    remote: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    epoch: u64,
+    total_lanes: usize,
+    want_express: bool,
+    timeout: Duration,
+) -> Result<TcpLaneSet> {
     let deadline = Instant::now() + timeout;
-    let mut out = Vec::with_capacity(total_lanes - 1);
+    let mut extra_bulk = Vec::with_capacity(total_lanes.saturating_sub(1));
+    let mut express = Vec::with_capacity(total_lanes);
     for lane_idx in 1..total_lanes {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -1043,9 +1112,42 @@ pub fn connect_tcp_sub_lanes(
         stream.flush()?;
         stream.set_write_timeout(None)?;
         configure_tcp_socket(&stream)?;
-        out.push(stream);
+        extra_bulk.push(stream);
     }
-    Ok(out)
+    for lane_idx in 0..total_lanes {
+        if !want_express {
+            express.push(None);
+            continue;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let mut stream = connect_with_optional_bind(remote, local_addr, rem)?;
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(rem))?;
+        let hdr = encode_lane_header(epoch, LANE_FLAG_EXPRESS | lane_idx as u8, total_lanes as u8);
+        stream.write_all(&hdr)?;
+        stream.flush()?;
+        stream.set_write_timeout(None)?;
+        configure_tcp_express_socket(&stream)?;
+        express.push(Some(stream));
+    }
+    Ok(TcpLaneSet {
+        extra_bulk,
+        express,
+    })
+}
+
+/// Connect sub-lanes `1..total_lanes` to the same remote `SocketAddr` and announce `U4LN`.
+pub fn connect_tcp_sub_lanes(
+    remote: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    epoch: u64,
+    total_lanes: usize,
+    timeout: Duration,
+) -> Result<Vec<TcpStream>> {
+    Ok(connect_tcp_lanes(remote, local_addr, epoch, total_lanes, false, timeout)?.extra_bulk)
 }
 
 /// Establish a tuned non-blocking TCP connection between two fabric peers.
@@ -1402,6 +1504,53 @@ Thunderbolt/USB4:
         let srv_lanes = srv.join().unwrap();
         assert_eq!(cli_lanes.len(), 2);
         assert_eq!(srv_lanes.len(), 2);
+
+        // Verify express lane negotiation for total_lanes=1 and total_lanes=2 (out-of-order arrival).
+        for total_lanes in [1usize, 2] {
+            let l3 = listener.try_clone().unwrap();
+            let srv_e = std::thread::spawn(move || {
+                accept_tcp_lanes(
+                    &l3,
+                    Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    99,
+                    total_lanes,
+                    true,
+                    Duration::from_secs(3),
+                )
+                .unwrap()
+            });
+            // Send express lanes in reverse order before bulk sub-lanes.
+            let mut cli_expr: Vec<Option<TcpStream>> = (0..total_lanes).map(|_| None).collect();
+            for lane_idx in (0..total_lanes).rev() {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.set_nonblocking(false).unwrap();
+                s.write_all(&encode_lane_header(
+                    99,
+                    LANE_FLAG_EXPRESS | lane_idx as u8,
+                    total_lanes as u8,
+                ))
+                .unwrap();
+                s.flush().unwrap();
+                configure_tcp_express_socket(&s).unwrap();
+                cli_expr[lane_idx] = Some(s);
+            }
+            let mut cli_bulk = Vec::new();
+            for lane_idx in 1..total_lanes {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.set_nonblocking(false).unwrap();
+                s.write_all(&encode_lane_header(99, lane_idx as u8, total_lanes as u8))
+                    .unwrap();
+                s.flush().unwrap();
+                configure_tcp_socket(&s).unwrap();
+                cli_bulk.push(s);
+            }
+            let srv_set = srv_e.join().unwrap();
+            assert_eq!(srv_set.extra_bulk.len(), total_lanes - 1);
+            assert_eq!(cli_bulk.len(), total_lanes - 1);
+            assert_eq!(srv_set.express.len(), total_lanes);
+            assert!(srv_set.express.iter().all(Option::is_some));
+            assert!(cli_expr.iter().all(Option::is_some));
+        }
     }
 
     #[test]

@@ -147,6 +147,22 @@ impl ThreadedLink {
     /// (`QOS_CLASS_USER_INTERACTIVE`) and runs `stream_worker_loop`.
     pub fn spawn_tcp_pinned(
         stream: std::net::TcpStream,
+        caps: LinkCapabilities,
+        spin_us: u64,
+        use_uring: bool,
+        sqpoll: bool,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        Self::spawn_tcp_dual_pinned(stream, None, caps, spin_us, use_uring, sqpoll, pin_core)
+    }
+
+    /// Spawn a direct zero-copy worker over a tuned bulk `TcpStream` and optional paired
+    /// express control `TcpStream` (USB4-IP), sharing a single OS thread so `ctrl_tx_slots`
+    /// never head-of-line block behind bulk `SO_SNDBUF` queues.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_tcp_dual_pinned(
+        stream: std::net::TcpStream,
+        ctrl_stream: Option<std::net::TcpStream>,
         mut caps: LinkCapabilities,
         spin_us: u64,
         use_uring: bool,
@@ -158,6 +174,16 @@ impl ThreadedLink {
         caps.kernel_copies = true;
         caps.zero_copy_dma = false;
         stream.set_nonblocking(true)?;
+        if let Some(ctrl) = ctrl_stream {
+            ctrl.set_nonblocking(true)?;
+            caps.fixed_buffers = false;
+            caps.sqpoll = false;
+            let bulk_file = std::fs::File::from(OwnedFd::from(stream));
+            let ctrl_file = std::fs::File::from(OwnedFd::from(ctrl));
+            return Self::spawn_tcp_dual_socket_worker(
+                bulk_file, ctrl_file, caps, spin_us, pin_core,
+            );
+        }
         let file = std::fs::File::from(OwnedFd::from(stream));
         #[cfg(all(target_os = "linux", feature = "uring"))]
         if use_uring {
@@ -184,6 +210,45 @@ impl ThreadedLink {
         caps.fixed_buffers = false;
         caps.sqpoll = false;
         Self::spawn_tcp_socket_worker(file, caps, spin_us, pin_core)
+    }
+
+    fn spawn_tcp_dual_socket_worker(
+        bulk_file: std::fs::File,
+        ctrl_file: std::fs::File,
+        caps: LinkCapabilities,
+        spin_us: u64,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        let rings = Self::alloc_direct_rings_with_ctrl(RX_SLAB_BYTES, Some(CTRL_RX_SLAB_BYTES))?;
+        let r = rings.clone();
+        let handle = thread::Builder::new()
+            .name(format!("u4rd-tcp-{}", caps.peer))
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+                }
+                if let Some(cpu) = pin_core {
+                    crate::affinity::pin_current_thread(cpu);
+                } else {
+                    crate::affinity::promote_realtime_qos();
+                }
+                if let Err(e) = dual_tcp_worker_loop(&bulk_file, &ctrl_file, &r, spin_us) {
+                    *r.cause.lock().unwrap() = Some(e);
+                    r.error.store(true, Ordering::Release);
+                    r.rx_wake.wake();
+                }
+            })?;
+        Ok(Self {
+            caps,
+            mode: RingKind::Direct(rings),
+            cached_tx_head: Cell::new(0),
+            cached_ctrl_tx_head: Cell::new(0),
+            next_tx_id: 1,
+            pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            handle: Some(handle),
+        })
     }
 
     fn spawn_tcp_socket_worker(
@@ -314,6 +379,13 @@ impl ThreadedLink {
     }
 
     fn alloc_direct_rings(rx_slab_bytes: usize) -> Result<Arc<DirectRings>> {
+        Self::alloc_direct_rings_with_ctrl(rx_slab_bytes, None)
+    }
+
+    fn alloc_direct_rings_with_ctrl(
+        rx_slab_bytes: usize,
+        ctrl_slab_bytes: Option<usize>,
+    ) -> Result<Arc<DirectRings>> {
         let tx_wake = WakeChannel::new()?;
         let rx_wake = WakeChannel::new()?;
         let ctrl_tx_slots: Vec<UnsafeCell<CtrlTxSlot>> = (0..CTRL_RING_CAP)
@@ -325,13 +397,32 @@ impl ThreadedLink {
         let rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..RING_CAP)
             .map(|_| UnsafeCell::new(DirectRxSlot::new()))
             .collect();
-        let rx_slabs: Vec<Box<[UnsafeCell<u8>]>> = (0..RX_SLAB_COUNT)
-            .map(|_| {
+        let extra = if ctrl_slab_bytes.is_some() {
+            CTRL_RX_SLAB_COUNT
+        } else {
+            0
+        };
+        let mut rx_slabs: Vec<Box<[UnsafeCell<u8>]>> = Vec::with_capacity(RX_SLAB_COUNT + extra);
+        for _ in 0..RX_SLAB_COUNT {
+            rx_slabs.push(
                 (0..rx_slab_bytes)
                     .map(|_| UnsafeCell::new(0u8))
                     .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            })
+                    .into_boxed_slice(),
+            );
+        }
+        if let Some(cbytes) = ctrl_slab_bytes {
+            for _ in 0..CTRL_RX_SLAB_COUNT {
+                rx_slabs.push(
+                    (0..cbytes)
+                        .map(|_| UnsafeCell::new(0u8))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                );
+            }
+        }
+        let slab_live: Box<[AlignedIndex]> = (0..RX_SLAB_COUNT + extra)
+            .map(|_| AlignedIndex::new(0))
             .collect();
         Ok(Arc::new(DirectRings {
             ctrl_tx_head: AlignedIndex::new(0),
@@ -344,7 +435,7 @@ impl ThreadedLink {
             rx_tail: AlignedIndex::new(0),
             rx_slots: rx_slots.into_boxed_slice(),
             rx_slabs: rx_slabs.into_boxed_slice(),
-            slab_live: std::array::from_fn(|_| AlignedIndex::new(0)),
+            slab_live,
             tx_completed_bytes: AtomicU64::new(0),
             worker_sleeping: AtomicBool::new(false),
             service_sleeping: AtomicBool::new(false),

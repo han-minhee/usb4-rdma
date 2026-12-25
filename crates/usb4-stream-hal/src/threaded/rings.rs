@@ -28,6 +28,12 @@ pub(super) const RX_SLAB_COUNT: usize = 4;
 
 pub(super) const RX_SLAB_BYTES: usize = MAX_FRAME * 8;
 
+pub(super) const CTRL_RX_SLAB_COUNT: usize = 2;
+
+pub(super) const CTRL_RX_SLAB_BYTES: usize = MAX_FRAME * 2;
+
+pub(super) const MAX_RX_SLABS: usize = RX_SLAB_COUNT + CTRL_RX_SLAB_COUNT;
+
 #[cfg(all(target_os = "linux", feature = "uring"))]
 // 4 x 4*MAX_FRAME = ~1.05 MiB per link, keeping 4 registered links under an 8 MiB RLIMIT_MEMLOCK.
 pub(super) const URING_RX_SLAB_BYTES: usize = MAX_FRAME * 4;
@@ -197,7 +203,7 @@ pub(super) struct DirectRings {
     pub(super) rx_tail: AlignedIndex,
     pub(super) rx_slots: Box<[UnsafeCell<DirectRxSlot>]>,
     pub(super) rx_slabs: Box<[Box<[UnsafeCell<u8>]>]>,
-    pub(super) slab_live: [AlignedIndex; RX_SLAB_COUNT],
+    pub(super) slab_live: Box<[AlignedIndex]>,
     pub(super) tx_completed_bytes: AtomicU64,
     pub(super) worker_sleeping: AtomicBool,
     pub(super) service_sleeping: AtomicBool,
