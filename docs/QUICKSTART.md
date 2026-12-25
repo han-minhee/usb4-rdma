@@ -1,17 +1,21 @@
 # Quickstart
 
+!!! tip "Choose your path"
+    - **No cables yet?** Skip directly to [local emulation](#local-emulation) to run two daemons and the Rust SDK example on one machine.
+    - **Two hosts with USB4 cables?** Follow steps 1–3 below.
+
 ## 1. Install
 
-Install the daemon and CLI from [crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.2) with Rust 1.100 or later and a C toolchain.
+Install the daemon and CLI from [crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.3) with Rust 1.100 or later and a C toolchain.
 
 ```sh
-cargo install usb4-rdma-ctl --version 0.1.2 --locked
+cargo install usb4-rdma-ctl --version 0.1.3 --locked
 ```
 
 For physical links, install on both hosts. You can also use the [x86-64 Linux bundle](RELEASE.md#install-the-linux-bundle) or build from the release tag.
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/han-minhee/usb4-rdma.git
+git clone --branch v0.1.3 --depth 1 https://github.com/han-minhee/usb4-rdma.git
 cd usb4-rdma
 cargo build --locked --release -p usb4-rdma-ctl
 export PATH="$PWD/target/release:$PATH"
@@ -83,8 +87,8 @@ Wait for `fabric: ready` (or pass `--json` for `"fabric_ready":true`), then run 
 ```sh
 cargo new --vcs none usb4-demo
 cd usb4-demo
-curl -fsSLo src/main.rs https://raw.githubusercontent.com/han-minhee/usb4-rdma/v0.1.2/crates/usb4-rdma/examples/round_trip.rs
-cargo add usb4-rdma@=0.1.2
+curl -fsSLo src/main.rs https://raw.githubusercontent.com/han-minhee/usb4-rdma/v0.1.3/crates/usb4-rdma/examples/round_trip.rs
+cargo add usb4-rdma@=0.1.3
 cargo run --locked -- "$peer_socket"
 ```
 

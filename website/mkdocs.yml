@@ -29,15 +29,29 @@ theme:
   icon:
     logo: material/usb-port
   features:
+    - navigation.instant
+    - navigation.tracking
     - navigation.tabs
+    - navigation.sections
     - navigation.top
-    - content.code.copy
+    - navigation.footer
+    - search.suggest
     - search.highlight
+    - toc.follow
+    - content.code.copy
+    - content.tabs.link
 plugins: [search]
 markdown_extensions:
+  - admonition
   - attr_list
+  - md_in_html
   - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
   - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
 extra_css: [assets/project.css]
 nav:
   - Home: index.md
