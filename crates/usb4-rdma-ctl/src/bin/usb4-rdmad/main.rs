@@ -74,7 +74,7 @@ impl Backend {
 
     const fn defaults(self) -> (u64, u64, bool) {
         match self {
-            Self::Auto | Self::Rdma | Self::Usb4Ip => (0, 200, false),
+            Self::Auto | Self::Rdma | Self::Usb4Ip => (200, 200, true),
             Self::Usb4 | Self::Uring => (200, 100, true),
             Self::Usb4BusyPoll => (500, 50, true),
             Self::Emulated | Self::EmulatedUring => (0, 1000, false),
@@ -187,12 +187,18 @@ struct Cli {
     /// Active probe interval in microseconds (usb4/uring: 100, busy-poll: 50, otherwise: 1000).
     #[arg(long, value_parser = clap::value_parser!(u64).range(50..=1000), help_heading = "Tuning")]
     active_probe_us: Option<u64>,
-    /// Run each link on a dedicated I/O worker (default true for `usb4`, `uring`, and `usb4-busy-poll`).
+    /// Run each link on a dedicated I/O worker (default true for hardware and network backends).
     #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
     threaded: Option<bool>,
-    /// Pin the reactor and link workers to physical cores on the primary L3 cache/CCD (default true for `usb4`, `uring`, and `usb4-busy-poll`).
+    /// Pin the reactor and link workers to primary L3/CCD physical cores on Linux (or promote P-core QoS on macOS).
     #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
     pin_cores: Option<bool>,
+    /// Parallel TCP lanes to negotiate in zero-config USB4-IP / auto mode (`1..=8`; default `2`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8), help_heading = "Tuning")]
+    streams: Option<u8>,
+    /// Use Linux `io_uring` direct zero-copy worker for USB4-IP TCP sockets (default false; opt-in on Linux with `uring`).
+    #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
+    usb4_ip_uring: Option<bool>,
     /// Wait for a coordinated stop on an inherited Unix stream descriptor.
     #[arg(long, hide = true, value_parser = clap::value_parser!(i32).range(3..))]
     shutdown_fd: Option<i32>,
@@ -260,6 +266,20 @@ fn main() -> anyhow::Result<()> {
     let oob_iface = cli
         .oob_iface
         .or_else(|| env_nonempty("USB4_RDMA_OOB_IFACE"));
+    let streams = match cli.streams {
+        Some(n) => Some(usize::from(n)),
+        None => env_nonempty("USB4_RDMA_STREAMS")
+            .map(|raw| {
+                raw.parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=8).contains(&n))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("invalid USB4_RDMA_STREAMS '{raw}' (expected 1..=8)")
+                    })
+            })
+            .transpose()?,
+    };
+    let usb4_ip_uring = cli.usb4_ip_uring.unwrap_or(false);
 
     cmd_serve(ServeOpts {
         config: config.as_deref(),
@@ -286,6 +306,8 @@ fn main() -> anyhow::Result<()> {
         active_probe_us: cli.active_probe_us,
         threaded: cli.threaded,
         pin_cores: cli.pin_cores,
+        streams,
+        usb4_ip_uring,
         shutdown_fd: cli.shutdown_fd,
         shutdown_timeout_ms: cli.shutdown_timeout_ms,
     })
@@ -316,6 +338,8 @@ struct ServeOpts<'a> {
     active_probe_us: Option<u64>,
     threaded: Option<bool>,
     pin_cores: Option<bool>,
+    streams: Option<usize>,
+    usb4_ip_uring: bool,
     shutdown_fd: Option<i32>,
     shutdown_timeout_ms: Option<u64>,
 }
@@ -347,36 +371,97 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         active_probe_us,
         threaded,
         pin_cores,
+        streams,
+        usb4_ip_uring,
         shutdown_fd,
         shutdown_timeout_ms,
     } = opts;
     let socket = resolve_socket(socket);
     let backend = resolve_backend(backend, emulated_dir)?;
     lifecycle::install()?;
-    let (c, local_endpoints) = resolve_serve_cluster(ClusterOpts {
-        config,
-        node,
-        backend,
-        endpoints,
-        peer,
-        listen_port,
-        rdma_device,
-        epoch,
-        configfs,
-    })?;
-    let effective_backend =
-        resolve_effective_backend(backend, &c, node, local_endpoints.as_deref());
-    let (default_spin_us, default_probe_us, default_threaded) = effective_backend.defaults();
-    let spin_us = spin_us.unwrap_or(default_spin_us);
-    let active_probe_us = active_probe_us.unwrap_or(default_probe_us);
+    let (default_spin_us, default_probe_us, default_threaded) = backend.defaults();
     let pin_cores = pin_cores.unwrap_or(matches!(
-        effective_backend,
-        Backend::Usb4 | Backend::Usb4BusyPoll | Backend::Uring
+        backend,
+        Backend::Auto
+            | Backend::Usb4
+            | Backend::Usb4BusyPoll
+            | Backend::Uring
+            | Backend::Rdma
+            | Backend::Usb4Ip
     ));
     let ccd_cores = if pin_cores {
         usb4_stream_hal::affinity::ccd_physical_cores()
     } else {
         Vec::new()
+    };
+    let use_zero_config_net = config.is_none()
+        && !matches!(backend, Backend::Emulated | Backend::EmulatedUring)
+        && endpoints.is_empty()
+        && (peer.is_some()
+            || matches!(backend, Backend::Rdma | Backend::Usb4Ip)
+            || (matches!(backend, Backend::Auto)
+                && cluster::discover_configfs_endpoints(configfs)?.is_empty()));
+    let (c, effective_backend, spin_us, active_probe_us, links) = if use_zero_config_net {
+        let spin_us_eff = spin_us.unwrap_or(default_spin_us);
+        let probe_us_eff = active_probe_us.unwrap_or(default_probe_us);
+        let desired_lanes = streams.unwrap_or(if matches!(backend, Backend::Rdma) {
+            1
+        } else {
+            2
+        });
+        let (c, links) = links::open_zero_config_network_cluster(links::ZeroConfigNetOpts {
+            node,
+            backend,
+            peer,
+            listen_port,
+            rdma_device,
+            epoch,
+            desired_lanes,
+            sqpoll,
+            threaded: threaded.unwrap_or(default_threaded),
+            usb4_ip_uring,
+            spin_us: spin_us_eff,
+            ccd_cores: &ccd_cores,
+        })?;
+        (c, backend, spin_us_eff, probe_us_eff, links)
+    } else {
+        let (c, local_endpoints) = resolve_serve_cluster(ClusterOpts {
+            config,
+            node,
+            backend,
+            endpoints,
+            peer,
+            listen_port,
+            rdma_device,
+            epoch,
+            configfs,
+        })?;
+        let effective_backend =
+            resolve_effective_backend(backend, &c, node, local_endpoints.as_deref());
+        let (eff_spin_default, eff_probe_default, eff_threaded_default) =
+            effective_backend.defaults();
+        let spin_us_eff = spin_us.unwrap_or(eff_spin_default);
+        let probe_us_eff = active_probe_us.unwrap_or(eff_probe_default);
+        anyhow::ensure!(!lifecycle::stopping(), "interrupted during startup");
+        let vc_count = usb4_rdma_core::Routes::new(&c)?.vc_count();
+        let rx_cap = c.queue_depth * vc_count.max(2) + 16;
+        let links = open_links(LinkOpts {
+            cluster: &c,
+            node,
+            backend,
+            effective_backend,
+            dir: emulated_dir,
+            local_endpoints: local_endpoints.as_deref(),
+            rdma_device,
+            sqpoll,
+            threaded_opt: threaded,
+            default_threaded: eff_threaded_default,
+            usb4_ip_uring,
+            spin_us: spin_us_eff,
+            rx_cap,
+            ccd_cores: &ccd_cores,
+        })?;
+        (c, effective_backend, spin_us_eff, probe_us_eff, links)
     };
     let stop_barrier = shutdown_fd
         .map(|fd| {
@@ -395,26 +480,12 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             Ok::<_, std::io::Error>(barrier)
         })
         .transpose()?;
-    anyhow::ensure!(!lifecycle::stopping(), "interrupted during startup");
-    let vc_count = usb4_rdma_core::Routes::new(&c)?.vc_count();
-    let rx_cap = c.queue_depth * vc_count.max(2) + 16;
-    let links = open_links(LinkOpts {
-        cluster: &c,
-        node,
-        backend,
-        effective_backend,
-        dir: emulated_dir,
-        local_endpoints: local_endpoints.as_deref(),
-        rdma_device,
-        sqpoll,
-        threaded_opt: threaded,
-        default_threaded,
-        spin_us,
-        rx_cap,
-        ccd_cores: &ccd_cores,
-    })?;
-    if let Some(&core0) = ccd_cores.first() {
-        usb4_stream_hal::affinity::pin_current_thread(core0);
+    if pin_cores {
+        if let Some(&core0) = ccd_cores.first() {
+            usb4_stream_hal::affinity::pin_current_thread(core0);
+        } else {
+            usb4_stream_hal::affinity::promote_realtime_qos();
+        }
     }
     for (idx, link) in links.iter().enumerate() {
         let caps = link.capabilities();
@@ -835,6 +906,16 @@ mod tests {
 
         let default_cli = Cli::try_parse_from(["usb4-rdmad"]).unwrap();
         assert_eq!(default_cli.checksum, ChecksumArg::Header);
+        assert_eq!(default_cli.streams, None);
+        assert_eq!(default_cli.usb4_ip_uring, None);
+
+        let multi =
+            Cli::try_parse_from(["usb4-rdmad", "--streams", "4", "--usb4-ip-uring", "false"])
+                .unwrap();
+        assert_eq!(multi.streams, Some(4));
+        assert_eq!(multi.usb4_ip_uring, Some(false));
+        assert!(Cli::try_parse_from(["usb4-rdmad", "--streams", "0"]).is_err());
+        assert!(Cli::try_parse_from(["usb4-rdmad", "--streams", "9"]).is_err());
 
         assert!(
             Cli::try_parse_from(["usb4-rdmad", "--allow-cstates", "--cpu-dma-latency-us", "0"])

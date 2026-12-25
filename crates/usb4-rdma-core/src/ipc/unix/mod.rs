@@ -81,7 +81,19 @@ impl Mapping {
 
     fn map(fd: OwnedFd) -> Result<Self> {
         let file = File::from(fd);
-        if file.metadata()?.len() != MAP_BYTES as u64 {
+        let file_len = file.metadata()?.len();
+        #[cfg(target_os = "macos")]
+        let valid_len = {
+            // Darwin `shm_open` rounds `ftruncate` sizes up to the 16 KiB VM page boundary.
+            // SAFETY: sysconf queries a constant process property with no pointers.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+            let expected = MAP_BYTES as u64;
+            let rounded = expected.div_ceil(page) * page;
+            file_len == expected || file_len == rounded
+        };
+        #[cfg(not(target_os = "macos"))]
+        let valid_len = file_len == MAP_BYTES as u64;
+        if !valid_len {
             return Err(Error::Protocol("arena size"));
         }
         let fd = OwnedFd::from(file);

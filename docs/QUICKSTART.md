@@ -51,7 +51,7 @@ usb4-rdmad
 usb4-rdmad -n 1
 ```
 
-Both daemons bind `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`, and `--backend auto` (default) picks the fastest available transport (`USB4STREAM` on Linux when ConfigFS endpoints exist, `Thunderbolt RDMA` between enabled Apple Silicon Macs, or `USB4-IP` across Linux ↔ macOS and non-TB5 links). Pass `--peer <ip>` (or `-e auto://<host>:<port>`, `-e rdma://...`, `-e usb4-ip://...`) when bypassing UDP beacon discovery. Verify readiness:
+Both daemons bind `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`, and `--backend auto` (default) picks the fastest available transport (`USB4STREAM` on Linux when ConfigFS endpoints exist, `Thunderbolt RDMA` between enabled Apple Silicon Macs or compatible `0xFA57` providers, or `USB4-IP` across Linux ↔ macOS and non-TB5 links). In zero-config network mode, node `0` accepts both direct TCP connections and UDP discovery beacons on `--listen-port` (default `19400`) and negotiates `--streams <1..=8>` parallel TCP lanes (default `2`). Pass `--peer <ip>` (or `-e auto://<host>:<port>`, `-e rdma://...`, `-e usb4-ip://...`) when bypassing UDP beacon discovery; if Linux firewall rules block unsolicited inbound TCP on `thunderbolt0`, run the macOS host as node `0` and connect from Linux with `--peer`. Verify readiness:
 
 ```sh
 usb4-rdma-ctl monitor --links
@@ -108,6 +108,7 @@ The client clears its local buffer before reading back the peer’s bytes. On su
 ## Troubleshooting
 
 - **No service in `doctor` / `init`**: Verify `CONFIG_USB4_STREAM`, `CONFIG_USB4_CONFIGFS`, `CONFIG_CONFIGFS_FS`, and cable negotiation.
+- **Linux ↔ macOS USB4-IP tuning**: Run `usb4-rdma-ctl doctor` to inspect `usb4_ip_tuning` warnings (MTU `1500` vs jumbo frames, macOS `delayed_ack`, socket buffer limits, and `rdma_ctl status`). Keep `--streams 2` on 4 P-core Macs (e.g. M4 Air) so worker + reactor threads leave a P-core for kernel TCP and the app.
 - **macOS background sessions**: On macOS 27.x, processes detached past a closed SSH session (`nohup ... &`) lose LAN socket delivery; run `usb4-rdmad` in an active terminal session or via `launchd`.
 - **Fabric stays unready**: Check matching `--epoch`, crossed hop IDs, same endpoint count on both hosts, and `/dev/tbstream*` permissions.
 - **After a link drop**: Increment `--epoch` (or `epoch` in TOML) across nodes and restart cleanly (`SIGTERM`).

@@ -96,6 +96,7 @@ pub struct RdmaPendingEndpoint {
     pub(super) rx_sges: Box<[IbvSge; RX_SLOTS]>,
     pub(super) rx_wrs: Box<[IbvRecvWr; RX_SLOTS]>,
     pub(super) comp_fd: Option<RawFd>,
+    pub(super) max_inline_data: u32,
 }
 
 impl RdmaPendingEndpoint {
@@ -277,7 +278,7 @@ impl RdmaPendingEndpoint {
                 max_recv_wr: RX_SLOTS as u32,
                 max_send_sge: 1,
                 max_recv_sge: 1,
-                max_inline_data: 0,
+                max_inline_data: 256,
             },
             qp_type: IBV_QPT_RC,
             sq_sig_all: 0,
@@ -285,9 +286,18 @@ impl RdmaPendingEndpoint {
         let qp = if rx_mr.is_null() {
             std::ptr::null_mut()
         } else {
+            // Try inline small-message sends first; fall back to 0 if provider rejects it.
             // SAFETY: `pd` and CQs are valid when `rx_mr` is non-null.
-            unsafe { (api.create_qp)(pd, &mut init_attr) }
+            let q = unsafe { (api.create_qp)(pd, &mut init_attr) };
+            if !q.is_null() {
+                q
+            } else {
+                init_attr.cap.max_inline_data = 0;
+                // SAFETY: retry with zero inline payload for strict providers.
+                unsafe { (api.create_qp)(pd, &mut init_attr) }
+            }
         };
+        let max_inline_data = init_attr.cap.max_inline_data;
 
         let mut handles = VerbsHandles {
             api,
@@ -384,7 +394,7 @@ impl RdmaPendingEndpoint {
         let qpn = unsafe { (*handles.qp).qp_num };
         let psn = (qpn ^ (std::process::id().wrapping_mul(2_654_435_761))) & 0x00FF_FFFF;
         let mtu = (port_attr.active_mtu.clamp(IBV_MTU_256, IBV_MTU_4096)) as u8;
-        let speed_mbps = if is_tb { 80_000 } else { 40_000 };
+        let speed_mbps = infer_port_speed_mbps(&port_attr, is_tb);
 
         Ok(Self {
             handles,
@@ -406,6 +416,7 @@ impl RdmaPendingEndpoint {
             rx_sges,
             rx_wrs,
             comp_fd,
+            max_inline_data,
         })
     }
 
@@ -515,6 +526,7 @@ impl RdmaPendingEndpoint {
             closed: false,
             comp_fd: self.comp_fd,
             poll_send_first: false,
+            max_inline_data: self.max_inline_data,
         })
     }
 }

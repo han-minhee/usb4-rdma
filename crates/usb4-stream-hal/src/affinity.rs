@@ -1,4 +1,4 @@
-//! Linux L3/CCD physical core discovery and best-effort thread pinning.
+//! Linux L3/CCD physical core discovery, thread pinning, and macOS P-core QoS promotion.
 
 /// Parse a Linux sysfs CPU list such as `"0-7,16-23"` into sorted unique CPU IDs.
 pub fn parse_cpu_list(raw: &str) -> Vec<usize> {
@@ -27,6 +27,7 @@ pub fn parse_cpu_list(raw: &str) -> Vec<usize> {
 }
 
 /// Filter `cpus` to distinct physical cores by picking the lowest CPU in each `thread_siblings_list`.
+#[cfg(any(not(target_os = "macos"), test))]
 fn select_primary_physical_cores<F>(cpus: &[usize], mut read_siblings: F) -> Vec<usize>
 where
     F: FnMut(usize) -> Option<String>,
@@ -47,34 +48,77 @@ where
     primary
 }
 
-/// Discover distinct physical cores sharing the primary L3/CCD cache on Linux.
-/// Falls back cleanly to available online logical CPUs if sysfs cache topology is unavailable.
+/// Discover distinct physical cores sharing the primary L3/CCD cache on Linux,
+/// or Apple Silicon performance-core slots on macOS.
+/// Falls back cleanly to available online logical CPUs if topology metadata is unavailable.
 pub fn ccd_physical_cores() -> Vec<usize> {
-    let l3_cpus =
-        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list")
+    #[cfg(target_os = "macos")]
+    {
+        let mut perf_cores: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: static NUL-terminated sysctl name and initialized stack output buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.physicalcpu".as_ptr(),
+                (&mut perf_cores as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && perf_cores > 0 {
+            return (0..perf_cores as usize).collect();
+        }
+        (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let l3_cpus =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list")
+                .ok()
+                .map(|s| parse_cpu_list(&s))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+                        .ok()
+                        .map(|s| parse_cpu_list(&s))
+                        .unwrap_or_default();
+                    if online.is_empty() {
+                        (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect()
+                    } else {
+                        online
+                    }
+                });
+        select_primary_physical_cores(&l3_cpus, |cpu| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+            ))
             .ok()
-            .map(|s| parse_cpu_list(&s))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
-                    .ok()
-                    .map(|s| parse_cpu_list(&s))
-                    .unwrap_or_default();
-                if online.is_empty() {
-                    (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect()
-                } else {
-                    online
-                }
-            });
-    select_primary_physical_cores(&l3_cpus, |cpu| {
-        std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        ))
-        .ok()
-    })
+        })
+    }
 }
 
-/// Best-effort pin of the calling OS thread onto `cpu`; silently ignores cgroup/permission restrictions.
+/// Promote the calling thread to `QOS_CLASS_USER_INTERACTIVE` on macOS so Apple Silicon
+/// keeps reactor and link workers on performance cores (`perflevel0`). No-op elsewhere.
+pub fn promote_realtime_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: libc::c_int,
+            ) -> libc::c_int;
+        }
+        // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS hint.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+}
+
+/// Best-effort pin of the calling OS thread onto `cpu` on Linux (or P-core QoS promotion
+/// on macOS); silently ignores cgroup/permission restrictions.
 pub fn pin_current_thread(cpu: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: zeroed cpu_set_t is valid for CPU_ZERO/CPU_SET on Linux.
@@ -86,7 +130,12 @@ pub fn pin_current_thread(cpu: usize) {
             let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cpu;
+        promote_realtime_qos();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = cpu;
 }
 

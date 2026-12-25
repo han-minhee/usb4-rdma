@@ -121,7 +121,93 @@ impl ThreadedLink {
                 if let Some(cpu) = pin_core {
                     crate::affinity::pin_current_thread(cpu);
                 }
-                if let Err(e) = stream_worker_loop(&file, &r, spin_us, poll_ready) {
+                if let Err(e) = stream_worker_loop(&file, &r, spin_us, poll_ready, false) {
+                    *r.cause.lock().unwrap() = Some(e);
+                    r.error.store(true, Ordering::Release);
+                    r.rx_wake.wake();
+                }
+            })?;
+        Ok(Self {
+            caps,
+            mode: RingKind::Direct(rings),
+            cached_tx_head: Cell::new(0),
+            cached_ctrl_tx_head: Cell::new(0),
+            next_tx_id: 1,
+            pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            handle: Some(handle),
+        })
+    }
+
+    /// Spawn a direct zero-copy worker over a tuned `TcpStream` (USB4-IP).
+    ///
+    /// On Linux with `use_uring = true` and `feature = "uring"`, uses `UringWorker`
+    /// (`ReadFixed` slabs + `WriteFixed` control TX + `Writev` zero-copy MR scatter-gather),
+    /// falling back cleanly to the `DirectRings` socket worker if `RLIMIT_MEMLOCK` or
+    /// `io_uring` setup fails (`ENOMEM` / `ENOSYS` / `EPERM`). On macOS, promotes P-core QoS
+    /// (`QOS_CLASS_USER_INTERACTIVE`) and runs `stream_worker_loop`.
+    pub fn spawn_tcp_pinned(
+        stream: std::net::TcpStream,
+        mut caps: LinkCapabilities,
+        spin_us: u64,
+        use_uring: bool,
+        sqpoll: bool,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        use std::os::fd::OwnedFd;
+        caps.transport_kind = crate::TransportKind::Usb4Ip;
+        caps.kernel_copies = true;
+        caps.zero_copy_dma = false;
+        stream.set_nonblocking(true)?;
+        let file = std::fs::File::from(OwnedFd::from(stream));
+        #[cfg(all(target_os = "linux", feature = "uring"))]
+        if use_uring {
+            let fallback_file = file.try_clone()?;
+            match Self::spawn_uring_inner(file, caps, spin_us, sqpoll, pin_core, true) {
+                Ok(link) => return Ok(link),
+                Err(usb4_proto::Error::Io(ref err))
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOMEM | libc::ENOSYS | libc::EPERM)
+                    ) =>
+                {
+                    eprintln!(
+                        "usb4-rdma notice: io_uring USB4-IP worker unavailable ({err}); falling back to direct socket worker"
+                    );
+                    caps.fixed_buffers = false;
+                    caps.sqpoll = false;
+                    return Self::spawn_tcp_socket_worker(fallback_file, caps, spin_us, pin_core);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let _ = (use_uring, sqpoll);
+        caps.fixed_buffers = false;
+        caps.sqpoll = false;
+        Self::spawn_tcp_socket_worker(file, caps, spin_us, pin_core)
+    }
+
+    fn spawn_tcp_socket_worker(
+        file: std::fs::File,
+        caps: LinkCapabilities,
+        spin_us: u64,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        let rings = Self::alloc_direct_rings(RX_SLAB_BYTES)?;
+        let r = rings.clone();
+        let handle = thread::Builder::new()
+            .name(format!("u4rd-tcp-{}", caps.peer))
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                // SAFETY: PR_SET_TIMERSLACK takes only scalar integer arguments and no pointers.
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+                }
+                if let Some(cpu) = pin_core {
+                    crate::affinity::pin_current_thread(cpu);
+                } else {
+                    crate::affinity::promote_realtime_qos();
+                }
+                if let Err(e) = stream_worker_loop(&file, &r, spin_us, true, true) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
                     r.rx_wake.wake();
@@ -146,10 +232,22 @@ impl ThreadedLink {
     #[cfg(all(target_os = "linux", feature = "uring"))]
     pub fn spawn_uring_pinned(
         file: std::fs::File,
+        caps: LinkCapabilities,
+        spin_us: u64,
+        sqpoll: bool,
+        pin_core: Option<usize>,
+    ) -> Result<Self> {
+        Self::spawn_uring_inner(file, caps, spin_us, sqpoll, pin_core, false)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "uring"))]
+    fn spawn_uring_inner(
+        file: std::fs::File,
         mut caps: LinkCapabilities,
         spin_us: u64,
         sqpoll: bool,
         pin_core: Option<usize>,
+        is_tcp: bool,
     ) -> Result<Self> {
         use std::os::fd::AsRawFd;
         // SAFETY: FD remains owned; fcntl updates its file-status flags.
@@ -176,16 +274,17 @@ impl ThreadedLink {
                 if let Some(cpu) = pin_core {
                     crate::affinity::pin_current_thread(cpu);
                 }
-                let mut state = match uring_worker::UringWorker::new(file, r.clone(), sqpoll) {
-                    Ok(s) => {
-                        let _ = init_tx.send(Ok(()));
-                        s
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
+                let mut state =
+                    match uring_worker::UringWorker::new(file, r.clone(), sqpoll, is_tcp) {
+                        Ok(s) => {
+                            let _ = init_tx.send(Ok(()));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
                 if let Err(e) = state.run(spin_us) {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);

@@ -25,7 +25,72 @@ const DISCOVERY_MCAST_V4: Ipv4Addr = Ipv4Addr::new(239, 254, 85, 52);
 const BEACON_MAGIC: [u8; 4] = *b"U4DP";
 const BEACON_VERSION: u16 = 1;
 const BEACON_BYTES: usize = 24;
-const TCP_BUF_BYTES: libc::c_int = 4 * 1024 * 1024;
+const LANE_MAGIC: [u8; 4] = *b"U4LN";
+const LANE_VERSION: u16 = 1;
+const LANE_BYTES: usize = 16;
+const TCP_BUF_STEPS: &[libc::c_int] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+const DEFAULT_NOTSENT_LOWAT: u32 = 256 * 1024;
+#[cfg(target_os = "macos")]
+const MACOS_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+
+/// Per-socket TCP tuning applied to USB4-IP data and control links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpTuning {
+    /// Optional `TCP_NOTSENT_LOWAT` cap in bytes to curb send-buffer bloat behind bulk writes.
+    pub notsent_lowat: Option<u32>,
+    /// Best-effort Linux `SO_BUSY_POLL` interval in microseconds.
+    pub busy_poll_us: Option<u32>,
+    /// Whether to set/re-arm Linux `TCP_QUICKACK` on short receives.
+    pub quickack: bool,
+}
+
+impl Default for TcpTuning {
+    fn default() -> Self {
+        let notsent_lowat = match std::env::var("USB4_RDMA_TCP_NOTSENT_LOWAT") {
+            Ok(v) if matches!(v.trim(), "0" | "off" | "none") => None,
+            Ok(v) => v.trim().parse::<u32>().ok().or(Some(DEFAULT_NOTSENT_LOWAT)),
+            Err(_) => Some(DEFAULT_NOTSENT_LOWAT),
+        };
+        let busy_poll_us = std::env::var("USB4_RDMA_TCP_BUSY_POLL_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let quickack = !std::env::var("USB4_RDMA_TCP_QUICKACK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        Self {
+            notsent_lowat,
+            busy_poll_us,
+            quickack,
+        }
+    }
+}
+
+/// Returns whether Linux `TCP_QUICKACK` re-arming is enabled in the active default tuning.
+pub fn quickack_enabled() -> bool {
+    cfg!(target_os = "linux") && TcpTuning::default().quickack
+}
+
+/// Re-arm Linux `TCP_QUICKACK` on a live TCP socket after a short receive.
+#[inline]
+pub fn rearm_quickack(fd: RawFd) {
+    #[cfg(target_os = "linux")]
+    {
+        let one: libc::c_int = 1;
+        // SAFETY: `fd` is a live TCP socket and `one` is an initialized `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = fd;
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Usb4IpInterface {
@@ -34,6 +99,8 @@ pub struct Usb4IpInterface {
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
     pub speed_mbps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
     pub up: bool,
     pub is_bridge: bool,
 }
@@ -69,9 +136,15 @@ pub fn parse_macos_hardware_ports(raw: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Parse `ifconfig -a` output into the set of interfaces reporting `status: active`.
+/// Parse `ifconfig -a` output into `(active_ifaces, mtu_map)`.
 pub fn parse_macos_ifconfig_active(raw: &str) -> BTreeSet<String> {
+    parse_macos_ifconfig_info(raw).0
+}
+
+/// Parse `ifconfig -a` output into active interface names and per-interface MTU values.
+pub fn parse_macos_ifconfig_info(raw: &str) -> (BTreeSet<String>, BTreeMap<String, u32>) {
     let mut active = BTreeSet::new();
+    let mut mtus = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in raw.lines() {
         if !line.starts_with([' ', '\t']) {
@@ -81,6 +154,17 @@ pub fn parse_macos_ifconfig_active(raw: &str) -> BTreeSet<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            if let Some(ref iface) = current
+                && let Some(pos) = line.find(" mtu ")
+            {
+                let val = line[pos + 5..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok());
+                if let Some(mtu) = val {
+                    mtus.insert(iface.clone(), mtu);
+                }
+            }
             continue;
         }
         if let Some(ref iface) = current
@@ -90,7 +174,45 @@ pub fn parse_macos_ifconfig_active(raw: &str) -> BTreeSet<String> {
             active.insert(iface.clone());
         }
     }
-    active
+    (active, mtus)
+}
+
+/// Parse `system_profiler SPThunderboltDataType` output into `(receptacle, speed_mbps)` pairs
+/// for connected Thunderbolt/USB4 ports.
+pub fn parse_macos_thunderbolt_speeds(raw: &str) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    let mut connected = false;
+    let mut speed_mbps: Option<u32> = None;
+    let mut receptacle: Option<u32> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Port:" {
+            if connected && let (Some(rec), Some(sp)) = (receptacle, speed_mbps) {
+                out.insert(rec, sp);
+            }
+            connected = false;
+            speed_mbps = None;
+            receptacle = None;
+        } else if let Some(status) = trimmed.strip_prefix("Status:") {
+            connected = status.trim().eq_ignore_ascii_case("Device connected");
+        } else if let Some(sp) = trimmed.strip_prefix("Speed:") {
+            let sp = sp.trim();
+            if !sp.starts_with("Up to")
+                && let Some(num) = sp.strip_suffix("Gb/s").or_else(|| sp.strip_suffix("Gbps"))
+                && let Ok(gbps) = num.trim().parse::<f64>()
+                && gbps.is_finite()
+                && gbps > 0.0
+            {
+                speed_mbps = Some((gbps * 1000.0).round() as u32);
+            }
+        } else if let Some(rec) = trimmed.strip_prefix("Receptacle:") {
+            receptacle = rec.trim().parse::<u32>().ok();
+        }
+    }
+    if connected && let (Some(rec), Some(sp)) = (receptacle, speed_mbps) {
+        out.insert(rec, sp);
+    }
+    out
 }
 
 fn collect_ifaddrs() -> BTreeMap<String, IfAddrsInfo> {
@@ -189,6 +311,9 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .filter(|&v| v > 0)
                     .map_or(40_000, |v| v as u32);
+                let mtu = std::fs::read_to_string(path.join("mtu"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
                 let info = ifaddrs.get(&name);
                 out.push(Usb4IpInterface {
                     name,
@@ -200,6 +325,7 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                         .map(|i| i.ipv6.iter().map(ToString::to_string).collect())
                         .unwrap_or_default(),
                     speed_mbps,
+                    mtu,
                     up: oper_up || info.is_some_and(|i| i.up),
                     is_bridge: false,
                 });
@@ -216,18 +342,33 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
             .filter(|o| o.status.success())
             .map(|o| parse_macos_hardware_ports(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or_default();
-        let active_ifaces = std::process::Command::new("ifconfig")
+        let (active_ifaces, mtus) = std::process::Command::new("ifconfig")
             .arg("-a")
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| parse_macos_ifconfig_active(&String::from_utf8_lossy(&o.stdout)))
+            .map(|o| parse_macos_ifconfig_info(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or_default();
+        let tb_speeds = std::process::Command::new("system_profiler")
+            .arg("SPThunderboltDataType")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_macos_thunderbolt_speeds(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        let max_tb_speed = tb_speeds.values().copied().max().unwrap_or(40_000);
         for (port, dev) in ports {
             let info = ifaddrs.get(&dev);
             let is_bridge =
                 port.to_ascii_lowercase().contains("bridge") || dev.starts_with("bridge");
             let has_ip = info.is_some_and(|i| !i.ipv4.is_empty() || !i.ipv6.is_empty());
+            let speed_mbps = if is_bridge {
+                max_tb_speed
+            } else if let Some(idx) = dev.strip_prefix("en").and_then(|s| s.parse::<u32>().ok()) {
+                tb_speeds.get(&idx).copied().unwrap_or(max_tb_speed)
+            } else {
+                max_tb_speed
+            };
             out.push(Usb4IpInterface {
                 name: dev.clone(),
                 hardware_port: Some(port),
@@ -237,7 +378,8 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                 ipv6: info
                     .map(|i| i.ipv6.iter().map(ToString::to_string).collect())
                     .unwrap_or_default(),
-                speed_mbps: 40_000,
+                speed_mbps,
+                mtu: mtus.get(&dev).copied(),
                 up: active_ifaces.contains(&dev) || has_ip,
                 is_bridge,
             });
@@ -563,24 +705,347 @@ fn connect_raw_with_timeout(
     Ok(())
 }
 
-/// Apply low-latency, high-throughput tuning (`TCP_NODELAY`, 4 MiB socket buffers, non-blocking).
-pub fn configure_tcp_socket(stream: &TcpStream) -> Result<()> {
+/// Apply low-latency, high-throughput tuning (`TCP_NODELAY`, stepped socket buffers,
+/// optional `TCP_NOTSENT_LOWAT`, `TCP_QUICKACK`, `SO_BUSY_POLL`, `SO_NOSIGPIPE`, non-blocking).
+pub fn configure_tcp_socket_tuned(stream: &TcpStream, tuning: TcpTuning) -> Result<()> {
     stream.set_nodelay(true)?;
-    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        let size = TCP_BUF_BYTES;
-        // SAFETY: `stream` owns a live socket FD and `size` is an initialized `c_int`.
-        let _ = unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        let one: libc::c_int = 1;
+        // SAFETY: `fd` is a live socket and `one` is an initialized `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
                 libc::SOL_SOCKET,
-                opt,
-                (&size as *const libc::c_int).cast(),
-                std::mem::size_of_val(&size) as libc::socklen_t,
-            )
-        };
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+    }
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        for &size in TCP_BUF_STEPS {
+            // SAFETY: `fd` is live and `size` is an initialized `c_int`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+    if let Some(lowat) = tuning.notsent_lowat {
+        let val = lowat as libc::c_int;
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fd` is a live TCP socket and `val` is an initialized `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of_val(&val) as libc::socklen_t,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: `fd` is a live TCP socket and `val` is an initialized `c_int`; 0x201 is TCP_NOTSENT_LOWAT.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                MACOS_TCP_NOTSENT_LOWAT,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of_val(&val) as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if tuning.quickack {
+            rearm_quickack(fd);
+        }
+        if let Some(us) = tuning.busy_poll_us {
+            let val = us as libc::c_int;
+            // SAFETY: `fd` is a live socket and `val` is an initialized `c_int`.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BUSY_POLL,
+                    (&val as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&val) as libc::socklen_t,
+                );
+            }
+        }
     }
     stream.set_nonblocking(true)?;
     Ok(())
+}
+
+/// Apply default low-latency, high-throughput tuning to a USB4-IP TCP socket.
+pub fn configure_tcp_socket(stream: &TcpStream) -> Result<()> {
+    configure_tcp_socket_tuned(stream, TcpTuning::default())
+}
+
+/// Bind a reusable non-blocking TCP listener for `local_bind` (default `0.0.0.0:19400`).
+pub fn bind_listener_for_peer(local_bind: Option<&str>) -> Result<TcpListener> {
+    let bind_spec = local_bind.unwrap_or("0.0.0.0:19400");
+    let addrs = resolve_socket_addrs(bind_spec, DEFAULT_TCP_PORT)?;
+    let listener = bind_reuse_listener(addrs[0])?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Accept one incoming TCP connection on `listener` and tune it.
+pub fn accept_one(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                configure_tcp_socket(&stream)?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(Error::Timeout);
+                }
+                let mut pfd = [libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                let _ = crate::os::wait_fds(&mut pfd, rem.min(Duration::from_millis(25)));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Accept one TCP connection on `listener` while simultaneously answering UDP discovery beacons
+/// so node 0 works whether node 1 passes `--peer <ip>` or uses zero-config beacon discovery.
+pub fn accept_one_or_beacon(
+    listener: &TcpListener,
+    epoch: u64,
+    local_node: NodeId,
+    local_tcp_port: u16,
+    discovery_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let beacon_sock = open_beacon_socket(discovery_port).ok();
+    let pkt = encode_beacon(epoch, local_node, local_tcp_port);
+    let targets = beacon_sock
+        .as_ref()
+        .map(|s| prepare_beacon_targets(s, discovery_port))
+        .unwrap_or_default();
+    let deadline = Instant::now() + timeout;
+    let mut last_send: Option<Instant> = None;
+    let mut buf = [0u8; 64];
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                configure_tcp_socket(&stream)?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::Timeout);
+        }
+        if let Some(ref sock) = beacon_sock {
+            if last_send.is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(100)) {
+                for &dst in &targets {
+                    let _ = sock.send_to(&pkt, dst);
+                }
+                last_send = Some(now);
+            }
+            while let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if let Some((pe, pn, pport)) = decode_beacon(&buf[..n])
+                    && pe == epoch
+                    && pn != local_node
+                    && pport != 0
+                {
+                    let _ = sock.send_to(&pkt, SocketAddr::new(src.ip(), discovery_port));
+                }
+            }
+        }
+        let wait_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        let mut pfd = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: beacon_sock.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if beacon_sock.is_some() { 2 } else { 1 };
+        let _ = crate::os::wait_fds(&mut pfd[..nfds], wait_dur);
+    }
+}
+
+/// Connect one tuned non-blocking TCP stream to `peer_addr` (returning the connected `SocketAddr`).
+pub fn connect_tcp_with_addr(
+    local_bind: Option<&str>,
+    peer_addr: &str,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr, Option<SocketAddr>)> {
+    let deadline = Instant::now() + timeout;
+    let peers = resolve_socket_addrs(peer_addr, DEFAULT_TCP_PORT)?;
+    let local_addr = local_bind
+        .and_then(|s| resolve_socket_addrs(s, DEFAULT_TCP_PORT).ok())
+        .and_then(|v| v.into_iter().next())
+        .filter(|addr| !addr.ip().is_unspecified());
+    loop {
+        for &remote in &peers {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::Timeout);
+            }
+            match connect_with_optional_bind(
+                remote,
+                local_addr,
+                rem.min(Duration::from_millis(250)),
+            ) {
+                Ok(stream) => {
+                    configure_tcp_socket(&stream)?;
+                    return Ok((stream, remote, local_addr));
+                }
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn encode_lane_header(epoch: u64, lane_idx: u8, total_lanes: u8) -> [u8; LANE_BYTES] {
+    let mut b = [0u8; LANE_BYTES];
+    b[0..4].copy_from_slice(&LANE_MAGIC);
+    b[4..6].copy_from_slice(&LANE_VERSION.to_le_bytes());
+    b[6] = lane_idx;
+    b[7] = total_lanes;
+    b[8..16].copy_from_slice(&epoch.to_le_bytes());
+    b
+}
+
+fn decode_lane_header(b: &[u8; LANE_BYTES]) -> Result<(u64, u8, u8)> {
+    if b[0..4] != LANE_MAGIC {
+        return Err(Error::Protocol("invalid USB4-IP sub-lane magic"));
+    }
+    let version = u16::from_le_bytes([b[4], b[5]]);
+    if version != LANE_VERSION {
+        return Err(Error::Protocol("unsupported USB4-IP sub-lane version"));
+    }
+    let lane_idx = b[6];
+    let total_lanes = b[7];
+    let epoch = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    Ok((epoch, lane_idx, total_lanes))
+}
+
+/// Accept sub-lanes `1..total_lanes` on the same listener, ordered strictly by `lane_idx`.
+pub fn accept_tcp_sub_lanes(
+    listener: &TcpListener,
+    expected_peer_ip: Option<IpAddr>,
+    epoch: u64,
+    total_lanes: usize,
+    timeout: Duration,
+) -> Result<Vec<TcpStream>> {
+    if total_lanes <= 1 {
+        return Ok(Vec::new());
+    }
+    let expected = total_lanes - 1;
+    let mut slots: Vec<Option<TcpStream>> = (0..expected).map(|_| None).collect();
+    let deadline = Instant::now() + timeout;
+    let mut filled = 0usize;
+    while filled < expected {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let mut stream = accept_one(listener, rem)?;
+        if let Some(exp_ip) = expected_peer_ip
+            && let Ok(peer) = stream.peer_addr()
+            && peer.ip() != exp_ip
+        {
+            continue;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(rem))?;
+        let mut hdr = [0u8; LANE_BYTES];
+        stream.read_exact(&mut hdr)?;
+        stream.set_read_timeout(None)?;
+        let (pe, lane_idx, ptotal) = decode_lane_header(&hdr)?;
+        if pe != epoch
+            || ptotal as usize != total_lanes
+            || lane_idx == 0
+            || lane_idx as usize >= total_lanes
+        {
+            return Err(Error::Protocol("USB4-IP sub-lane header mismatch"));
+        }
+        let slot = lane_idx as usize - 1;
+        if slots[slot].is_some() {
+            return Err(Error::Protocol("duplicate USB4-IP sub-lane index"));
+        }
+        configure_tcp_socket(&stream)?;
+        slots[slot] = Some(stream);
+        filled += 1;
+    }
+    Ok(slots.into_iter().map(Option::unwrap).collect())
+}
+
+/// Connect sub-lanes `1..total_lanes` to the same remote `SocketAddr` and announce `U4LN`.
+pub fn connect_tcp_sub_lanes(
+    remote: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    epoch: u64,
+    total_lanes: usize,
+    timeout: Duration,
+) -> Result<Vec<TcpStream>> {
+    if total_lanes <= 1 {
+        return Ok(Vec::new());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::with_capacity(total_lanes - 1);
+    for lane_idx in 1..total_lanes {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let mut stream = connect_with_optional_bind(remote, local_addr, rem)?;
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(rem))?;
+        let hdr = encode_lane_header(epoch, lane_idx as u8, total_lanes as u8);
+        stream.write_all(&hdr)?;
+        stream.flush()?;
+        stream.set_write_timeout(None)?;
+        configure_tcp_socket(&stream)?;
+        out.push(stream);
+    }
+    Ok(out)
 }
 
 /// Establish a tuned non-blocking TCP connection between two fabric peers.
@@ -594,61 +1059,63 @@ pub fn connect_tcp_peer(
     is_listener: bool,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let deadline = Instant::now() + timeout;
     if is_listener {
-        let bind_spec = local_bind.unwrap_or("0.0.0.0:19400");
-        let addrs = resolve_socket_addrs(bind_spec, DEFAULT_TCP_PORT)?;
-        let listener = bind_reuse_listener(addrs[0])?;
-        listener.set_nonblocking(true)?;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    configure_tcp_socket(&stream)?;
-                    return Ok(stream);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(Error::Timeout);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let listener = bind_listener_for_peer(local_bind)?;
+        accept_one(&listener, timeout)
     } else {
         let peer = peer_addr
             .ok_or_else(|| Error::Config("USB4-IP connector requires a peer address".into()))?;
-        let peers = resolve_socket_addrs(peer, DEFAULT_TCP_PORT)?;
-        let local_addr = local_bind
-            .and_then(|s| resolve_socket_addrs(s, DEFAULT_TCP_PORT).ok())
-            .and_then(|v| v.into_iter().next())
-            .filter(|addr| !addr.ip().is_unspecified());
-        loop {
-            for &remote in &peers {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(Error::Timeout);
-                }
-                match connect_with_optional_bind(
-                    remote,
-                    local_addr,
-                    rem.min(Duration::from_millis(250)),
-                ) {
-                    Ok(stream) => {
-                        configure_tcp_socket(&stream)?;
-                        return Ok(stream);
-                    }
-                    Err(_) => {
-                        if Instant::now() >= deadline {
-                            return Err(Error::Timeout);
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let (stream, _, _) = connect_tcp_with_addr(local_bind, peer, timeout)?;
+        Ok(stream)
+    }
+}
+
+/// Inspect active USB4-IP interfaces and OS TCP settings and return actionable tuning hints.
+pub fn inspect_usb4_ip_tuning(ifaces: &[Usb4IpInterface]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for iface in ifaces {
+        if iface.up
+            && (!iface.ipv4.is_empty() || !iface.ipv6.is_empty())
+            && iface.mtu.is_some_and(|m| m <= 1500)
+        {
+            warnings.push(format!(
+                "USB4-IP interface {} uses MTU {} (max ~65500); raising MTU to 9000 or 65500 on both peers cuts framing overhead",
+                iface.name,
+                iface.mtu.unwrap_or(1500)
+            ));
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "net.inet.tcp.delayed_ack"])
+            .output()
+            && out.status.success()
+            && let Ok(val) = String::from_utf8_lossy(&out.stdout).trim().parse::<i32>()
+            && val != 0
+        {
+            warnings.push(format!(
+                "macOS net.inet.tcp.delayed_ack={val}; setting 0 or 2 reduces ping-pong latency spikes over Thunderbolt Bridge"
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (name, path) in [
+            ("net.core.rmem_max", "/proc/sys/net/core/rmem_max"),
+            ("net.core.wmem_max", "/proc/sys/net/core/wmem_max"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(val) = raw.trim().parse::<u64>()
+                && val < 4 * 1024 * 1024
+            {
+                warnings.push(format!(
+                    "Linux {name}={val} (< 4 MiB); raise to >= 4194304 for full USB4-IP bandwidth"
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Non-blocking `TcpStream` wrapper implementing `StreamIo`.
@@ -728,17 +1195,7 @@ fn directed_broadcast(ip: Ipv4Addr, mask: Option<Ipv4Addr>) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(ip) | !mask_u32)
 }
 
-/// Discover a peer over USB4-IP via UDP beacons for zero-config two-node startup.
-///
-/// Returns `(peer_ip, peer_tcp_port)` once a peer with matching `epoch` and `node != local_node`
-/// answers on `discovery_port`.
-pub fn discover_peer_beacon(
-    epoch: u64,
-    local_node: NodeId,
-    local_tcp_port: u16,
-    discovery_port: u16,
-    timeout: Duration,
-) -> Result<(IpAddr, u16)> {
+fn open_beacon_socket(discovery_port: u16) -> Result<UdpSocket> {
     let raw = {
         // SAFETY: valid AF_INET/SOCK_DGRAM arguments.
         let r = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
@@ -775,7 +1232,10 @@ pub fn discover_peer_beacon(
     let sock = UdpSocket::from(raw);
     sock.set_broadcast(true)?;
     sock.set_nonblocking(true)?;
+    Ok(sock)
+}
 
+fn prepare_beacon_targets(sock: &UdpSocket, discovery_port: u16) -> Vec<SocketAddrV4> {
     let tb_ifaces = discover_interfaces();
     let ifaddrs = collect_ifaddrs();
     let mut targets: Vec<SocketAddrV4> = vec![
@@ -794,6 +1254,22 @@ pub fn discover_peer_beacon(
             }
         }
     }
+    targets
+}
+
+/// Discover a peer over USB4-IP via UDP beacons for zero-config two-node startup.
+///
+/// Returns `(peer_ip, peer_tcp_port)` once a peer with matching `epoch` and `node != local_node`
+/// answers on `discovery_port`.
+pub fn discover_peer_beacon(
+    epoch: u64,
+    local_node: NodeId,
+    local_tcp_port: u16,
+    discovery_port: u16,
+    timeout: Duration,
+) -> Result<(IpAddr, u16)> {
+    let sock = open_beacon_socket(discovery_port)?;
+    let targets = prepare_beacon_targets(&sock, discovery_port);
 
     let pkt = encode_beacon(epoch, local_node, local_tcp_port);
     let deadline = Instant::now() + timeout;
@@ -877,15 +1353,55 @@ Ethernet Address: 36:8b:6e:2f:ce:04
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tinet 192.168.1.42 netmask 0xffff0000 broadcast 192.168.255.255
 \tstatus: active
-en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
 \tstatus: inactive
 bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tstatus: inactive
 ";
-        let active = parse_macos_ifconfig_active(sample);
+        let (active, mtus) = parse_macos_ifconfig_info(sample);
         assert!(active.contains("en0"));
         assert!(!active.contains("en1"));
         assert!(!active.contains("bridge0"));
+        assert_eq!(mtus.get("en1"), Some(&9000));
+        assert_eq!(mtus.get("bridge0"), Some(&1500));
+    }
+
+    #[test]
+    fn parses_macos_tb_speeds_and_sub_lanes() {
+        let sample = "\
+Thunderbolt/USB4:
+    Thunderbolt/USB4 Bus 1:
+      Port:
+          Status: No device connected
+          Speed: Up to 40 Gb/s
+          Receptacle: 2
+    Thunderbolt/USB4 Bus 0:
+      Port:
+          Status: Device connected
+          Speed: 20 Gb/s
+          Receptacle: 1
+";
+        let speeds = parse_macos_thunderbolt_speeds(sample);
+        assert_eq!(speeds.get(&1), Some(&20_000));
+        assert_eq!(speeds.get(&2), None);
+
+        let listener = bind_listener_for_peer(Some("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let l2 = listener.try_clone().unwrap();
+        let srv = std::thread::spawn(move || {
+            accept_tcp_sub_lanes(
+                &l2,
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                77,
+                3,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        });
+        let cli_lanes = connect_tcp_sub_lanes(addr, None, 77, 3, Duration::from_secs(3)).unwrap();
+        let srv_lanes = srv.join().unwrap();
+        assert_eq!(cli_lanes.len(), 2);
+        assert_eq!(srv_lanes.len(), 2);
     }
 
     #[test]

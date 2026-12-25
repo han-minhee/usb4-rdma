@@ -471,3 +471,83 @@ mod uring_worker_tests {
         b.shutdown().unwrap();
     }
 }
+
+mod tcp_worker_tests {
+    use super::*;
+    use crate::memory::TxBufferRef;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use usb4_proto::protocol::{FLAG_HEADER_CRC, MAX_FRAME};
+
+    fn run_tcp_pair_round_trip(use_uring: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_t = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            crate::usb4_ip::configure_tcp_socket(&s).unwrap();
+            s
+        });
+        let cli = TcpStream::connect(addr).unwrap();
+        crate::usb4_ip::configure_tcp_socket(&cli).unwrap();
+        let srv = srv_t.join().unwrap();
+
+        let mut a =
+            ThreadedLink::spawn_tcp_pinned(cli, test_caps(1), 100, use_uring, false, None).unwrap();
+        let mut b =
+            ThreadedLink::spawn_tcp_pinned(srv, test_caps(0), 100, use_uring, false, None).unwrap();
+
+        let backing = Arc::new(vec![0x7Du8; 65_536]);
+        for seq in 0..4u64 {
+            // SAFETY: `backing` Arc stays live inside `TxBufferRef` until TX completes.
+            let zc = unsafe {
+                TxBufferRef::from_raw_parts(backing.clone(), backing.as_ptr(), backing.len())
+            };
+            let mut h = FrameHeader::control(Kind::Data, 0, 1, 7);
+            h.flags = FLAG_HEADER_CRC;
+            h.request = seq;
+            h.total = backing.len() as u64;
+            h.length = backing.len() as u32;
+            assert!(h.wire_len() <= MAX_FRAME);
+            assert!(a.try_submit_zero_copy(&h, zc).unwrap().is_some());
+        }
+        let ctrl = FrameHeader::control(Kind::Ack, 0, 1, 7);
+        assert!(a.try_submit_with(&ctrl, &mut |_| Ok(())).unwrap().is_some());
+        a.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut seen_data = 0usize;
+        let mut seen_ctrl = false;
+        while seen_data < 4 || !seen_ctrl {
+            assert!(Instant::now() < deadline, "tcp worker round trip timed out");
+            let _ = b
+                .poll_fast_batch(
+                    16,
+                    &mut |h, payload| {
+                        if h.kind == Kind::Ack {
+                            seen_ctrl = true;
+                        } else {
+                            assert_eq!(payload, backing.as_slice());
+                            seen_data += 1;
+                        }
+                        Ok(true)
+                    },
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        a.shutdown().unwrap();
+        b.shutdown().unwrap();
+    }
+
+    #[test]
+    fn tcp_direct_socket_worker_round_trip() {
+        run_tcp_pair_round_trip(false);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "uring"))]
+    #[test]
+    fn tcp_direct_uring_worker_round_trip() {
+        run_tcp_pair_round_trip(true);
+    }
+}

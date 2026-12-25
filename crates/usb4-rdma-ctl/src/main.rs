@@ -299,10 +299,12 @@ fn cmd_doctor(
         "emulated"
     };
 
+    let usb4_ip_tuning = usb4_stream_hal::usb4_ip::inspect_usb4_ip_tuning(&usb4_ip_interfaces);
     let mut value = serde_json::to_value(&report)?;
     value["os"] = std::env::consts::OS.into();
     value["recommended_backend"] = recommended_backend.into();
     value["usb4_ip_interfaces"] = serde_json::to_value(&usb4_ip_interfaces)?;
+    value["usb4_ip_tuning"] = serde_json::to_value(&usb4_ip_tuning)?;
     value["thunderbolt_rdma"] = serde_json::to_value(&thunderbolt_rdma)?;
     value["two_lane_40g"] = two_lane_40g.into();
     value["usb4_v2_80g"] = usb4_v2_80g.into();
@@ -319,7 +321,7 @@ fn cmd_doctor(
         value["oob_tun_available"] = false.into();
         if !has_active_rdma && !usb4_ip_interfaces.is_empty() {
             value["macos_rdma_hint"] = serde_json::json!(
-                "No active Thunderbolt RDMA ports detected; enable via `rdma_ctl enable` in macOS Recovery on Thunderbolt 5 Apple Silicon Macs, or use USB4-IP (`--backend auto` falls back automatically)."
+                "No active Thunderbolt RDMA ports detected. Apple restricts `rdma_ctl enable` to Recovery OS on Thunderbolt 5 Macs; Thunderbolt 4 Macs are not natively supported. Native Linux <-> macOS RDMA interop also requires an out-of-tree Linux XDomain 0xFA57 libibverbs provider; otherwise `--backend auto` uses tuned multi-lane USB4-IP."
             );
         }
     }
@@ -347,6 +349,9 @@ fn cmd_doctor(
             usb4_ip_interfaces.len()
         );
         println!("Memlock sufficient for io_uring: {sufficient}");
+        for hint in &usb4_ip_tuning {
+            println!("USB4-IP tuning: {hint}");
+        }
     }
     anyhow::ensure!(
         !require_40g || two_lane_40g,
