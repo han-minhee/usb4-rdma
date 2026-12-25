@@ -29,6 +29,7 @@ pub(super) struct ZeroConfigNetOpts<'a> {
     pub(super) sqpoll: bool,
     pub(super) threaded: bool,
     pub(super) usb4_ip_uring: bool,
+    pub(super) usb4_ip_express: bool,
     pub(super) spin_us: u64,
     pub(super) ccd_cores: &'a [usize],
 }
@@ -63,14 +64,16 @@ struct LinkRuntime {
 
 fn wrap_usb4_ip_stream(
     stream: std::net::TcpStream,
+    ctrl_stream: Option<std::net::TcpStream>,
     caps: LinkCapabilities,
     rt: LinkRuntime,
     pin_core: Option<usize>,
 ) -> anyhow::Result<Box<dyn StreamTransport>> {
     if rt.threaded {
         Ok(Box::new(
-            usb4_stream_hal::threaded::ThreadedLink::spawn_tcp_pinned(
+            usb4_stream_hal::threaded::ThreadedLink::spawn_tcp_dual_pinned(
                 stream,
+                ctrl_stream,
                 caps,
                 rt.spin_us,
                 rt.usb4_ip_uring,
@@ -153,6 +156,7 @@ pub(super) fn open_zero_config_network_cluster(
         sqpoll,
         threaded,
         usb4_ip_uring,
+        usb4_ip_express,
         spin_us,
         ccd_cores,
     } = opts;
@@ -266,11 +270,13 @@ pub(super) fn open_zero_config_network_cluster(
         s
     };
 
+    let allow_express = usb4_ip_express && threaded && !usb4_ip_uring;
     let negotiated = negotiate_over_tcp_ex(
         stream0,
         mode,
         ep_rdma_dev.as_deref(),
         desired_lanes,
+        allow_express,
         base_caps,
         rx_cap,
         timeout,
@@ -296,31 +302,37 @@ pub(super) fn open_zero_config_network_cluster(
             stream,
             caps,
             agreed_lanes,
+            express,
         } => {
             let expected_ip = stream.peer_addr().ok().map(|a| a.ip());
             let mut streams = Vec::with_capacity(agreed_lanes);
             streams.push(stream);
-            if agreed_lanes > 1 {
-                let extra = if let Some(listener) = listener_opt.as_ref() {
-                    usb4_ip::accept_tcp_sub_lanes(
+            let mut express_streams: Vec<Option<std::net::TcpStream>> =
+                (0..agreed_lanes).map(|_| None).collect();
+            if agreed_lanes > 1 || express {
+                let lane_set = if let Some(listener) = listener_opt.as_ref() {
+                    usb4_ip::accept_tcp_lanes(
                         listener,
                         expected_ip,
                         epoch,
                         agreed_lanes,
+                        express,
                         timeout,
                     )
                     .context("accept USB4-IP sub-lanes")?
                 } else {
-                    usb4_ip::connect_tcp_sub_lanes(
+                    usb4_ip::connect_tcp_lanes(
                         remote_opt.expect("node 1 remote addr"),
                         local_addr_opt,
                         epoch,
                         agreed_lanes,
+                        express,
                         timeout,
                     )
                     .context("connect USB4-IP sub-lanes")?
                 };
-                streams.extend(extra);
+                streams.extend(lane_set.extra_bulk);
+                express_streams = lane_set.express;
             }
             let rt = LinkRuntime {
                 backend,
@@ -331,8 +343,8 @@ pub(super) fn open_zero_config_network_cluster(
                 rx_cap,
             };
             let mut out = Vec::with_capacity(streams.len());
-            for (idx, s) in streams.into_iter().enumerate() {
-                out.push(wrap_usb4_ip_stream(s, caps, rt, pin_for(idx))?);
+            for (idx, (s, ctrl)) in streams.into_iter().zip(express_streams).enumerate() {
+                out.push(wrap_usb4_ip_stream(s, ctrl, caps, rt, pin_for(idx))?);
             }
             let cluster = synthesize_two_node_cluster(epoch, agreed_lanes)?;
             Ok((cluster, out))
@@ -554,6 +566,7 @@ pub(super) fn open_links(opts: LinkOpts<'_>) -> anyhow::Result<Vec<Box<dyn Strea
                     mode,
                     rdma_dev.as_deref(),
                     1,
+                    false,
                     base_caps,
                     rt.rx_cap,
                     timeout,
@@ -572,7 +585,7 @@ pub(super) fn open_links(opts: LinkOpts<'_>) -> anyhow::Result<Vec<Box<dyn Strea
                         transport
                     }
                     NegotiatedTransport::Usb4Ip { stream, caps, .. } => {
-                        wrap_usb4_ip_stream(stream, caps, rt, pin_core)?
+                        wrap_usb4_ip_stream(stream, None, caps, rt, pin_core)?
                     }
                 }
             }

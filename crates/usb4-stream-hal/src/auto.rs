@@ -29,6 +29,8 @@ const COMMIT_FB: [u8; 4] = *b"U4FB";
 
 pub const CAP_TB_RDMA: u8 = 1 << 0;
 pub const CAP_IB_RDMA: u8 = 1 << 1;
+/// Peer supports paired express TCP sockets per USB4-IP lane (`U4LN` flag `0x80`).
+pub const CAP_USB4_IP_EXPRESS: u8 = 1 << 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointSpec {
@@ -204,20 +206,28 @@ pub enum NegotiatedTransport {
         stream: TcpStream,
         caps: LinkCapabilities,
         agreed_lanes: usize,
+        express: bool,
     },
 }
 
-/// Negotiate RDMA Verbs vs USB4-IP and agree on multi-lane TCP count (`1..=8`).
+/// Negotiate RDMA Verbs vs USB4-IP, multi-lane TCP count (`1..=8`), and optional express sockets.
+#[allow(clippy::too_many_arguments)]
 pub fn negotiate_over_tcp_ex(
     mut stream: TcpStream,
     mode: NegotiateMode,
     rdma_dev: Option<&str>,
     desired_lanes: usize,
+    allow_express: bool,
     mut caps: LinkCapabilities,
     rx_cap: usize,
     timeout: Duration,
 ) -> Result<NegotiatedTransport> {
     let clamped_lanes = desired_lanes.clamp(1, 8) as u8;
+    let express_flag = if allow_express {
+        CAP_USB4_IP_EXPRESS
+    } else {
+        0
+    };
     let pending = match mode {
         NegotiateMode::Usb4IpOnly => None,
         NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare(rdma_dev, true)?),
@@ -233,7 +243,7 @@ pub fn negotiate_over_tcp_ex(
                     CAP_TB_RDMA
                 } else {
                     CAP_IB_RDMA
-                },
+                } | express_flag,
                 qpn: m.qpn,
                 psn: m.psn,
                 lid: m.lid,
@@ -247,7 +257,7 @@ pub fn negotiate_over_tcp_ex(
         }
         None => LinkNegotiation {
             mode,
-            flags: 0,
+            flags: express_flag,
             qpn: 0,
             psn: 0,
             lid: 0,
@@ -338,6 +348,7 @@ pub fn negotiate_over_tcp_ex(
         peer_neg.desired_lanes.clamp(1, 8)
     };
     let agreed_lanes = usize::from(clamped_lanes.min(peer_lanes)).max(1);
+    let express = allow_express && (local_neg.flags & peer_neg.flags & CAP_USB4_IP_EXPRESS) != 0;
     caps.transport_kind = crate::TransportKind::Usb4Ip;
     caps.kernel_copies = true;
     caps.fixed_buffers = false;
@@ -350,6 +361,7 @@ pub fn negotiate_over_tcp_ex(
         stream,
         caps,
         agreed_lanes,
+        express,
     })
 }
 
@@ -362,7 +374,7 @@ pub fn negotiate_over_tcp(
     rx_cap: usize,
     timeout: Duration,
 ) -> Result<Box<dyn StreamTransport>> {
-    match negotiate_over_tcp_ex(stream, mode, rdma_dev, 1, caps, rx_cap, timeout)? {
+    match negotiate_over_tcp_ex(stream, mode, rdma_dev, 1, false, caps, rx_cap, timeout)? {
         NegotiatedTransport::Rdma(link) => Ok(link),
         NegotiatedTransport::Usb4Ip { stream, caps, .. } => {
             Ok(Box::new(usb4_ip::open_link(stream, caps, rx_cap)?))
@@ -439,9 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn negotiate_over_tcp_ex_agrees_min_lanes() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+    fn negotiate_over_tcp_ex_agrees_min_lanes_and_express() {
         let caps = |peer| LinkCapabilities {
             peer,
             speed_mbps: 20_000,
@@ -452,44 +462,61 @@ mod tests {
             sqpoll: false,
             zero_copy_dma: false,
         };
-        let srv = std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            negotiate_over_tcp_ex(
-                s,
+        for (srv_expr, cli_expr, expect_expr) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                negotiate_over_tcp_ex(
+                    s,
+                    NegotiateMode::Usb4IpOnly,
+                    None,
+                    2,
+                    srv_expr,
+                    caps(0),
+                    16,
+                    Duration::from_secs(3),
+                )
+                .unwrap()
+            });
+            let cli_s = TcpStream::connect(addr).unwrap();
+            let cli = negotiate_over_tcp_ex(
+                cli_s,
                 NegotiateMode::Usb4IpOnly,
                 None,
-                2,
-                caps(0),
+                4,
+                cli_expr,
+                caps(1),
                 16,
                 Duration::from_secs(3),
             )
-            .unwrap()
-        });
-        let cli_s = TcpStream::connect(addr).unwrap();
-        let cli = negotiate_over_tcp_ex(
-            cli_s,
-            NegotiateMode::Usb4IpOnly,
-            None,
-            4,
-            caps(1),
-            16,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        let srv = srv.join().unwrap();
-        match (cli, srv) {
-            (
-                NegotiatedTransport::Usb4Ip {
-                    agreed_lanes: cl, ..
-                },
-                NegotiatedTransport::Usb4Ip {
-                    agreed_lanes: sl, ..
-                },
-            ) => {
-                assert_eq!(cl, 2);
-                assert_eq!(sl, 2);
+            .unwrap();
+            let srv = srv.join().unwrap();
+            match (cli, srv) {
+                (
+                    NegotiatedTransport::Usb4Ip {
+                        agreed_lanes: cl,
+                        express: ce,
+                        ..
+                    },
+                    NegotiatedTransport::Usb4Ip {
+                        agreed_lanes: sl,
+                        express: se,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(cl, 2);
+                    assert_eq!(sl, 2);
+                    assert_eq!(ce, expect_expr);
+                    assert_eq!(se, expect_expr);
+                }
+                _ => panic!("expected Usb4Ip negotiated transport"),
             }
-            _ => panic!("expected Usb4Ip negotiated transport"),
         }
     }
 

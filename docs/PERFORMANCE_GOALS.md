@@ -113,6 +113,25 @@ Measured on a physical USB4 Gen2x2 cable (`10 Gb/s × 2 lanes = 20 Gb/s` per dir
 
 \*`final-opt` ran with out-of-the-box defaults (no flags/env, node `0` without `--peer`) while an unrelated `rustc` build held 100% of one CPU core on the macOS host (load avg `4.55`); in that same run raw `tcp_uni` / `tcp_duplex` dropped to `1.137 / 1.714 GB/s`, so `usb4-rdma` duplex (`2.408 GB/s`) still outperformed raw TCP duplex by `+40%`. Note: native macOS `AppleThunderboltRDMA.kext` uses XDomain protocol `0xFA57` v1 over Thunderbolt NHI DMA rings (not RoCEv2 over `bridge0`/`en1`, not Linux `USB4STREAM`), and `rdma_ctl enable` is gated to TB5 Macs on stock macOS while stock Linux lacks a `0xFA57` `libibverbs` provider; therefore heterogeneous Linux ↔ macOS links on stock OSes run over `usb4-ip`.
 
+### Paired Express Control Socket A/B (Phase 2, same host load)
+
+Measured back-to-back on the same `20 Gb/s` Gen2x2 cable (MTU `1500`) under matching background load (one busy Dart VM core on macOS, load avg `4.02`; Linux load avg `16.20`). Each lane keeps one OS worker thread (`dual_tcp_worker_loop`) servicing a bulk TCP socket (`4 MiB` stepped buffers, `TCP_NOTSENT_LOWAT=256 KiB`) and a paired express TCP socket (`512 KiB` stepped buffers, no `TCP_NOTSENT_LOWAT`).
+
+| Metric | Single-socket 2-lane (`--usb4-ip-express false`) | Dual-socket 2-lane (`--usb4-ip-express true`, default) |
+| --- | ---: | ---: |
+| 64 B `rdma_write` full RTT (p50 / p99) | 131.0 / 260.2 µs | **129.2 / 162.4 µs** |
+| 64 B `rdma_read` full RTT (p50 / p99) | 130.0 / 271.6 µs | 132.1 / **155.4 µs** |
+| 64 B `rdma_send_recv` half-RTT (p50 / p99) | 65.2 / 126.2 µs | 65.3 / **80.2 µs** |
+| 64 KiB `rdma_write` full RTT (p50) | 167.0 µs | **132.6 µs** |
+| 16 MiB `rdma_write_uni` (`i=8`) | 1.266 GB/s | **1.369 GB/s** |
+| 16 MiB `rdma_duplex` (`i=8`) | 2.295 GB/s (18.36 Gb/s) | **2.437 GB/s (19.49 Gb/s)** |
+| `f32` SUM AllReduce 4 MiB (p50 / p99 / algbw) | 5,298.7 / 8,080.6 µs / 0.788 GB/s | **4,363.1 / 5,588.6 µs / 0.948 GB/s** |
+| Mixed 4 MiB + 64 B lat (bulk / p50 / p99) | 1.061 GB/s / 588.1 / 4,198.9 µs | **1.104 GB/s / 341.9 / 2,871.1 µs** |
+| Mixed 4 MiB + 4 KiB lat (bulk / p50 / p99) | 1.128 GB/s / 771.9 / 5,360.7 µs | **1.248 GB/s / 369.4** / 5,621.1 µs |
+| Idle-wake 64 B after 10 ms (p50 / p99) | 83.5 / 330.0 µs | 103.8 / **150.2 µs** |
+
+CRC32 `verify` passed `13/13` checks with exact symmetric per-lane counters; zero-config `--backend auto` (node `0` without `--peer`) also negotiated 2 dual-socket lanes cleanly (`Idle64` `74.9 / 124.7 µs`, `Mix64` `329.5 / 2,473.8 µs`).
+
 ## Profiling & Measurement Methodology
 
 1. **Microbenchmarks & End-to-End Suites**:

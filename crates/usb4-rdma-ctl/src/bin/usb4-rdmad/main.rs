@@ -199,6 +199,9 @@ struct Cli {
     /// Use Linux `io_uring` direct zero-copy worker for USB4-IP TCP sockets (default false; opt-in on Linux with `uring`).
     #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
     usb4_ip_uring: Option<bool>,
+    /// Pair each zero-config USB4-IP lane with a dedicated express control TCP socket (default true).
+    #[arg(long, action = clap::ArgAction::Set, help_heading = "Tuning")]
+    usb4_ip_express: Option<bool>,
     /// Wait for a coordinated stop on an inherited Unix stream descriptor.
     #[arg(long, hide = true, value_parser = clap::value_parser!(i32).range(3..))]
     shutdown_fd: Option<i32>,
@@ -280,6 +283,11 @@ fn main() -> anyhow::Result<()> {
             .transpose()?,
     };
     let usb4_ip_uring = cli.usb4_ip_uring.unwrap_or(false);
+    let usb4_ip_express = match cli.usb4_ip_express {
+        Some(v) => v,
+        None => !env_nonempty("USB4_RDMA_USB4_IP_EXPRESS")
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off")),
+    };
 
     cmd_serve(ServeOpts {
         config: config.as_deref(),
@@ -308,6 +316,7 @@ fn main() -> anyhow::Result<()> {
         pin_cores: cli.pin_cores,
         streams,
         usb4_ip_uring,
+        usb4_ip_express,
         shutdown_fd: cli.shutdown_fd,
         shutdown_timeout_ms: cli.shutdown_timeout_ms,
     })
@@ -340,6 +349,7 @@ struct ServeOpts<'a> {
     pin_cores: Option<bool>,
     streams: Option<usize>,
     usb4_ip_uring: bool,
+    usb4_ip_express: bool,
     shutdown_fd: Option<i32>,
     shutdown_timeout_ms: Option<u64>,
 }
@@ -373,6 +383,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         pin_cores,
         streams,
         usb4_ip_uring,
+        usb4_ip_express,
         shutdown_fd,
         shutdown_timeout_ms,
     } = opts;
@@ -420,6 +431,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             sqpoll,
             threaded: threaded.unwrap_or(default_threaded),
             usb4_ip_uring,
+            usb4_ip_express,
             spin_us: spin_us_eff,
             ccd_cores: &ccd_cores,
         })?;
@@ -908,12 +920,21 @@ mod tests {
         assert_eq!(default_cli.checksum, ChecksumArg::Header);
         assert_eq!(default_cli.streams, None);
         assert_eq!(default_cli.usb4_ip_uring, None);
+        assert_eq!(default_cli.usb4_ip_express, None);
 
-        let multi =
-            Cli::try_parse_from(["usb4-rdmad", "--streams", "4", "--usb4-ip-uring", "false"])
-                .unwrap();
+        let multi = Cli::try_parse_from([
+            "usb4-rdmad",
+            "--streams",
+            "4",
+            "--usb4-ip-uring",
+            "false",
+            "--usb4-ip-express",
+            "false",
+        ])
+        .unwrap();
         assert_eq!(multi.streams, Some(4));
         assert_eq!(multi.usb4_ip_uring, Some(false));
+        assert_eq!(multi.usb4_ip_express, Some(false));
         assert!(Cli::try_parse_from(["usb4-rdmad", "--streams", "0"]).is_err());
         assert!(Cli::try_parse_from(["usb4-rdmad", "--streams", "9"]).is_err());
 

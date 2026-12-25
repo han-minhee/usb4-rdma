@@ -912,3 +912,680 @@ pub(super) fn stream_worker_loop(
     }
     Ok(())
 }
+
+struct DualWaitSpec<'a> {
+    tx_wake: RawFd,
+    ctrl_fd: RawFd,
+    bulk_fd: RawFd,
+    want_ctrl_rx: bool,
+    want_ctrl_tx: bool,
+    want_bulk_rx: bool,
+    want_bulk_tx: bool,
+    ctrl_tx_blocked: bool,
+    bulk_tx_blocked: bool,
+    worker_sleeping: &'a AtomicBool,
+    tx_head: &'a AlignedIndex,
+    tx_tail: &'a AlignedIndex,
+    ctrl_tx_head: &'a AlignedIndex,
+    ctrl_tx_tail: &'a AlignedIndex,
+    stop: &'a AtomicBool,
+}
+
+/// Wait on `tx_wake`, the express control socket, and the bulk socket in a single
+/// `ppoll` (Linux) or thread-local `kqueue` (macOS) syscall.
+fn wait_for_dual_tcp_work(spec: DualWaitSpec<'_>) -> Result<WaitOutcome> {
+    spec.worker_sleeping.store(true, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    let has_new_ctrl = !spec.ctrl_tx_blocked
+        && spec.ctrl_tx_head.val.load(Ordering::Acquire)
+            != spec.ctrl_tx_tail.val.load(Ordering::Acquire);
+    let has_new_bulk = !spec.bulk_tx_blocked
+        && spec.tx_head.val.load(Ordering::Acquire) != spec.tx_tail.val.load(Ordering::Acquire);
+    if has_new_ctrl || has_new_bulk || spec.stop.load(Ordering::Acquire) {
+        spec.worker_sleeping.store(false, Ordering::Relaxed);
+        return Ok(WaitOutcome::Ready);
+    }
+    let mut ctrl_ev = 0;
+    if spec.want_ctrl_rx {
+        ctrl_ev |= libc::POLLIN;
+    }
+    if spec.want_ctrl_tx {
+        ctrl_ev |= libc::POLLOUT;
+    }
+    let mut bulk_ev = 0;
+    if spec.want_bulk_rx {
+        bulk_ev |= libc::POLLIN;
+    }
+    if spec.want_bulk_tx {
+        bulk_ev |= libc::POLLOUT;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: spec.tx_wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: if ctrl_ev != 0 { spec.ctrl_fd } else { -1 },
+            events: ctrl_ev,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: if bulk_ev != 0 { spec.bulk_fd } else { -1 },
+            events: bulk_ev,
+            revents: 0,
+        },
+    ];
+    let timeout = if ctrl_ev != 0 || bulk_ev != 0 {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(1)
+    };
+    let ready = wait_fds(&mut fds, timeout)?;
+    spec.worker_sleeping.store(false, Ordering::Release);
+    if ready == 0 {
+        return Ok(WaitOutcome::Idle);
+    }
+    for (idx, active) in [(1, ctrl_ev != 0), (2, bulk_ev != 0)] {
+        if active {
+            let rev = fds[idx].revents;
+            if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0
+                || ((rev & libc::POLLHUP) != 0 && (rev & libc::POLLIN) == 0)
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EPIPE).into());
+            }
+        }
+    }
+    if (fds[0].revents & libc::POLLIN) != 0 {
+        drain_fd(spec.tx_wake);
+    }
+    if (fds[1].revents & libc::POLLIN) != 0 || (fds[2].revents & libc::POLLIN) != 0 {
+        return Ok(WaitOutcome::LinkReadable);
+    }
+    Ok(WaitOutcome::Ready)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_rx_slabs(
+    fd: RawFd,
+    quickack: bool,
+    r: &DirectRings,
+    framer: &mut Framer,
+    slab_base: usize,
+    slab_count: usize,
+    slab_bytes: usize,
+    cur_rel: &mut usize,
+    rx_t: &mut usize,
+    eof: &mut bool,
+    pushed_rx: &mut bool,
+    progressed: &mut bool,
+) -> Result<()> {
+    let extract = |framer: &mut Framer,
+                   abs_slab: usize,
+                   rx_t: &mut usize,
+                   pushed_rx: &mut bool,
+                   progressed: &mut bool|
+     -> Result<()> {
+        // SAFETY: Worker already initialized [0..framer.end()] and will not mutate any
+        // byte of a published frame until `slab_live[abs_slab]` drops back to 0.
+        let slab_view = unsafe {
+            std::slice::from_raw_parts(r.rx_slabs[abs_slab][0].get() as *const u8, slab_bytes)
+        };
+        let base_ptr = slab_view.as_ptr() as usize;
+        let mut cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
+        let mut added = 0usize;
+        loop {
+            if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
+                cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
+                if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
+                    break;
+                }
+            }
+            let frame = match framer.frame(slab_view) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) => {
+                    if added > 0 {
+                        r.slab_live[abs_slab]
+                            .val
+                            .fetch_add(added, Ordering::Relaxed);
+                    }
+                    return Err(e);
+                }
+            };
+            let (header, payload) = frame;
+            let idx = *rx_t & (RING_CAP - 1);
+            let len = payload.len();
+            let off = if len == 0 {
+                0
+            } else {
+                payload.as_ptr() as usize - base_ptr
+            };
+            // SAFETY: Worker exclusively writes free rx_slots[idx] before advancing rx_tail.
+            let slot = unsafe { &mut *r.rx_slots[idx].get() };
+            slot.kind = RxKind::Frame;
+            slot.slab = abs_slab;
+            slot.start = off;
+            slot.len = len;
+            slot.header = header;
+            added += 1;
+            framer.consume();
+            *rx_t = rx_t.wrapping_add(1);
+            *pushed_rx = true;
+            *progressed = true;
+        }
+        if added > 0 {
+            r.slab_live[abs_slab]
+                .val
+                .fetch_add(added, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+
+    if *eof {
+        return Ok(());
+    }
+    let mut slab_rotated = true;
+    for _ in 0..8 {
+        let abs_cur = slab_base + *cur_rel;
+        extract(framer, abs_cur, rx_t, pushed_rx, progressed)?;
+        let mut can_read = true;
+        if slab_bytes - framer.end() < MAX_FRAME {
+            if framer.is_empty() && r.slab_live[abs_cur].val.load(Ordering::Acquire) == 0 {
+                // SAFETY: tail is empty and slab_live == 0, so zero live reads exist on abs_cur.
+                let cur = unsafe {
+                    std::slice::from_raw_parts_mut(r.rx_slabs[abs_cur][0].get(), slab_bytes)
+                };
+                framer.compact(cur);
+            } else {
+                let next_rel = (*cur_rel + 1) % slab_count;
+                let abs_next = slab_base + next_rel;
+                if r.slab_live[abs_next].val.load(Ordering::Acquire) == 0 {
+                    // SAFETY: Worker owns [framer.start..framer.end] of abs_cur and all of
+                    // abs_next because slab_live[abs_next] == 0.
+                    unsafe {
+                        let cur = std::slice::from_raw_parts(
+                            r.rx_slabs[abs_cur][0].get() as *const u8,
+                            slab_bytes,
+                        );
+                        let dst = std::slice::from_raw_parts_mut(
+                            r.rx_slabs[abs_next][0].get(),
+                            slab_bytes,
+                        );
+                        framer.move_tail_to(cur, dst)?;
+                    }
+                    *cur_rel = next_rel;
+                } else {
+                    can_read = false;
+                }
+            }
+        }
+        if !can_read || !slab_rotated {
+            break;
+        }
+        slab_rotated = false;
+        let abs_cur = slab_base + *cur_rel;
+        let end = framer.end();
+        if end < slab_bytes {
+            // SAFETY: Only Worker writes [end..slab_bytes]; Service only reads published frames.
+            let n =
+                unsafe { libc::read(fd, r.rx_slabs[abs_cur][end].get().cast(), slab_bytes - end) };
+            if n == 0 {
+                *eof = true;
+                if !framer.is_empty() {
+                    return Err(Error::Protocol("EOF inside stream frame"));
+                }
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) {
+                    return Err(err.into());
+                }
+            } else {
+                if quickack && n < 4096 {
+                    crate::usb4_ip::rearm_quickack(fd);
+                }
+                framer.filled(n as usize, slab_bytes)?;
+                *progressed = true;
+            }
+        }
+        extract(framer, abs_cur, rx_t, pushed_rx, progressed)?;
+        if slab_bytes - framer.end() < MAX_FRAME
+            && rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) < RING_CAP
+        {
+            slab_rotated = true;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-extra-thread dual-socket TCP worker: express `ctrl_tx_slots` and `ctrl_fd` RX run on
+/// a dedicated TCP socket independent of bulk `SO_SNDBUF` backpressure or partial bulk writes.
+pub(super) fn dual_tcp_worker_loop(
+    bulk_file: &std::fs::File,
+    ctrl_file: &std::fs::File,
+    r: &DirectRings,
+    spin_us: u64,
+) -> Result<()> {
+    let bulk_fd = bulk_file.as_raw_fd();
+    let ctrl_fd = ctrl_file.as_raw_fd();
+    let quickack = crate::usb4_ip::quickack_enabled();
+    let budget = Duration::from_micros(spin_us);
+    let mut active = Instant::now();
+    let mut spinning = true;
+    let tx_wake = r.tx_wake.read_fd();
+    let rx_wake = r.rx_wake.write_fd();
+    let mut idle_spins: u32 = 0;
+    let mut ctrl_encoded_t: usize = 0;
+    let mut encoded_t: usize = 0;
+    let mut bulk_framer = Framer::default();
+    let mut ctrl_framer = Framer::default();
+    let mut bulk_cur: usize = 0;
+    let mut ctrl_cur: usize = 0;
+    let mut rx_t = r.rx_tail.val.load(Ordering::Relaxed);
+    let mut eof = false;
+    let mut ctrl_tx_closed = false;
+    let mut bulk_tx_closed = false;
+    let mut closed_pushed = false;
+
+    while !r.stop.load(Ordering::Acquire) {
+        let mut progressed = false;
+        let mut ctrl_tx_h = r.ctrl_tx_head.val.load(Ordering::Relaxed);
+        let ctrl_tx_t = r.ctrl_tx_tail.val.load(Ordering::Acquire);
+        let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
+        let tx_t = r.tx_tail.val.load(Ordering::Acquire);
+        let mut ctrl_tx_blocked = false;
+        let mut bulk_tx_blocked = false;
+        let mut completed_bytes: u64 = 0;
+
+        // 1. Drain express control TX unconditionally on ctrl_fd (never blocked by bulk_fd).
+        while !ctrl_tx_closed && ctrl_tx_h != ctrl_tx_t {
+            let count = ctrl_tx_t.wrapping_sub(ctrl_tx_h).min(TX_WRITEV_IOVS);
+            let batch_end = ctrl_tx_h.wrapping_add(count);
+            while {
+                let rem = batch_end.wrapping_sub(ctrl_encoded_t);
+                rem > 0 && rem <= CTRL_RING_CAP
+            } {
+                let idx = ctrl_encoded_t & (CTRL_RING_CAP - 1);
+                // SAFETY: Worker exclusively reads header/payload and writes header+CRC in
+                // ctrl_tx_slots[idx] between ctrl_encoded_t and ctrl_tx_tail published by Service.
+                let slot = unsafe { &mut *r.ctrl_tx_slots[idx].get() };
+                let h = slot.header;
+                let (start, wire_len) =
+                    Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
+                slot.start = start;
+                slot.wire_len = wire_len;
+                slot.written = 0;
+                ctrl_encoded_t = ctrl_encoded_t.wrapping_add(1);
+            }
+            let n = if count == 1 {
+                let idx = ctrl_tx_h & (CTRL_RING_CAP - 1);
+                // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
+                let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
+                let rem = slot.wire_len - slot.written;
+                #[cfg(target_os = "linux")]
+                {
+                    let iov = libc::iovec {
+                        // SAFETY: slot.frame stays live until ctrl_tx_head advances.
+                        iov_base: unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
+                            .cast_mut()
+                            .cast(),
+                        iov_len: rem,
+                    };
+                    // SAFETY: single live iovec buffer valid for duration of sendmsg.
+                    unsafe { send_tcp_iovs(ctrl_fd, std::slice::from_ref(&iov)) }
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: slot.frame stays live until ctrl_tx_head advances.
+                unsafe {
+                    libc::write(
+                        ctrl_fd,
+                        slot.frame.as_ptr().add(slot.start + slot.written).cast(),
+                        rem,
+                    )
+                }
+            } else {
+                let mut iovs = [libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                }; TX_WRITEV_IOVS];
+                for (k, iov) in iovs[..count].iter_mut().enumerate() {
+                    let idx = ctrl_tx_h.wrapping_add(k) & (CTRL_RING_CAP - 1);
+                    // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
+                    let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
+                    let rem = slot.wire_len - slot.written;
+                    // SAFETY: slot.frame stays live until ctrl_tx_head advances.
+                    iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
+                        .cast_mut()
+                        .cast();
+                    iov.iov_len = rem;
+                }
+                #[cfg(target_os = "linux")]
+                // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots.
+                unsafe {
+                    send_tcp_iovs(ctrl_fd, &iovs[..count])
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots.
+                unsafe {
+                    libc::writev(ctrl_fd, iovs.as_ptr(), count as libc::c_int)
+                }
+            };
+            if n == 0 {
+                return Err(Error::Disconnected);
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    ctrl_tx_blocked = true;
+                    break;
+                }
+                if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                    ctrl_tx_closed = true;
+                    break;
+                }
+                return Err(err.into());
+            }
+            let mut rem_written = n as usize;
+            while rem_written > 0 && ctrl_tx_h != ctrl_tx_t {
+                let idx = ctrl_tx_h & (CTRL_RING_CAP - 1);
+                // SAFETY: Worker exclusively updates slot.written until advancing ctrl_tx_head.
+                let slot = unsafe { &mut *r.ctrl_tx_slots[idx].get() };
+                let total = slot.wire_len;
+                let need = total - slot.written;
+                if rem_written >= need {
+                    rem_written -= need;
+                    completed_bytes += total as u64;
+                    ctrl_tx_h = ctrl_tx_h.wrapping_add(1);
+                } else {
+                    slot.written += rem_written;
+                    rem_written = 0;
+                }
+            }
+            progressed = true;
+        }
+        if ctrl_tx_h != r.ctrl_tx_head.val.load(Ordering::Relaxed) {
+            r.ctrl_tx_head.val.store(ctrl_tx_h, Ordering::Release);
+        }
+
+        // 2. Issue one bounded bulk writev/sendmsg on bulk_fd (zero-copy TxBufferRef preserved).
+        if !bulk_tx_closed && !bulk_tx_blocked && tx_h != tx_t {
+            let bulk_mid = {
+                let idx = tx_h & (TX_RING_CAP - 1);
+                // SAFETY: Worker exclusively updates slot.written until advancing tx_head.
+                unsafe { (*r.tx_slots[idx].get()).written > 0 }
+            };
+            let max_frames = if bulk_mid { 1 } else { BULK_WRITEV_FRAMES };
+            let count = tx_t.wrapping_sub(tx_h).min(max_frames);
+            let batch_end = tx_h.wrapping_add(count);
+            while {
+                let rem = batch_end.wrapping_sub(encoded_t);
+                rem > 0 && rem <= TX_RING_CAP
+            } {
+                let idx = encoded_t & (TX_RING_CAP - 1);
+                // SAFETY: Worker exclusively reads header/payload and writes header+CRC in tx_slots[idx].
+                let slot = unsafe { &mut *r.tx_slots[idx].get() };
+                let h = slot.header;
+                if slot.ext.is_some() {
+                    let (start, hdr_len) =
+                        Packet::encode_header_only_at(&mut slot.frame, HEADER, &h)?;
+                    slot.start = start;
+                    slot.hdr_len = hdr_len;
+                    slot.wire_len = hdr_len + slot.payload_len;
+                } else {
+                    let (start, wire_len) =
+                        Packet::encode_header_and_crc_at(&mut slot.frame, HEADER, &h)?;
+                    slot.start = start;
+                    slot.hdr_len = wire_len;
+                    slot.wire_len = wire_len;
+                }
+                slot.written = 0;
+                encoded_t = encoded_t.wrapping_add(1);
+            }
+            const MAX_BULK_IOVS: usize = BULK_WRITEV_FRAMES * 2;
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; MAX_BULK_IOVS];
+            let mut iov_n = 0usize;
+            for k in 0..count {
+                let idx = tx_h.wrapping_add(k) & (TX_RING_CAP - 1);
+                // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
+                let slot = unsafe { &*r.tx_slots[idx].get() };
+                if let Some(ext) = slot.ext.as_ref() {
+                    if slot.written < slot.hdr_len {
+                        // SAFETY: header slice lives in slot.frame until tx_head advances.
+                        let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                        iovs[iov_n] = libc::iovec {
+                            iov_base: ptr.cast_mut().cast(),
+                            iov_len: slot.hdr_len - slot.written,
+                        };
+                        iov_n += 1;
+                    }
+                    let payload_off = slot.written.saturating_sub(slot.hdr_len);
+                    let payload_rem = ext.len().saturating_sub(payload_off);
+                    if payload_rem > 0 {
+                        // SAFETY: `ext` keeps the MR mapping live and readable until dropped.
+                        let ptr = unsafe { ext.as_ptr().add(payload_off) };
+                        iovs[iov_n] = libc::iovec {
+                            iov_base: ptr.cast_mut().cast(),
+                            iov_len: payload_rem,
+                        };
+                        iov_n += 1;
+                    }
+                } else {
+                    let rem = slot.wire_len - slot.written;
+                    // SAFETY: slot.frame stays live until tx_head advances.
+                    let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                    iovs[iov_n] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: rem,
+                    };
+                    iov_n += 1;
+                }
+            }
+            let n = if iov_n == 1 {
+                #[cfg(target_os = "linux")]
+                // SAFETY: single live iovec buffer valid for duration of sendmsg.
+                unsafe {
+                    send_tcp_iovs(bulk_fd, &iovs[..1])
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: single live iovec buffer valid for duration of write syscall.
+                unsafe {
+                    libc::write(bulk_fd, iovs[0].iov_base, iovs[0].iov_len)
+                }
+            } else {
+                #[cfg(target_os = "linux")]
+                // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges.
+                unsafe {
+                    send_tcp_iovs(bulk_fd, &iovs[..iov_n])
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges.
+                unsafe {
+                    libc::writev(bulk_fd, iovs.as_ptr(), iov_n as libc::c_int)
+                }
+            };
+            if n == 0 {
+                return Err(Error::Disconnected);
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    bulk_tx_blocked = true;
+                } else if err.kind() != std::io::ErrorKind::Interrupted {
+                    if eof && matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                        bulk_tx_closed = true;
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                let mut rem_written = n as usize;
+                while rem_written > 0 && tx_h != tx_t {
+                    let idx = tx_h & (TX_RING_CAP - 1);
+                    // SAFETY: Worker exclusively updates slot.written and drops ext before advancing tx_head.
+                    let slot = unsafe { &mut *r.tx_slots[idx].get() };
+                    let total = slot.wire_len;
+                    let need = total - slot.written;
+                    if rem_written >= need {
+                        rem_written -= need;
+                        slot.ext = None;
+                        slot.written = 0;
+                        completed_bytes += total as u64;
+                        tx_h = tx_h.wrapping_add(1);
+                    } else {
+                        slot.written += rem_written;
+                        rem_written = 0;
+                    }
+                }
+                progressed = true;
+            }
+        }
+        if completed_bytes > 0 {
+            r.tx_completed_bytes
+                .fetch_add(completed_bytes, Ordering::Release);
+            r.tx_head.val.store(tx_h, Ordering::Release);
+            fence(Ordering::SeqCst);
+            if r.service_sleeping.load(Ordering::Relaxed) {
+                wake_fd(rx_wake);
+            }
+        }
+
+        // 3. Drain express control RX before bulk RX so Credits/Acks/Eager Rts arrive first.
+        let mut pushed_rx = false;
+        drain_rx_slabs(
+            ctrl_fd,
+            quickack,
+            r,
+            &mut ctrl_framer,
+            RX_SLAB_COUNT,
+            CTRL_RX_SLAB_COUNT,
+            CTRL_RX_SLAB_BYTES,
+            &mut ctrl_cur,
+            &mut rx_t,
+            &mut eof,
+            &mut pushed_rx,
+            &mut progressed,
+        )?;
+        drain_rx_slabs(
+            bulk_fd,
+            quickack,
+            r,
+            &mut bulk_framer,
+            0,
+            RX_SLAB_COUNT,
+            RX_SLAB_BYTES,
+            &mut bulk_cur,
+            &mut rx_t,
+            &mut eof,
+            &mut pushed_rx,
+            &mut progressed,
+        )?;
+
+        if eof && !closed_pushed {
+            r.closed.store(true, Ordering::Release);
+            let rx_h = r.rx_head.val.load(Ordering::Acquire);
+            if rx_t.wrapping_sub(rx_h) < RING_CAP {
+                let idx = rx_t & (RING_CAP - 1);
+                // SAFETY: Worker owns rx_slots[idx] prior to advancing rx_tail.
+                let slot = unsafe { &mut *r.rx_slots[idx].get() };
+                slot.kind = RxKind::Closed;
+                rx_t = rx_t.wrapping_add(1);
+                pushed_rx = true;
+                closed_pushed = true;
+                progressed = true;
+            }
+        }
+        if pushed_rx {
+            r.rx_tail.val.store(rx_t, Ordering::Release);
+            fence(Ordering::SeqCst);
+            if r.service_sleeping.load(Ordering::Relaxed) {
+                wake_fd(rx_wake);
+            }
+        }
+        if eof
+            && closed_pushed
+            && ((ctrl_tx_closed || ctrl_tx_h == r.ctrl_tx_tail.val.load(Ordering::Acquire))
+                && (bulk_tx_closed || tx_h == r.tx_tail.val.load(Ordering::Acquire)))
+        {
+            break;
+        }
+
+        let rx_full = rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) >= RING_CAP;
+        let ctrl_slabs_full = CTRL_RX_SLAB_BYTES - ctrl_framer.end() < MAX_FRAME
+            && r.slab_live[RX_SLAB_COUNT + (ctrl_cur + 1) % CTRL_RX_SLAB_COUNT]
+                .val
+                .load(Ordering::Acquire)
+                != 0;
+        let bulk_slabs_full = RX_SLAB_BYTES - bulk_framer.end() < MAX_FRAME
+            && r.slab_live[(bulk_cur + 1) % RX_SLAB_COUNT]
+                .val
+                .load(Ordering::Acquire)
+                != 0;
+        let want_ctrl_rx = !eof && !rx_full && !ctrl_slabs_full;
+        let want_bulk_rx = !eof && !rx_full && !bulk_slabs_full;
+        let want_ctrl_tx =
+            !ctrl_tx_closed && ctrl_tx_h != r.ctrl_tx_tail.val.load(Ordering::Acquire);
+        let want_bulk_tx = !bulk_tx_closed && tx_h != r.tx_tail.val.load(Ordering::Acquire);
+
+        if progressed {
+            idle_spins = 0;
+            spinning = true;
+            if !want_ctrl_tx && !want_bulk_tx {
+                active = Instant::now();
+            }
+            continue;
+        }
+        if spinning {
+            idle_spins = idle_spins.wrapping_add(1);
+            if (idle_spins & 31) != 0 || active.elapsed() < budget {
+                let iters = if idle_spins >= 16 { 32 } else { 8 };
+                for _ in 0..iters {
+                    std::hint::spin_loop();
+                    if (!ctrl_tx_blocked && r.ctrl_tx_tail.val.load(Ordering::Acquire) != ctrl_tx_h)
+                        || (!bulk_tx_blocked && r.tx_tail.val.load(Ordering::Acquire) != tx_h)
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            spinning = false;
+            idle_spins = 0;
+        }
+
+        match wait_for_dual_tcp_work(DualWaitSpec {
+            tx_wake,
+            ctrl_fd,
+            bulk_fd,
+            want_ctrl_rx,
+            want_ctrl_tx,
+            want_bulk_rx,
+            want_bulk_tx,
+            ctrl_tx_blocked,
+            bulk_tx_blocked,
+            worker_sleeping: &r.worker_sleeping,
+            tx_head: &r.tx_head,
+            tx_tail: &r.tx_tail,
+            ctrl_tx_head: &r.ctrl_tx_head,
+            ctrl_tx_tail: &r.ctrl_tx_tail,
+            stop: &r.stop,
+        })? {
+            WaitOutcome::Idle => {}
+            WaitOutcome::Ready | WaitOutcome::LinkReadable => {
+                active = Instant::now();
+                spinning = true;
+            }
+        }
+    }
+    Ok(())
+}

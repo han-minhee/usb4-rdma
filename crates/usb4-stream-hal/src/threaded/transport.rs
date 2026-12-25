@@ -408,7 +408,7 @@ impl StreamTransport for ThreadedLink {
                     r: &'a DirectRings,
                     h: usize,
                     start_h: usize,
-                    slab_dec: [usize; RX_SLAB_COUNT],
+                    slab_dec: [usize; MAX_RX_SLABS],
                 }
                 impl Drop for DirectGuard<'_> {
                     fn drop(&mut self) {
@@ -426,7 +426,7 @@ impl StreamTransport for ThreadedLink {
                     r,
                     h: start_h,
                     start_h,
-                    slab_dec: [0; RX_SLAB_COUNT],
+                    slab_dec: [0; MAX_RX_SLABS],
                 };
                 let mut count = 0usize;
                 while count < max && guard.h != t {
