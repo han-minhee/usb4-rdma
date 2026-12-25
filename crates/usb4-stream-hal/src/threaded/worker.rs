@@ -1005,21 +1005,33 @@ fn wait_for_dual_tcp_work(spec: DualWaitSpec<'_>) -> Result<WaitOutcome> {
     Ok(WaitOutcome::Ready)
 }
 
+struct RxTarget<'a> {
+    head: &'a AlignedIndex,
+    slots: &'a [UnsafeCell<DirectRxSlot>],
+    ring_cap: usize,
+    slab_base: usize,
+    slab_count: usize,
+    slab_bytes: usize,
+    max_iters: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_rx_slabs(
     fd: RawFd,
     quickack: bool,
     r: &DirectRings,
+    target: RxTarget<'_>,
     framer: &mut Framer,
-    slab_base: usize,
-    slab_count: usize,
-    slab_bytes: usize,
     cur_rel: &mut usize,
     rx_t: &mut usize,
     eof: &mut bool,
     pushed_rx: &mut bool,
     progressed: &mut bool,
 ) -> Result<()> {
+    let slab_base = target.slab_base;
+    let slab_count = target.slab_count;
+    let slab_bytes = target.slab_bytes;
+    let ring_cap = target.ring_cap;
     let extract = |framer: &mut Framer,
                    abs_slab: usize,
                    rx_t: &mut usize,
@@ -1032,12 +1044,12 @@ fn drain_rx_slabs(
             std::slice::from_raw_parts(r.rx_slabs[abs_slab][0].get() as *const u8, slab_bytes)
         };
         let base_ptr = slab_view.as_ptr() as usize;
-        let mut cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
+        let mut cached_rx_h = target.head.val.load(Ordering::Acquire);
         let mut added = 0usize;
         loop {
-            if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
-                cached_rx_h = r.rx_head.val.load(Ordering::Acquire);
-                if rx_t.wrapping_sub(cached_rx_h) >= RING_CAP {
+            if rx_t.wrapping_sub(cached_rx_h) >= ring_cap {
+                cached_rx_h = target.head.val.load(Ordering::Acquire);
+                if rx_t.wrapping_sub(cached_rx_h) >= ring_cap {
                     break;
                 }
             }
@@ -1054,15 +1066,15 @@ fn drain_rx_slabs(
                 }
             };
             let (header, payload) = frame;
-            let idx = *rx_t & (RING_CAP - 1);
+            let idx = *rx_t & (ring_cap - 1);
             let len = payload.len();
             let off = if len == 0 {
                 0
             } else {
                 payload.as_ptr() as usize - base_ptr
             };
-            // SAFETY: Worker exclusively writes free rx_slots[idx] before advancing rx_tail.
-            let slot = unsafe { &mut *r.rx_slots[idx].get() };
+            // SAFETY: Worker exclusively writes free target.slots[idx] before advancing tail.
+            let slot = unsafe { &mut *target.slots[idx].get() };
             slot.kind = RxKind::Frame;
             slot.slab = abs_slab;
             slot.start = off;
@@ -1086,7 +1098,7 @@ fn drain_rx_slabs(
         return Ok(());
     }
     let mut slab_rotated = true;
-    for _ in 0..8 {
+    for _ in 0..target.max_iters {
         let abs_cur = slab_base + *cur_rel;
         extract(framer, abs_cur, rx_t, pushed_rx, progressed)?;
         let mut can_read = true;
@@ -1155,7 +1167,7 @@ fn drain_rx_slabs(
         }
         extract(framer, abs_cur, rx_t, pushed_rx, progressed)?;
         if slab_bytes - framer.end() < MAX_FRAME
-            && rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) < RING_CAP
+            && rx_t.wrapping_sub(target.head.val.load(Ordering::Acquire)) < ring_cap
         {
             slab_rotated = true;
         }
@@ -1186,6 +1198,7 @@ pub(super) fn dual_tcp_worker_loop(
     let mut ctrl_framer = Framer::default();
     let mut bulk_cur: usize = 0;
     let mut ctrl_cur: usize = 0;
+    let mut ctrl_rx_t = r.ctrl_rx_tail.val.load(Ordering::Relaxed);
     let mut rx_t = r.rx_tail.val.load(Ordering::Relaxed);
     let mut eof = false;
     let mut ctrl_tx_closed = false;
@@ -1460,34 +1473,47 @@ pub(super) fn dual_tcp_worker_loop(
             }
         }
 
-        // 3. Drain express control RX before bulk RX so Credits/Acks/Eager Rts arrive first.
-        let mut pushed_rx = false;
+        // 3. Drain express control RX into ctrl_rx_slots ahead of bulk RX into rx_slots.
+        let mut pushed_ctrl_rx = false;
+        let mut pushed_bulk_rx = false;
         drain_rx_slabs(
             ctrl_fd,
             quickack,
             r,
+            RxTarget {
+                head: &r.ctrl_rx_head,
+                slots: &r.ctrl_rx_slots,
+                ring_cap: CTRL_RING_CAP,
+                slab_base: RX_SLAB_COUNT,
+                slab_count: CTRL_RX_SLAB_COUNT,
+                slab_bytes: CTRL_RX_SLAB_BYTES,
+                max_iters: 8,
+            },
             &mut ctrl_framer,
-            RX_SLAB_COUNT,
-            CTRL_RX_SLAB_COUNT,
-            CTRL_RX_SLAB_BYTES,
             &mut ctrl_cur,
-            &mut rx_t,
+            &mut ctrl_rx_t,
             &mut eof,
-            &mut pushed_rx,
+            &mut pushed_ctrl_rx,
             &mut progressed,
         )?;
         drain_rx_slabs(
             bulk_fd,
             quickack,
             r,
+            RxTarget {
+                head: &r.rx_head,
+                slots: &r.rx_slots,
+                ring_cap: RING_CAP,
+                slab_base: 0,
+                slab_count: RX_SLAB_COUNT,
+                slab_bytes: RX_SLAB_BYTES,
+                max_iters: 2,
+            },
             &mut bulk_framer,
-            0,
-            RX_SLAB_COUNT,
-            RX_SLAB_BYTES,
             &mut bulk_cur,
             &mut rx_t,
             &mut eof,
-            &mut pushed_rx,
+            &mut pushed_bulk_rx,
             &mut progressed,
         )?;
 
@@ -1500,13 +1526,18 @@ pub(super) fn dual_tcp_worker_loop(
                 let slot = unsafe { &mut *r.rx_slots[idx].get() };
                 slot.kind = RxKind::Closed;
                 rx_t = rx_t.wrapping_add(1);
-                pushed_rx = true;
+                pushed_bulk_rx = true;
                 closed_pushed = true;
                 progressed = true;
             }
         }
-        if pushed_rx {
+        if pushed_ctrl_rx {
+            r.ctrl_rx_tail.val.store(ctrl_rx_t, Ordering::Release);
+        }
+        if pushed_bulk_rx {
             r.rx_tail.val.store(rx_t, Ordering::Release);
+        }
+        if pushed_ctrl_rx || pushed_bulk_rx {
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_fd(rx_wake);
@@ -1520,7 +1551,9 @@ pub(super) fn dual_tcp_worker_loop(
             break;
         }
 
-        let rx_full = rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) >= RING_CAP;
+        let ctrl_rx_full =
+            ctrl_rx_t.wrapping_sub(r.ctrl_rx_head.val.load(Ordering::Acquire)) >= CTRL_RING_CAP;
+        let bulk_rx_full = rx_t.wrapping_sub(r.rx_head.val.load(Ordering::Acquire)) >= RING_CAP;
         let ctrl_slabs_full = CTRL_RX_SLAB_BYTES - ctrl_framer.end() < MAX_FRAME
             && r.slab_live[RX_SLAB_COUNT + (ctrl_cur + 1) % CTRL_RX_SLAB_COUNT]
                 .val
@@ -1531,8 +1564,8 @@ pub(super) fn dual_tcp_worker_loop(
                 .val
                 .load(Ordering::Acquire)
                 != 0;
-        let want_ctrl_rx = !eof && !rx_full && !ctrl_slabs_full;
-        let want_bulk_rx = !eof && !rx_full && !bulk_slabs_full;
+        let want_ctrl_rx = !eof && !ctrl_rx_full && !ctrl_slabs_full;
+        let want_bulk_rx = !eof && !bulk_rx_full && !bulk_slabs_full;
         let want_ctrl_tx =
             !ctrl_tx_closed && ctrl_tx_h != r.ctrl_tx_tail.val.load(Ordering::Acquire);
         let want_bulk_tx = !bulk_tx_closed && tx_h != r.tx_tail.val.load(Ordering::Acquire);

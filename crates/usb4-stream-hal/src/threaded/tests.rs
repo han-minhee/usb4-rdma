@@ -678,8 +678,11 @@ mod tcp_worker_tests {
             }
         }
         assert!(sent_bulk > 0);
+        // Let bulk frames queue inside `b`'s bulk rx_slots before sending express Ack.
+        std::thread::sleep(Duration::from_millis(15));
         let ctrl = FrameHeader::control(Kind::Ack, 0, 1, 10);
         assert!(a.try_submit_with(&ctrl, &mut |_| Ok(())).unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(10));
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut first_kind = None;
