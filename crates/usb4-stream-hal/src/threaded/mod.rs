@@ -394,6 +394,9 @@ impl ThreadedLink {
         let tx_slots: Vec<UnsafeCell<DirectTxSlot>> = (0..TX_RING_CAP)
             .map(|_| UnsafeCell::new(DirectTxSlot::new()))
             .collect();
+        let ctrl_rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..CTRL_RING_CAP)
+            .map(|_| UnsafeCell::new(DirectRxSlot::new()))
+            .collect();
         let rx_slots: Vec<UnsafeCell<DirectRxSlot>> = (0..RING_CAP)
             .map(|_| UnsafeCell::new(DirectRxSlot::new()))
             .collect();
@@ -431,6 +434,9 @@ impl ThreadedLink {
             tx_head: AlignedIndex::new(0),
             tx_tail: AlignedIndex::new(0),
             tx_slots: tx_slots.into_boxed_slice(),
+            ctrl_rx_head: AlignedIndex::new(0),
+            ctrl_rx_tail: AlignedIndex::new(0),
+            ctrl_rx_slots: ctrl_rx_slots.into_boxed_slice(),
             rx_head: AlignedIndex::new(0),
             rx_tail: AlignedIndex::new(0),
             rx_slots: rx_slots.into_boxed_slice(),

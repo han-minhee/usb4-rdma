@@ -113,24 +113,25 @@ Measured on a physical USB4 Gen2x2 cable (`10 Gb/s × 2 lanes = 20 Gb/s` per dir
 
 \*`final-opt` ran with out-of-the-box defaults (no flags/env, node `0` without `--peer`) while an unrelated `rustc` build held 100% of one CPU core on the macOS host (load avg `4.55`); in that same run raw `tcp_uni` / `tcp_duplex` dropped to `1.137 / 1.714 GB/s`, so `usb4-rdma` duplex (`2.408 GB/s`) still outperformed raw TCP duplex by `+40%`. Note: native macOS `AppleThunderboltRDMA.kext` uses XDomain protocol `0xFA57` v1 over Thunderbolt NHI DMA rings (not RoCEv2 over `bridge0`/`en1`, not Linux `USB4STREAM`), and `rdma_ctl enable` is gated to TB5 Macs on stock macOS while stock Linux lacks a `0xFA57` `libibverbs` provider; therefore heterogeneous Linux ↔ macOS links on stock OSes run over `usb4-ip`.
 
-### Paired Express Control Socket A/B (Phase 2, same host load)
+### Paired Express Control Socket A/B (idle macOS host)
 
-Measured back-to-back on the same `20 Gb/s` Gen2x2 cable (MTU `1500`) under matching background load (one busy Dart VM core on macOS, load avg `4.02`; Linux load avg `16.20`). Each lane keeps one OS worker thread (`dual_tcp_worker_loop`) servicing a bulk TCP socket (`4 MiB` stepped buffers, `TCP_NOTSENT_LOWAT=256 KiB`) and a paired express TCP socket (`512 KiB` stepped buffers, no `TCP_NOTSENT_LOWAT`).
+Measured back-to-back on the same `20 Gb/s` Gen2x2 cable (MTU `1500`) with the macOS host idle (load avg `1.75–1.94`; Linux load avg `13.7–14.0`). Each lane keeps one OS worker thread (`dual_tcp_worker_loop`) servicing a bulk TCP socket (`4 MiB` stepped buffers, `TCP_NOTSENT_LOWAT=256 KiB`) and a paired express TCP socket (`512 KiB` stepped buffers, no `TCP_NOTSENT_LOWAT`) backed by an independent `ctrl_rx_slots` ring (`CTRL_RING_CAP = 32`).
 
-| Metric | Single-socket 2-lane (`--usb4-ip-express false`) | Dual-socket 2-lane (`--usb4-ip-express true`, default) |
-| --- | ---: | ---: |
-| 64 B `rdma_write` full RTT (p50 / p99) | 131.0 / 260.2 µs | **129.2 / 162.4 µs** |
-| 64 B `rdma_read` full RTT (p50 / p99) | 130.0 / 271.6 µs | 132.1 / **155.4 µs** |
-| 64 B `rdma_send_recv` half-RTT (p50 / p99) | 65.2 / 126.2 µs | 65.3 / **80.2 µs** |
-| 64 KiB `rdma_write` full RTT (p50) | 167.0 µs | **132.6 µs** |
-| 16 MiB `rdma_write_uni` (`i=8`) | 1.266 GB/s | **1.369 GB/s** |
-| 16 MiB `rdma_duplex` (`i=8`) | 2.295 GB/s (18.36 Gb/s) | **2.437 GB/s (19.49 Gb/s)** |
-| `f32` SUM AllReduce 4 MiB (p50 / p99 / algbw) | 5,298.7 / 8,080.6 µs / 0.788 GB/s | **4,363.1 / 5,588.6 µs / 0.948 GB/s** |
-| Mixed 4 MiB + 64 B lat (bulk / p50 / p99) | 1.061 GB/s / 588.1 / 4,198.9 µs | **1.104 GB/s / 341.9 / 2,871.1 µs** |
-| Mixed 4 MiB + 4 KiB lat (bulk / p50 / p99) | 1.128 GB/s / 771.9 / 5,360.7 µs | **1.248 GB/s / 369.4** / 5,621.1 µs |
-| Idle-wake 64 B after 10 ms (p50 / p99) | 83.5 / 330.0 µs | 103.8 / **150.2 µs** |
+| Metric | Baseline (`32e072a`, 1 lane) | Single-socket 2-lane (`p2-clean-single-s2`) | Dual-socket shared RX (`p2-clean-express-s2`) | Dual-socket `ctrl_rx_slots` (3-run median) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 B `rdma_write` full RTT (p50 / p99) | 132.0 / 329.7 µs | 130.9 / 292.1 µs | 131.1 / 259.2 µs | 131.8 / 264 µs |
+| 64 B `rdma_send_recv` half-RTT (p50) | 66.5 µs | 65.5 µs | **65.1 µs** | 66.1 µs |
+| 64 KiB `rdma_write` full RTT (p50) | 250.4 µs | **130.8 µs** | 137.6 µs | 133.4 µs |
+| 16 MiB `rdma_write_uni` (`i=1`) | 1.282 GB/s | 1.332 GB/s | **1.343 GB/s** | 1.231 GB/s |
+| 16 MiB `rdma_read_uni` (`i=1`) | 1.774 GB/s | 1.858 GB/s | **2.005 GB/s** | 1.901 GB/s |
+| 16 MiB `rdma_duplex` (`i=1`) | 1.853 GB/s | 1.730 GB/s | **2.218 GB/s** | 2.032 GB/s |
+| 16 MiB `rdma_duplex` (`i=8`) | 1.876 GB/s (15.01 Gb/s) | 2.688 GB/s (21.50 Gb/s) | **2.790 GB/s (22.32 Gb/s)** | 2.490 GB/s (peak `2.614`) |
+| `f32` SUM AllReduce 4 MiB (p50) | 5,150.8 µs | 5,041.4 µs | **4,473.4 µs** | 4,530 µs |
+| Mixed 4 MiB + 64 B lat (p50 / p99) | 1,047.5 / 5,046.7 µs | 581.4 / 2,791.7 µs | **308.0** / 2,825.7 µs | 321.8 / 3,464 µs (best `1,447`) |
+| Mixed 4 MiB + 4 KiB lat (p50 / p99) | 974.2 / 5,367.4 µs | 439.1 / 4,772.6 µs | **322.0** / 5,225.2 µs | 322.3 / **2,492 µs** (best `1,530`) |
+| Idle-wake 64 B after 10 ms (p50 / p99) | 120.5 / 875.9 µs | 60.3 / 123.3 µs | **60.0 / 116.1 µs** | 60.8 / 170 µs |
 
-CRC32 `verify` passed `13/13` checks with exact symmetric per-lane counters; zero-config `--backend auto` (node `0` without `--peer`) also negotiated 2 dual-socket lanes cleanly (`Idle64` `74.9 / 124.7 µs`, `Mix64` `329.5 / 2,473.8 µs`).
+CRC32 `verify` passed `13/13` checks with exact symmetric per-lane counters; zero-config `--backend auto` (node `0` without `--peer`) also negotiated 2 dual-socket lanes cleanly (`Mix64` `326.1 / 2,192.9 µs`, `Mix4K` `301.3 / 1,793.8 µs`). In `p2-clean-express-s2`, raw TCP `tcp_uni` / `tcp_duplex` in the same run measured `1.274 / 1.933 GB/s`, so `usb4-rdma` duplex (`2.790 GB/s`) outperformed raw TCP duplex by `+44%`.
 
 ## Profiling & Measurement Methodology
 

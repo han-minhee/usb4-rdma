@@ -199,6 +199,9 @@ pub(super) struct DirectRings {
     pub(super) tx_head: AlignedIndex,
     pub(super) tx_tail: AlignedIndex,
     pub(super) tx_slots: Box<[UnsafeCell<DirectTxSlot>]>,
+    pub(super) ctrl_rx_head: AlignedIndex,
+    pub(super) ctrl_rx_tail: AlignedIndex,
+    pub(super) ctrl_rx_slots: Box<[UnsafeCell<DirectRxSlot>]>,
     pub(super) rx_head: AlignedIndex,
     pub(super) rx_tail: AlignedIndex,
     pub(super) rx_slots: Box<[UnsafeCell<DirectRxSlot>]>,
@@ -217,7 +220,8 @@ pub(super) struct DirectRings {
 
 // SAFETY: ctrl_tx_slots and tx_slots are written strictly by Service between tail and head
 // and read by Worker up to completion (dropping any TxBufferRef only after writev finishes);
-// rx_slots are written strictly by Worker and read by Service; rx_slabs disjoint byte regions
-// ([0..prev_end] read-only for live frames, [end..] writable by Worker) are synchronized by
-// slab_live refcounts and Release/Acquire indices.
+// ctrl_rx_slots and rx_slots are written strictly by Worker between tail and head before
+// Release and read by Service before advancing head with Release; rx_slabs disjoint byte
+// regions ([0..prev_end] read-only for live frames, [end..] writable by Worker) are
+// synchronized by slab_live refcounts and Release/Acquire indices.
 unsafe impl Sync for DirectRings {}
