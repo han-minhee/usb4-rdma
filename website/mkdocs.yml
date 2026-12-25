@@ -6,7 +6,9 @@ repo_name: GitHub
 edit_uri: ''
 theme:
   name: material
-  font: false
+  font:
+    text: Plus Jakarta Sans
+    code: JetBrains Mono
   palette:
     - media: "(prefers-color-scheme)"
       toggle:
