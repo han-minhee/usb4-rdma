@@ -299,7 +299,14 @@ impl Fabric {
         let vc_scale = num_vcs.max(2);
         let capacity = ports.len() * depth * vc_scale;
         let control_capacity = ports.len() * depth * 4;
-        let credit_threshold = (depth / 4).clamp(1, 16);
+        let has_usb4_ip = ports.iter().any(|p| {
+            p.backend.capabilities().transport_kind == usb4_stream_hal::TransportKind::Usb4Ip
+        });
+        let credit_threshold = if has_usb4_ip {
+            (depth / 8).clamp(1, 8)
+        } else {
+            (depth / 4).clamp(1, 16)
+        };
         let port_count = ports.len();
         Ok(Self {
             pool: PacketPool::new(ports.len() * (depth * (vc_scale + 4)) + 32),

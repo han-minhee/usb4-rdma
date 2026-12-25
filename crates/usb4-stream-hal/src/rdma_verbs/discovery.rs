@@ -43,6 +43,52 @@ pub(super) fn is_thunderbolt_device(name: &str, transport_type: i32, link_layer:
         || link_layer == IBV_LINK_LAYER_THUNDERBOLT
         || name.starts_with("rdma_en")
         || name.starts_with("tb")
+        || name.starts_with("odl")
+        || name.starts_with("apple_rdma")
+        || name.starts_with("usb4")
+}
+
+pub(super) fn infer_port_speed_mbps(port_attr: &IbvPortAttr, _is_tb: bool) -> u32 {
+    let per_lane_mbps: u32 = match port_attr.active_speed {
+        1 => 2_500,
+        2 => 5_000,
+        4 | 8 => 10_000,
+        16 => 14_000,
+        32 => 25_000,
+        64 => 50_000,
+        128 => 100_000,
+        _ => 0,
+    };
+    let width: u32 = match port_attr.active_width {
+        1 => 1,
+        2 => 4,
+        4 => 8,
+        8 => 12,
+        16 => 2,
+        _ => 0,
+    };
+    if per_lane_mbps > 0 && width > 0 {
+        return per_lane_mbps.saturating_mul(width);
+    }
+    40_000
+}
+
+fn empty_devices_note() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("rdma_ctl")
+            .arg("status")
+            .output()
+        {
+            let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !status.is_empty() {
+                return Some(format!(
+                    "rdma_ctl status: {status} (native Thunderbolt RDMA requires Recovery OS 'rdma_ctl enable' on TB5 Macs; TB4 Macs are not natively supported)"
+                ));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn format_guid(guid: u64) -> String {
@@ -134,7 +180,7 @@ pub fn discover_rdma_devices() -> RdmaDiscoveryReport {
         let port_attr = unsafe { api.query_port(ctx, 1) }.unwrap_or_default();
         let is_tb = is_thunderbolt_device(&name, transport_type, port_attr.link_layer);
         let (gid_index, gid) = query_best_gid(&api, ctx, 1, is_tb);
-        let speed_mbps = if is_tb { 80_000 } else { 40_000 };
+        let speed_mbps = infer_port_speed_mbps(&port_attr, is_tb);
         devices.push(RdmaDeviceInfo {
             name,
             guid: format_guid(guid),
@@ -152,9 +198,14 @@ pub fn discover_rdma_devices() -> RdmaDiscoveryReport {
             let _ = (api.close_device)(ctx);
         }
     }
+    let note = if devices.is_empty() {
+        empty_devices_note()
+    } else {
+        None
+    };
     RdmaDiscoveryReport {
         library_loaded: true,
         devices,
-        note: None,
+        note,
     }
 }

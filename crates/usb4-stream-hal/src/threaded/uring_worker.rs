@@ -63,6 +63,8 @@ pub(super) struct UringWorker {
     framer: Framer,
     cur_slab: usize,
     rx_t: usize,
+    is_tcp: bool,
+    quickack: bool,
     eof: bool,
     tx_closed: bool,
     closed_pushed: bool,
@@ -70,7 +72,12 @@ pub(super) struct UringWorker {
 }
 
 impl UringWorker {
-    pub(super) fn new(file: File, rings: Arc<DirectRings>, sqpoll: bool) -> Result<Self> {
+    pub(super) fn new(
+        file: File,
+        rings: Arc<DirectRings>,
+        sqpoll: bool,
+        is_tcp: bool,
+    ) -> Result<Self> {
         // Avoid DEFER_TASKRUN so CQEs wake ring_fd immediately inside ppoll.
         let ring = if sqpoll {
             let mut builder = IoUring::builder();
@@ -131,6 +138,8 @@ impl UringWorker {
             framer: Framer::default(),
             cur_slab: 0,
             rx_t,
+            is_tcp,
+            quickack: is_tcp && crate::usb4_ip::quickack_enabled(),
             eof: false,
             tx_closed: false,
             closed_pushed: false,
@@ -364,6 +373,8 @@ impl UringWorker {
                     }
                     if let Err(err) = self.framer.filled(result as usize, URING_RX_SLAB_BYTES) {
                         first_error.get_or_insert(err);
+                    } else if self.is_tcp && self.quickack && result < 4096 {
+                        crate::usb4_ip::rearm_quickack(self.file.as_raw_fd());
                     }
                 }
                 2 => {

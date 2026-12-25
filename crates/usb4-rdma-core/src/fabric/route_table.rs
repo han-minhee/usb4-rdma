@@ -267,8 +267,18 @@ impl RouteTable {
         header: &FrameHeader,
     ) -> Result<Option<SelectedPort>> {
         let data = header.kind.is_data_plane();
+        // Keep strictly ordered QP control/immediate frames pinned to one lane, while allowing
+        // request-keyed responses/requests (`Ack`, `Grant`, `RdmaWriteAck`, `RdmaReadReq`) to
+        // pick the lowest-queue-cost lane and avoid bulk head-of-line blocking.
         let ordered_on_link = header.connection != 0
-            && (!data || ((header.flags & FLAG_WITH_IMM) != 0 && header.total <= CHUNK as u64));
+            && (matches!(
+                header.kind,
+                crate::protocol::Kind::Open
+                    | crate::protocol::Kind::OpenAck
+                    | crate::protocol::Kind::Close
+                    | crate::protocol::Kind::Rts
+                    | crate::protocol::Kind::Error
+            ) || (data && (header.flags & FLAG_WITH_IMM) != 0 && header.total <= CHUNK as u64));
         let assigned = if data && header.total <= CHUNK as u64 && !assignments.is_empty() {
             let key = (
                 header.source,

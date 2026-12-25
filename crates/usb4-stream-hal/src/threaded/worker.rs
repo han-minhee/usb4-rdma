@@ -315,13 +315,26 @@ pub(super) fn worker_loop(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+unsafe fn send_tcp_iovs(fd: RawFd, iovs: &[libc::iovec]) -> isize {
+    // SAFETY: caller supplies live `fd` and initialized `iovs` valid for the call duration.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iovs.as_ptr().cast_mut();
+    msg.msg_iovlen = iovs.len();
+    // SAFETY: MSG_NOSIGNAL prevents SIGPIPE on peer reset; buffers live for duration of sendmsg.
+    unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) }
+}
+
 pub(super) fn stream_worker_loop(
     file: &std::fs::File,
     r: &DirectRings,
     spin_us: u64,
     poll_ready: bool,
+    is_tcp: bool,
 ) -> Result<()> {
     let fd = file.as_raw_fd();
+    let quickack = is_tcp && crate::usb4_ip::quickack_enabled();
     let budget = Duration::from_micros(spin_us);
     let mut active = Instant::now();
     let mut spinning = true;
@@ -381,6 +394,28 @@ pub(super) fn stream_worker_loop(
                     // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
                     let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
                     let rem = slot.wire_len - slot.written;
+                    #[cfg(target_os = "linux")]
+                    if is_tcp {
+                        let iov = libc::iovec {
+                            // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances.
+                            iov_base: unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
+                                .cast_mut()
+                                .cast(),
+                            iov_len: rem,
+                        };
+                        // SAFETY: single live iovec buffer valid for duration of sendmsg.
+                        unsafe { send_tcp_iovs(fd, std::slice::from_ref(&iov)) }
+                    } else {
+                        // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
+                        unsafe {
+                            libc::write(
+                                fd,
+                                slot.frame.as_ptr().add(slot.start + slot.written).cast(),
+                                rem,
+                            )
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
                     unsafe {
                         libc::write(
@@ -406,8 +441,19 @@ pub(super) fn stream_worker_loop(
                                 .cast();
                         iov.iov_len = rem;
                     }
+                    #[cfg(target_os = "linux")]
+                    if is_tcp {
+                        // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots.
+                        unsafe { send_tcp_iovs(fd, &iovs[..count]) }
+                    } else {
+                        // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots for the call duration.
+                        unsafe { libc::writev(fd, iovs.as_ptr(), count as libc::c_int) }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots for the call duration.
-                    unsafe { libc::writev(fd, iovs.as_ptr(), count as libc::c_int) }
+                    unsafe {
+                        libc::writev(fd, iovs.as_ptr(), count as libc::c_int)
+                    }
                 };
                 if n == 0 {
                     return Err(Error::Disconnected);
@@ -529,11 +575,33 @@ pub(super) fn stream_worker_loop(
                 }
             }
             let n = if iov_n == 1 {
+                #[cfg(target_os = "linux")]
+                if is_tcp {
+                    // SAFETY: single live iovec buffer valid for duration of sendmsg.
+                    unsafe { send_tcp_iovs(fd, &iovs[..1]) }
+                } else {
+                    // SAFETY: single live iovec buffer valid for duration of write syscall.
+                    unsafe { libc::write(fd, iovs[0].iov_base, iovs[0].iov_len) }
+                }
+                #[cfg(not(target_os = "linux"))]
                 // SAFETY: single live iovec buffer valid for duration of write syscall.
-                unsafe { libc::write(fd, iovs[0].iov_base, iovs[0].iov_len) }
+                unsafe {
+                    libc::write(fd, iovs[0].iov_base, iovs[0].iov_len)
+                }
             } else {
+                #[cfg(target_os = "linux")]
+                if is_tcp {
+                    // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges.
+                    unsafe { send_tcp_iovs(fd, &iovs[..iov_n]) }
+                } else {
+                    // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges for the call duration.
+                    unsafe { libc::writev(fd, iovs.as_ptr(), iov_n as libc::c_int) }
+                }
+                #[cfg(not(target_os = "linux"))]
                 // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges for the call duration.
-                unsafe { libc::writev(fd, iovs.as_ptr(), iov_n as libc::c_int) }
+                unsafe {
+                    libc::writev(fd, iovs.as_ptr(), iov_n as libc::c_int)
+                }
             };
             if n == 0 {
                 return Err(Error::Disconnected);
@@ -721,6 +789,9 @@ pub(super) fn stream_worker_loop(
                             return Err(err.into());
                         }
                     } else {
+                        if quickack && n < 4096 {
+                            crate::usb4_ip::rearm_quickack(fd);
+                        }
                         framer.filled(n as usize, RX_SLAB_BYTES)?;
                         progressed = true;
                     }

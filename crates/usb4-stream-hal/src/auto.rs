@@ -132,6 +132,8 @@ pub struct LinkNegotiation {
     pub gid: [u8; 16],
     pub device_guid: u64,
     pub speed_mbps: u32,
+    /// Requested USB4-IP parallel TCP lane count (`0` from legacy peers is treated as `1`).
+    pub desired_lanes: u8,
 }
 
 impl LinkNegotiation {
@@ -149,6 +151,7 @@ impl LinkNegotiation {
         b[20..36].copy_from_slice(&self.gid);
         b[36..44].copy_from_slice(&self.device_guid.to_le_bytes());
         b[44..48].copy_from_slice(&self.speed_mbps.to_le_bytes());
+        b[48] = self.desired_lanes;
         b
     }
 
@@ -175,6 +178,7 @@ impl LinkNegotiation {
                 b[36], b[37], b[38], b[39], b[40], b[41], b[42], b[43],
             ]),
             speed_mbps: u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
+            desired_lanes: b[48],
         })
     }
 
@@ -193,22 +197,27 @@ impl LinkNegotiation {
     }
 }
 
-/// Exchange `U4NK` capabilities over `stream` and return the highest-priority compatible transport.
-///
-/// - If both peers have compatible RDMA Verbs devices and neither forced `Usb4IpOnly`,
-///   transitions both QPs to `RTS`, verifies `U4OK` on both sides, drops the bootstrap TCP
-///   stream, and returns [`RdmaVerbsLink`].
-/// - Otherwise (e.g. Linux ↔ macOS, or macOS without `rdma_ctl enable`), drops any prepared
-///   local QP and returns a tuned [`usb4_ip::open_link`] `StreamLink` over the already-open
-///   TCP stream (unless `RdmaOnly` was requested, in which case an explicit error is returned).
-pub fn negotiate_over_tcp(
+/// Outcome of `U4NK` negotiation over the bootstrap TCP connection.
+pub enum NegotiatedTransport {
+    Rdma(Box<crate::rdma_verbs::RdmaVerbsLink>),
+    Usb4Ip {
+        stream: TcpStream,
+        caps: LinkCapabilities,
+        agreed_lanes: usize,
+    },
+}
+
+/// Negotiate RDMA Verbs vs USB4-IP and agree on multi-lane TCP count (`1..=8`).
+pub fn negotiate_over_tcp_ex(
     mut stream: TcpStream,
     mode: NegotiateMode,
     rdma_dev: Option<&str>,
-    caps: LinkCapabilities,
+    desired_lanes: usize,
+    mut caps: LinkCapabilities,
     rx_cap: usize,
     timeout: Duration,
-) -> Result<Box<dyn StreamTransport>> {
+) -> Result<NegotiatedTransport> {
+    let clamped_lanes = desired_lanes.clamp(1, 8) as u8;
     let pending = match mode {
         NegotiateMode::Usb4IpOnly => None,
         NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare(rdma_dev, true)?),
@@ -233,6 +242,7 @@ pub fn negotiate_over_tcp(
                 gid: m.gid,
                 device_guid: m.guid,
                 speed_mbps: m.speed_mbps,
+                desired_lanes: clamped_lanes,
             }
         }
         None => LinkNegotiation {
@@ -246,6 +256,7 @@ pub fn negotiate_over_tcp(
             gid: [0; 16],
             device_guid: 0,
             speed_mbps: caps.speed_mbps,
+            desired_lanes: clamped_lanes,
         },
     };
 
@@ -272,7 +283,13 @@ pub fn negotiate_over_tcp(
     stream.read_exact(&mut in_bytes)?;
     let peer_neg = LinkNegotiation::decode(&in_bytes)?;
 
-    let compatible_rdma = (local_neg.flags & peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0
+    let same_rdma = (local_neg.flags & peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0;
+    let explicit_cross_rdma = (rdma_dev.is_some()
+        || mode == NegotiateMode::RdmaOnly
+        || peer_neg.mode == NegotiateMode::RdmaOnly)
+        && (local_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0
+        && (peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0;
+    let compatible_rdma = (same_rdma || explicit_cross_rdma)
         && mode != NegotiateMode::Usb4IpOnly
         && peer_neg.mode != NegotiateMode::Usb4IpOnly;
 
@@ -296,7 +313,7 @@ pub fn negotiate_over_tcp(
             && commit_in == COMMIT_OK
         {
             drop(stream);
-            return Ok(Box::new(link));
+            return Ok(NegotiatedTransport::Rdma(Box::new(link)));
         }
         if mode == NegotiateMode::RdmaOnly {
             return Err(Error::Config(
@@ -314,7 +331,43 @@ pub fn negotiate_over_tcp(
 
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
-    Ok(Box::new(usb4_ip::open_link(stream, caps, rx_cap)?))
+    usb4_ip::configure_tcp_socket(&stream)?;
+    let peer_lanes = if peer_neg.desired_lanes == 0 {
+        1
+    } else {
+        peer_neg.desired_lanes.clamp(1, 8)
+    };
+    let agreed_lanes = usize::from(clamped_lanes.min(peer_lanes)).max(1);
+    caps.transport_kind = crate::TransportKind::Usb4Ip;
+    caps.kernel_copies = true;
+    caps.fixed_buffers = false;
+    caps.sqpoll = false;
+    caps.zero_copy_dma = false;
+    if peer_neg.speed_mbps > 0 && caps.speed_mbps > 0 {
+        caps.speed_mbps = caps.speed_mbps.min(peer_neg.speed_mbps);
+    }
+    Ok(NegotiatedTransport::Usb4Ip {
+        stream,
+        caps,
+        agreed_lanes,
+    })
+}
+
+/// Exchange `U4NK` capabilities over `stream` and return the highest-priority compatible transport.
+pub fn negotiate_over_tcp(
+    stream: TcpStream,
+    mode: NegotiateMode,
+    rdma_dev: Option<&str>,
+    caps: LinkCapabilities,
+    rx_cap: usize,
+    timeout: Duration,
+) -> Result<Box<dyn StreamTransport>> {
+    match negotiate_over_tcp_ex(stream, mode, rdma_dev, 1, caps, rx_cap, timeout)? {
+        NegotiatedTransport::Rdma(link) => Ok(link),
+        NegotiatedTransport::Usb4Ip { stream, caps, .. } => {
+            Ok(Box::new(usb4_ip::open_link(stream, caps, rx_cap)?))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,9 +428,69 @@ mod tests {
             gid: [0xAB; 16],
             device_guid: 0xDEAD_BEEF_CAFE_BABE,
             speed_mbps: 80_000,
+            desired_lanes: 4,
         };
-        let decoded = LinkNegotiation::decode(&orig.encode()).unwrap();
+        let encoded = orig.encode();
+        let decoded = LinkNegotiation::decode(&encoded).unwrap();
         assert_eq!(decoded, orig);
+        let mut legacy = encoded;
+        legacy[48] = 0;
+        assert_eq!(LinkNegotiation::decode(&legacy).unwrap().desired_lanes, 0);
+    }
+
+    #[test]
+    fn negotiate_over_tcp_ex_agrees_min_lanes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let caps = |peer| LinkCapabilities {
+            peer,
+            speed_mbps: 20_000,
+            controller_group: 0,
+            transport_kind: TransportKind::Usb4Ip,
+            kernel_copies: true,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        };
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            negotiate_over_tcp_ex(
+                s,
+                NegotiateMode::Usb4IpOnly,
+                None,
+                2,
+                caps(0),
+                16,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        });
+        let cli_s = TcpStream::connect(addr).unwrap();
+        let cli = negotiate_over_tcp_ex(
+            cli_s,
+            NegotiateMode::Usb4IpOnly,
+            None,
+            4,
+            caps(1),
+            16,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let srv = srv.join().unwrap();
+        match (cli, srv) {
+            (
+                NegotiatedTransport::Usb4Ip {
+                    agreed_lanes: cl, ..
+                },
+                NegotiatedTransport::Usb4Ip {
+                    agreed_lanes: sl, ..
+                },
+            ) => {
+                assert_eq!(cl, 2);
+                assert_eq!(sl, 2);
+            }
+            _ => panic!("expected Usb4Ip negotiated transport"),
+        }
     }
 
     #[test]

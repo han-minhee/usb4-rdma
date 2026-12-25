@@ -40,6 +40,7 @@ pub struct RdmaVerbsLink {
     pub(super) closed: bool,
     pub(super) comp_fd: Option<RawFd>,
     pub(super) poll_send_first: bool,
+    pub(super) max_inline_data: u32,
 }
 
 // SAFETY: `RdmaVerbsLink` exclusively owns all `ibv_*` handles and the heap-pinned
@@ -78,13 +79,18 @@ impl RdmaVerbsLink {
             length: wire_len as u32,
             lkey: self.tx_lkey,
         };
+        let send_flags = if wire_len <= self.max_inline_data as usize {
+            IBV_SEND_SIGNALED | (1 << 3) // IBV_SEND_INLINE
+        } else {
+            IBV_SEND_SIGNALED
+        };
         let mut wr = IbvSendWr {
             wr_id: slot as u64,
             next: std::ptr::null_mut(),
             sg_list: &mut sge,
             num_sge: 1,
             opcode: IBV_WR_SEND,
-            send_flags: IBV_SEND_SIGNALED,
+            send_flags,
             imm_data: 0,
             wr: IbvSendWrUnion {
                 rdma: IbvSendWrRdma {
