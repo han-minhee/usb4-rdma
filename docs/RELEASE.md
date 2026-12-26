@@ -1,5 +1,7 @@
 # Release
 
+[Quickstart](QUICKSTART.md) · [Development](DEVELOPMENT.md) · [Changelog](../CHANGELOG.md) · [Security](../SECURITY.md)
+
 Version `0.1.3` keeps wire protocol and daemon IPC version `2` ([crate list](../crates/README.md)), adds zero-copy MR TX, express control rings, `io_uring` wakeups, FIFO pipelined sends in `usb4-rdma-core`, pipelined RPC/NCCL rings with tuned `uring` defaults, and cross-platform packaging hygiene (see [CHANGELOG.md](../CHANGELOG.md)).
 
 ## Install the Linux bundle

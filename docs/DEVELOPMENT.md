@@ -1,5 +1,7 @@
 # Development
 
+[Quickstart](QUICKSTART.md) · [Architecture](ARCHITECTURE.md) · [Release](RELEASE.md) · [Contributing](../CONTRIBUTING.md)
+
 ## Documentation site
 
 Use Python 3.12 in a virtual environment. From the repository root run `python -m pip install -r website/requirements.txt` and `python website/build.py`. Preview with `python -m http.server --directory target/pages`. GitHub Pages deploys the site from `main`.
