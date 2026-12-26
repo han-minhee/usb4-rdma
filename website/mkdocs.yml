@@ -6,6 +6,7 @@ repo_name: GitHub
 edit_uri: ''
 theme:
   name: material
+  custom_dir: overrides
   font:
     text: Plus Jakarta Sans
     code: JetBrains Mono
@@ -23,10 +24,8 @@ theme:
   features:
     - navigation.instant
     - navigation.tracking
-    - navigation.tabs
     - navigation.sections
     - navigation.top
-    - navigation.footer
     - search.suggest
     - search.highlight
     - toc.follow
@@ -46,17 +45,6 @@ markdown_extensions:
       alternate_style: true
 extra_css: [assets/project.css]
 extra_javascript: [assets/project.js]
-extra:
-  social:
-    - icon: fontawesome/solid/layer-group
-      link: https://han-minhee.github.io/dubu-stack/
-      name: dubu-stack docs
-    - icon: fontawesome/brands/github
-      link: https://github.com/han-minhee/dubu-stack
-      name: dubu-stack on GitHub
-    - icon: fontawesome/brands/github-alt
-      link: https://github.com/han-minhee/usb4-rdma
-      name: usb4-rdma on GitHub
 nav:
   - Home: index.md
   - Getting started:
