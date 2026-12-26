@@ -19,7 +19,7 @@
 
 ---
 
-Userspace RDMA over direct USB4 or Thunderbolt cables (Linux `USB4STREAM`, macOS Thunderbolt RDMA via `librdma`, and cross-OS `USB4-IP` with automatic best-path selection). One daemon per host owns the endpoints and stripes traffic across cables.
+One daemon per host selects USB4STREAM on Linux, Thunderbolt RDMA on macOS, or USB4-IP across platforms. It can split traffic across multiple cables.
 
 ## Install v0.1.3
 
@@ -40,6 +40,8 @@ cargo install usb4-rdma-ctl --version 0.1.3 --locked
 ![Clients and adapters use local IPC. The daemons communicate over USB4STREAM.](docs/usb4-rdma-topology.svg)
 
 ## Quickstart
+
+For a single machine, try [local emulation](docs/QUICKSTART.md#local-emulation). For two Linux hosts with USB4STREAM, follow these steps.
 
 1. [Install the daemon and CLI](docs/QUICKSTART.md#1-install) on both hosts.
 2. Connect the cables. Run `sudo "$(command -v usb4-rdma-ctl)" init --apply` on host A, then run the printed peer command on host B.
