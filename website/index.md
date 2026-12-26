@@ -21,59 +21,30 @@ Connect machines directly with USB4 cables.
 
 <div class="machine-art">
 <button type="button" class="sculpture" aria-pressed="false" aria-label="Activate dual USB4 links">
-<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 540 500" aria-hidden="true">
-  <defs>
-    <linearGradient id="lid" x2=".65" y2="1">
-      <stop stop-color="#fff"/><stop offset=".5" stop-color="#e1e2e6"/>
-      <stop offset=".82" stop-color="#c6c7ce"/><stop offset="1" stop-color="#eeeef2"/>
-    </linearGradient>
-    <linearGradient id="alloy">
-      <stop stop-color="#898991"/><stop offset=".08" stop-color="#e2e4e9"/>
-      <stop offset=".34" stop-color="#acaeb6"/><stop offset=".48" stop-color="#fafafa"/>
-      <stop offset=".55" stop-color="#878791"/><stop offset=".69" stop-color="#656570"/>
-      <stop offset=".96" stop-color="#aaaab2"/><stop offset="1" stop-color="#72737e"/>
-    </linearGradient>
-    <linearGradient id="cable" x2=".32" y2="1">
-      <stop stop-color="#8a284c"/><stop offset=".45" stop-color="#df6d9c"/>
-      <stop offset="1" stop-color="#9c2352"/>
-    </linearGradient>
-    <radialGradient id="shadow">
-      <stop stop-color="#161221" stop-opacity=".48"/><stop offset="1" stop-color="#161221" stop-opacity="0"/>
-    </radialGradient>
-    <g id="machine">
-      <path fill="#36363e" d="M-92 58 0 107 92 58V69L8 111Q0 115 -8 111L-92 69Z"/>
-      <path fill="url(#alloy)" d="M-116 0V44Q-116 51 -104 57L-18 100Q0 109 18 100L104 57Q116 51 116 44V0Z"/>
-      <path fill="url(#lid)" stroke="#fff" stroke-width="1.5" d="M-104 -10 -18 -53Q0 -62 18 -53L104 -10Q128 2 104 14L18 57Q0 66 -18 57L-104 14Q-128 2 -104 -10Z"/>
-      <path fill="#888995" d="M-13 -19 21 -19 4 -4 24 -4 -16 21 -4 4 -25 4Z"/>
-      <g transform="translate(-91 44) skewY(26.565)">
-        <rect width="21" height="4" rx="2" fill="#752341"/>
-        <rect class="led" x="1" y=".5" width="19" height="3" rx="1.5" fill="#ff93bb"/>
-        <path d="M38 1H71" stroke="#4b4b53" stroke-width="13" stroke-dasharray="2 3"/>
-      </g>
-      <g transform="translate(36 63) skewY(-26.565)" fill="#27242c" stroke="#bbbcc3">
-        <rect width="24" height="12" rx="6"/><rect x="38" width="24" height="12" rx="6"/>
-      </g>
-    </g>
-    <path id="lane1" pathLength="100" d="M217 182 C285 149 347 136 386 158 S446 234 395 295"/>
-    <path id="lane2" pathLength="100" d="M179 201 C240 171 312 160 350 183 S404 254 358 315"/>
-    <g id="leads">
-      <use xlink:href="#lane1"/><use xlink:href="#lane2"/>
-    </g>
-  </defs>
-  <ellipse cx="131" cy="215" rx="135" ry="52" fill="url(#shadow)"/>
-  <ellipse cx="403" cy="411" rx="135" ry="52" fill="url(#shadow)"/>
+<svg viewBox="-14 7 156 146" aria-hidden="true">
   <g class="float">
-    <use xlink:href="#machine" x="131" y="138"/>
-    <g fill="none" stroke-linecap="round">
-      <use xlink:href="#leads" stroke="#651d3a" stroke-width="12"/>
-      <use xlink:href="#leads" y="-1.5" stroke="url(#cable)" stroke-width="10"/>
-      <use xlink:href="#leads" y="-4" stroke="#ffa7c5" stroke-opacity=".7" stroke-width="2"/>
-      <g class="signals" stroke="#ffe2f0" stroke-width="4">
-        <use xlink:href="#lane1"/><use xlink:href="#lane2"/>
-      </g>
-      <path d="M217 182l14 -7M179 201l14 -7" stroke="#40404a" stroke-width="14"/>
+    <g class="nodes">
+      <path fill="#f4f4f5" d="M10 74 32 63 54 74 32 85Z"/>
+      <path fill="#d4d4d8" d="M10 74 32 85V125L10 114Z"/>
+      <path fill="#71717a" d="M32 85 54 74V114L32 125Z"/>
+      <path class="edge" d="M10 74 32 63 54 74V114L32 125 10 114Z"/>
     </g>
-    <use xlink:href="#machine" x="403" y="334"/>
+    <g class="lanes">
+      <path fill="#dfa3bc" d="M42 84 84 63 88 65 46 86Z"/>
+      <path fill="#9b3e64" d="M46 86 88 65V70L46 91Z"/>
+      <path fill="#bf6087" d="M42 84 46 86V91L42 89Z"/>
+      <path class="signal" d="M44 85 84 65"/>
+      <path fill="#dfa3bc" d="M42 95 84 74 88 76 46 97Z"/>
+      <path fill="#9b3e64" d="M46 97 88 76V81L46 102Z"/>
+      <path fill="#bf6087" d="M42 95 46 97V102L42 100Z"/>
+      <path class="signal" d="M84 76 44 96"/>
+    </g>
+    <g class="nodes">
+      <path fill="#f4f4f5" d="M74 49 96 38 118 49 96 60Z"/>
+      <path fill="#3f3f46" d="M74 49 96 60V100L74 89Z"/>
+      <path fill="#18181b" d="M96 60 118 49V89L96 100Z"/>
+      <path class="edge" d="M74 49 96 38 118 49V89L96 100 74 89Z"/>
+    </g>
   </g>
 </svg>
 </button>
