@@ -372,6 +372,48 @@
 .u4-bar-fill--muted { background: var(--u4-border-strong); }
 
 /* Interactive install switcher */
+.u4-pillars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+  margin: 0 0 1.9rem;
+}
+
+.u4-pillar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  border: 1px solid var(--u4-border);
+  border-radius: 0.45rem;
+  background: var(--u4-surface);
+  padding: 0.85rem 1rem;
+  font-size: 0.78rem;
+  color: var(--u4-muted);
+  transition: border-color 160ms var(--u4-ease), transform 160ms var(--u4-ease);
+}
+
+@media (hover: hover) {
+  .u4-pillar:hover {
+    border-color: var(--u4-accent);
+    transform: translateY(-1px);
+  }
+}
+
+.u4-pillar__tag {
+  font-family: var(--md-code-font-family);
+  font-size: 0.65rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--u4-accent);
+}
+
+.u4-pillar strong {
+  font-family: var(--u4-font-display);
+  font-size: 0.9rem;
+  color: var(--u4-ink);
+}
+
 .u4-install-panel {
   border: 1px solid var(--u4-border-strong);
   border-radius: 0.5rem;

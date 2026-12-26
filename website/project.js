@@ -2,38 +2,38 @@
   const BENCH_DATA = {
     duplex: {
       badge: "4.7× vs 10 GbE",
-      note: "16 MiB combined full-duplex goodput (v0.1.0, three-trial medians; higher is better).",
+      note: "Relative to 10 GbE TCP on matched v0.1.0 runs (higher is better).",
       rows: [
-        { label: "Dual USB4", value: "76.46 Gbit/s", pct: "100%", tone: "accent", strong: true },
-        { label: "Single USB4", value: "42.00 Gbit/s", pct: "54.9%", tone: "titanium", strong: false },
-        { label: "10 GbE TCP", value: "16.31 Gbit/s", pct: "21.3%", tone: "muted", strong: false },
+        { label: "Dual USB4", value: "4.7×", pct: "100%", tone: "accent", strong: true },
+        { label: "Single USB4", value: "2.6×", pct: "55%", tone: "titanium", strong: false },
+        { label: "10 GbE TCP", value: "1.0× baseline", pct: "21%", tone: "muted", strong: false },
       ],
     },
     oneway: {
-      badge: "4.3× read",
-      note: "16 MiB one-way goodput, write / read (v0.1.0; higher is better).",
+      badge: "4.3× vs 10 GbE",
+      note: "One-way read throughput relative to 10 GbE TCP (higher is better).",
       rows: [
-        { label: "Dual USB4", value: "38.44 / 40.65 Gbit/s", pct: "100%", tone: "accent", strong: true },
-        { label: "Single USB4", value: "20.94 / 21.96 Gbit/s", pct: "54.0%", tone: "titanium", strong: false },
-        { label: "10 GbE TCP", value: "9.37 Gbit/s", pct: "23.1%", tone: "muted", strong: false },
+        { label: "Dual USB4", value: "4.3×", pct: "100%", tone: "accent", strong: true },
+        { label: "Single USB4", value: "2.3×", pct: "54%", tone: "titanium", strong: false },
+        { label: "10 GbE TCP", value: "1.0× baseline", pct: "23%", tone: "muted", strong: false },
       ],
     },
     latency: {
-      badge: "5.8× lower",
-      note: "64 B ping-pong half-RTT p50 (v0.1.0; lower is better).",
+      badge: "5.8× lower RTT",
+      note: "Small-message half-RTT relative to 10 GbE TCP (shorter bar is lower latency).",
       rows: [
-        { label: "Single USB4", value: "6.0–6.7 µs", pct: "18.2%", tone: "accent", strong: true },
-        { label: "Dual USB4", value: "6.69 µs", pct: "19.2%", tone: "titanium", strong: false },
-        { label: "10 GbE TCP", value: "34.90 µs", pct: "100%", tone: "muted", strong: false },
+        { label: "Single USB4", value: "5.8× lower", pct: "18%", tone: "accent", strong: true },
+        { label: "Dual USB4", value: "5.2× lower", pct: "19%", tone: "titanium", strong: false },
+        { label: "10 GbE TCP", value: "1.0× baseline", pct: "100%", tone: "muted", strong: false },
       ],
     },
     allreduce: {
       badge: "4.2× faster",
-      note: "1 MiB host f32 SUM AllReduce p50 (v0.1.0; lower is better).",
+      note: "Host f32 AllReduce relative to 10 GbE TCP (shorter bar is faster).",
       rows: [
-        { label: "Dual USB4", value: "299.1 µs", pct: "23.5%", tone: "accent", strong: true },
-        { label: "Single USB4", value: "460.3 µs", pct: "36.2%", tone: "titanium", strong: false },
-        { label: "10 GbE TCP", value: "1,270.5 µs", pct: "100%", tone: "muted", strong: false },
+        { label: "Dual USB4", value: "4.2× faster", pct: "24%", tone: "accent", strong: true },
+        { label: "Single USB4", value: "2.8× faster", pct: "36%", tone: "titanium", strong: false },
+        { label: "10 GbE TCP", value: "1.0× baseline", pct: "100%", tone: "muted", strong: false },
       ],
     },
   };
