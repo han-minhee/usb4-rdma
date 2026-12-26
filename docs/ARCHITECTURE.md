@@ -1,5 +1,7 @@
 # Architecture
 
+[Quickstart](QUICKSTART.md) · [Wire protocol](PROTOCOL.md) · [Memory ownership](MEMORY.md) · [Qualification](QUALIFICATION.md)
+
 Each host runs one `usb4-rdmad` process that owns the USB4STREAM endpoints. Applications use the Rust SDK or a framework adapter. The shared reactor assigns queue pairs, memory keys, credits, and rails.
 
 | Crate | Responsibility |

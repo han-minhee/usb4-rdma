@@ -1,5 +1,7 @@
 # ROCm collectives and inference
 
+[Quickstart](QUICKSTART.md) · [Open MPI](MPI.md) · [vLLM](../adapters/vllm/README.md) · [SGLang](../adapters/sglang/README.md) · [llama.cpp](../adapters/llama-rpc/README.md)
+
 Complete the [USB4 fabric setup](QUICKSTART.md) and confirm `rocminfo` / PyTorch HIP visibility on each host before loading the RCCL plugin.
 
 ## Install and configure the RCCL plugin
