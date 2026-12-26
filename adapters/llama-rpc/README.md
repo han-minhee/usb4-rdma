@@ -1,5 +1,8 @@
 # llama.cpp USB4STREAM transport
 
+[![Part of dubu-stack](https://img.shields.io/badge/part%20of-dubu--stack-a8446c?style=flat-square)](https://github.com/han-minhee/dubu-stack)
+[![v0.1.3](https://img.shields.io/badge/usb4--rdma-v0.1.3-3f3f46?style=flat-square)](https://han-minhee.github.io/usb4-rdma/)
+
 Build the Rust plugin and apply the adapter to a separate llama.cpp `v1.1.0` checkout.
 
 ```sh

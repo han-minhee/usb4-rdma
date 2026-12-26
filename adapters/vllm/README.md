@@ -1,5 +1,8 @@
 # vLLM over USB4 RDMA (`usb4-nccl-net`)
 
+[![Part of dubu-stack](https://img.shields.io/badge/part%20of-dubu--stack-a8446c?style=flat-square)](https://github.com/han-minhee/dubu-stack)
+[![v0.1.3](https://img.shields.io/badge/usb4--rdma-v0.1.3-3f3f46?style=flat-square)](https://han-minhee.github.io/usb4-rdma/)
+
 Run vLLM (TP=2 or PP=2) on two GPU hosts with `usb4-rdmad` and the `Usb4Rdma` NCCL/RCCL Net v12 plugin.
 
 ## 1. Build and stage the plugin

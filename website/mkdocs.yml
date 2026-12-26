@@ -1,5 +1,5 @@
 site_name: usb4-rdma
-site_description: Userspace RDMA over USB4. Setup, Rust SDK, framework guides, and measured performance.
+site_description: Userspace RDMA over USB4 — part of dubu-stack. Setup, Rust SDK, framework guides, and measured performance.
 site_url: https://han-minhee.github.io/usb4-rdma/
 repo_url: https://github.com/han-minhee/usb4-rdma
 repo_name: GitHub
@@ -9,27 +9,17 @@ theme:
   font:
     text: Plus Jakarta Sans
     code: JetBrains Mono
+  logo: assets/usb4-rdma-icon.svg
+  favicon: assets/usb4-rdma-icon.svg
   palette:
-    - media: "(prefers-color-scheme)"
-      toggle:
-        icon: material/brightness-auto
-        name: Switch to light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
       primary: custom
       accent: custom
-      toggle:
-        icon: material/brightness-7
-        name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
       primary: custom
       accent: custom
-      toggle:
-        icon: material/brightness-4
-        name: Switch to system preference
-  icon:
-    logo: material/usb-port
   features:
     - navigation.instant
     - navigation.tracking
@@ -55,6 +45,18 @@ markdown_extensions:
   - pymdownx.tabbed:
       alternate_style: true
 extra_css: [assets/project.css]
+extra_javascript: [assets/project.js]
+extra:
+  social:
+    - icon: fontawesome/solid/layer-group
+      link: https://han-minhee.github.io/dubu-stack/
+      name: dubu-stack docs
+    - icon: fontawesome/brands/github
+      link: https://github.com/han-minhee/dubu-stack
+      name: dubu-stack on GitHub
+    - icon: fontawesome/brands/github-alt
+      link: https://github.com/han-minhee/usb4-rdma
+      name: usb4-rdma on GitHub
 nav:
   - Home: index.md
   - Getting started:

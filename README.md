@@ -1,34 +1,48 @@
+<div align="center">
+
+<img src="docs/usb4-rdma-icon.svg" alt="usb4-rdma" width="68" height="68">
+
 # usb4-rdma
 
-[![Latest tag](https://img.shields.io/github/v/tag/han-minhee/usb4-rdma)](https://github.com/han-minhee/usb4-rdma/tags)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+**Userspace RDMA over USB4 and Thunderbolt — part of [dubu-stack](https://github.com/han-minhee/dubu-stack).**
+
+[![Part of dubu-stack](https://img.shields.io/badge/part%20of-dubu--stack-a8446c?style=flat-square)](https://github.com/han-minhee/dubu-stack)
+[![crates.io](https://img.shields.io/crates/v/usb4-rdma?style=flat-square&color=a8446c)](https://crates.io/crates/usb4-rdma)
+[![docs.rs](https://img.shields.io/docsrs/usb4-rdma?style=flat-square&color=3f3f46)](https://docs.rs/usb4-rdma)
+[![CI](https://img.shields.io/github/actions/workflow/status/han-minhee/usb4-rdma/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/han-minhee/usb4-rdma/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-3f3f46?style=flat-square)](https://han-minhee.github.io/usb4-rdma/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
+
+[Docs](https://han-minhee.github.io/usb4-rdma/) · [Quickstart](docs/QUICKSTART.md) · [Rust SDK](crates/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](benchmarks/README.md) · [dubu-stack](https://han-minhee.github.io/dubu-stack/)
+
+</div>
+
+---
 
 Userspace RDMA over direct USB4 or Thunderbolt cables (Linux `USB4STREAM`, macOS Thunderbolt RDMA via `librdma`, and cross-OS `USB4-IP` with automatic best-path selection). One daemon per host owns the endpoints and stripes traffic across cables.
 
 ## Install v0.1.3
 
-Add the SDK from your Rust project.
+Add the Rust SDK to your project:
 
 ```sh
 cargo add usb4-rdma
 ```
 
-Install the CLI and daemon with Rust 1.100 or later and a C toolchain.
+Install the CLI and daemon (Rust 1.100+ and a C toolchain):
 
 ```sh
 cargo install usb4-rdma-ctl --version 0.1.3 --locked
 ```
 
-[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.3) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.3/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.3) · [Linux bundle](docs/RELEASE.md#install-the-linux-bundle)
+[SDK on crates.io](https://crates.io/crates/usb4-rdma/0.1.3) · [SDK API on docs.rs](https://docs.rs/usb4-rdma/0.1.3/usb4_rdma/) · [CLI on crates.io](https://crates.io/crates/usb4-rdma-ctl/0.1.3) · [Linux bundle](docs/RELEASE.md#install-the-linux-bundle) · [Local emulation](docs/QUICKSTART.md#local-emulation)
 
 ![Clients and adapters use local IPC. The daemons communicate over USB4STREAM.](docs/usb4-rdma-topology.svg)
-
-[Project documentation](https://han-minhee.github.io/usb4-rdma/) · [Try the SDK without hardware](docs/QUICKSTART.md#local-emulation)
 
 ## Quickstart
 
 1. [Install the daemon and CLI](docs/QUICKSTART.md#1-install) on both hosts.
-2. Connect the cables. Run `sudo "$(command -v usb4-rdma-ctl)" init --apply` on host A, then run its printed peer command on host B.
+2. Connect the cables. Run `sudo "$(command -v usb4-rdma-ctl)" init --apply` on host A, then run the printed peer command on host B.
 3. Start `usb4-rdmad` on host A and `usb4-rdmad -n 1` on host B. Check `usb4-rdma-ctl monitor --links`.
 
 ## Interfaces
@@ -56,5 +70,20 @@ Results for v0.1.0.
 A separate single-cable test used two streams and a 64 MiB payload. Five-trial medians were **15.12 Gbit/s A to B** and **14.47 Gbit/s B to A**. [Per-direction measurements](benchmarks/results/link-profile.json)
 
 [Benchmark methodology and results](benchmarks/README.md)
+<!-- /performance -->
 
-[Architecture](docs/ARCHITECTURE.md) · [Release](docs/RELEASE.md) · [Development](docs/DEVELOPMENT.md)
+## Part of dubu-stack
+
+`usb4-rdma` is the multi-node USB4 transport layer for [dubu-stack](https://github.com/han-minhee/dubu-stack), a pure-Rust local AI inference engine. See the [dubu-stack docs](https://han-minhee.github.io/dubu-stack/) and the [multi-node USB4 guide](https://han-minhee.github.io/dubu-stack/docs/usb4/) to split models across connected hosts.
+
+## Documentation
+
+| Topic | Guide |
+| --- | --- |
+| Setup & emulation | [Quickstart](docs/QUICKSTART.md) · [Development](docs/DEVELOPMENT.md) |
+| Architecture | [Overview](docs/ARCHITECTURE.md) · [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md) |
+| Performance & releases | [Benchmarks](benchmarks/README.md) · [Release](docs/RELEASE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) |
+
+## License
+
+Licensed under the [MIT License](LICENSE).

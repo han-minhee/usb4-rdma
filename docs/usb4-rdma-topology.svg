@@ -3,29 +3,29 @@
   <desc id="description">On each host, a Rust SDK client or adapter communicates with its local usb4-rdmad daemon over IPC. The daemons exchange data over USB4STREAM on one or more USB4 cables.</desc>
   <style>
     svg {
-      --canvas: #f3f7fa;
+      --canvas: #fafafa;
       --panel: #ffffff;
-      --border: #6d8296;
-      --text: #152e41;
-      --muted: #475d70;
-      --client: #f3f7fa;
-      --daemon: #e3f5f0;
-      --daemon-border: #197f71;
-      --accent: #087365;
-      --bridge: #087365;
+      --border: #a1a1aa;
+      --text: #09090b;
+      --muted: #52525b;
+      --client: #f4f4f5;
+      --daemon: #fdf2f6;
+      --daemon-border: #a8446c;
+      --accent: #a8446c;
+      --bridge: #a8446c;
     }
     @media (prefers-color-scheme: dark) {
       svg {
-        --canvas: #0e1726;
-        --panel: #152436;
-        --border: #68829b;
-        --text: #ebf3fa;
-        --muted: #abc0d3;
-        --client: #1a2c42;
-        --daemon: #123638;
-        --daemon-border: #3ba895;
-        --accent: #67cdb4;
-        --bridge: #67cdb4;
+        --canvas: #0c0c0e;
+        --panel: #18181c;
+        --border: #52525b;
+        --text: #fafafa;
+        --muted: #a1a1aa;
+        --client: #131316;
+        --daemon: #26161e;
+        --daemon-border: #d483a3;
+        --accent: #d483a3;
+        --bridge: #d483a3;
       }
     }
     text { font: 15px system-ui, sans-serif; fill: var(--text); }
@@ -40,9 +40,9 @@
     .cable { fill: none; stroke: var(--bridge); stroke-width: 2.5; stroke-linecap: round; }
   </style>
 
-  <rect x="0.5" y="0.5" width="671" height="231" rx="42" fill="var(--canvas)" stroke="var(--border)"/>
-  <rect x="20.5" y="20.5" width="199" height="191" rx="22" class="panel"/>
-  <rect x="452.5" y="20.5" width="199" height="191" rx="22" class="panel"/>
+  <rect x="0.5" y="0.5" width="671" height="231" rx="28" fill="var(--canvas)" stroke="var(--border)"/>
+  <rect x="20.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
+  <rect x="452.5" y="20.5" width="199" height="191" rx="16" class="panel"/>
 
   <text x="37" y="53" class="heading">host A</text>
   <text x="469" y="53" class="heading">host B</text>
