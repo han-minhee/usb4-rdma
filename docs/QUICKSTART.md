@@ -2,9 +2,7 @@
 
 [Docs](https://han-minhee.github.io/usb4-rdma/) · [Architecture](ARCHITECTURE.md) · [Rust SDK](../crates/README.md) · [dubu-stack USB4 guide](https://han-minhee.github.io/dubu-stack/docs/usb4/)
 
-!!! tip "Choose your path"
-    - **No cables yet?** Skip directly to [local emulation](#local-emulation) to run two daemons and the Rust SDK example on one machine.
-    - **Two hosts with USB4 cables?** Follow steps 1–3 below.
+[Install the tools](#1-install) first. On one machine, continue with [local emulation](#local-emulation). On two Linux hosts with USB4STREAM, follow steps 2 and 3. For macOS or USB4-IP, skip to [step 3](#3-start-and-verify).
 
 ## 1. Install
 
@@ -22,8 +20,6 @@ cd usb4-rdma
 cargo build --locked --release -p usb4-rdma-ctl
 export PATH="$PWD/target/release:$PATH"
 ```
-
-To try the SDK on one host without cables, skip to [local emulation](#local-emulation).
 
 ## 2. Provision USB4STREAM
 
@@ -53,11 +49,24 @@ usb4-rdmad
 usb4-rdmad -n 1
 ```
 
-Both daemons bind `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`, and `--backend auto` (default) picks the fastest available transport (`USB4STREAM` on Linux when ConfigFS endpoints exist, `Thunderbolt RDMA` between enabled Apple Silicon Macs or compatible `0xFA57` providers, or `USB4-IP` across Linux ↔ macOS and non-TB5 links). In zero-config network mode, node `0` accepts both direct TCP connections and UDP discovery beacons on `--listen-port` (default `19400`), negotiates `--streams <1..=8>` parallel TCP lanes (default `2`), and pairs each lane with a dedicated express control socket (`--usb4-ip-express true`, default) on the same worker thread to keep control frames ahead of bulk queues. Pass `--peer <ip>` (or `-e auto://<host>:<port>`, `-e rdma://...`, `-e usb4-ip://...`) when bypassing UDP beacon discovery; if Linux firewall rules block unsolicited inbound TCP on `thunderbolt0`, run the macOS host as node `0` and connect from Linux with `--peer`. Verify readiness:
+In a second terminal on each host, check the link.
 
 ```sh
 usb4-rdma-ctl monitor --links
 ```
+
+The default `--backend auto` chooses USB4STREAM on Linux with ConfigFS endpoints, Thunderbolt RDMA on enabled Apple silicon Macs or compatible `0xFA57` providers, or USB4-IP for mixed platforms and non-TB5 links.
+
+<details markdown="1">
+<summary>Socket paths and network discovery</summary>
+
+The daemon uses `$USB4_RDMA_SOCKET`, `$XDG_RUNTIME_DIR/usb4-rdma/node.sock`, or `/tmp/usb4-rdma-<uid>/node.sock`.
+
+In network mode, node 0 listens for TCP connections and UDP discovery on port `19400` by default. Use `--listen-port` to change it. Use `--streams` to select 1–8 TCP lanes (default 2). Each lane has an express control socket on the same worker thread by default (`--usb4-ip-express true`).
+
+To skip UDP discovery, pass `--peer <ip>`, `-e auto://<host>:<port>`, `-e rdma://...`, or `-e usb4-ip://...`. If Linux blocks inbound TCP on `thunderbolt0`, run node 0 on macOS and connect from Linux with `--peer`.
+
+</details>
 
 ## Local emulation
 
