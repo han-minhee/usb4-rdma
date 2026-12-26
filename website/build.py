@@ -32,9 +32,10 @@ def main():
              ROOT / "CHANGELOG.md", ROOT / "SECURITY.md"]
     pages = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in files}
     home = (SITE / "index.md").read_text(encoding="utf-8")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    performance = extract_performance(readme)
-    pages["index.md"] = home.replace("<!-- measured performance -->", performance)
+    if "<!-- measured performance -->" in home:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        home = home.replace("<!-- measured performance -->", extract_performance(readme))
+    pages["index.md"] = home
     pages["sdk/round-trip.md"] = (
         "# One-sided write and read-back\n\n"
         "Start both [emulated daemons](../docs/QUICKSTART.md#local-emulation) and run "
