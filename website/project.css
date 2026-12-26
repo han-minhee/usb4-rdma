@@ -264,17 +264,21 @@
 .measurement a { color: var(--u4-muted); }
 .measurement strong { color: var(--u4-accent); }
 .machine-art { display: grid; }
+@media (max-width: 760px) {
+  .machine-art .sculpture { margin-block: -12px -24px; }
+}
 .sculpture:focus-visible { outline-offset: 10px; }
 .sculpture .edge {
   fill: none;
   stroke: var(--u4-border-strong);
   vector-effect: non-scaling-stroke;
 }
+.sculpture .links { stroke: var(--u4-accent); stroke-width: 2; opacity: .42; }
 .sculpture .signal {
-  stroke: #fff;
-  stroke-width: 1.2;
-  stroke-dasharray: 5 35;
-  opacity: .65;
+  stroke: var(--u4-accent);
+  stroke-width: 6;
+  stroke-linecap: round;
+  stroke-dasharray: 10 74;
 }
 .sculpture svg { transition: transform .65s cubic-bezier(.2,.9,.23,1.2); }
 .sculpture:is(:hover,:focus-visible) svg { transform: scale(1.035); }
@@ -282,13 +286,13 @@
 @media (prefers-reduced-motion: reduce) {
   .sculpture svg { transform: none !important; }
 }
-.sculpture[aria-pressed=true] .signal { stroke-dasharray: 4 6; opacity: 1; }
+.sculpture[aria-pressed=true] .signal { stroke-dasharray: 10 32; }
 .sculpture[aria-pressed=true] .edge { stroke: var(--u4-accent); stroke-width: 2; }
 @media (prefers-reduced-motion: no-preference) {
   .signal { animation: transmit 2.1s linear infinite; }
   [aria-pressed=true] .signal { animation-duration: 1.2s; }
 }
-@keyframes transmit { to { stroke-dashoffset: -40; } }
+@keyframes transmit { to { stroke-dashoffset: -168; } }
 @media (max-width: 760px) {
   .hero .intro p { margin-inline: auto; }
 }
@@ -365,8 +369,8 @@
   #install { animation-delay: .24s; }
 }
 @keyframes hovercraft {
-  0%, 100% { transform: translateY(1.25px); }
-  50% { transform: translateY(-1.75px); }
+  0%, 100% { transform: translateY(3px); }
+  50% { transform: translateY(-4px); }
 }
 @keyframes arrive {
   from { opacity: 0; transform: translateY(16px); }

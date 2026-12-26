@@ -21,29 +21,30 @@ Connect machines directly with USB4 cables.
 
 <div class="machine-art">
 <button type="button" class="sculpture" aria-pressed="false" aria-label="Activate dual USB4 links">
-<svg viewBox="-14 7 156 146" aria-hidden="true">
+<svg viewBox="0 0 480 420" aria-hidden="true">
   <g class="float">
-    <g class="nodes">
-      <path fill="#f4f4f5" d="M10 74 32 63 54 74 32 85Z"/>
-      <path fill="#d4d4d8" d="M10 74 32 85V125L10 114Z"/>
-      <path fill="#71717a" d="M32 85 54 74V114L32 125Z"/>
-      <path class="edge" d="M10 74 32 63 54 74V114L32 125 10 114Z"/>
+    <path class="links" d="M156 202H324 M156 218H324"/>
+    <path class="signal" d="M156 202H324"/>
+    <path class="signal" d="M324 218H156"/>
+    <g transform="translate(106 210)">
+      <path fill="#3f3f46" d="M-72 8 0 44V68L-72 32Z"/>
+      <path fill="#18181b" d="M0 44 72 8V32L0 68Z"/>
+      <path fill="#bf6087" d="M-72 -8 0 28V44L-72 8Z"/>
+      <path fill="#9b3e64" d="M0 28 72 -8V8L0 44Z"/>
+      <path fill="#d4d4d8" d="M-72 -32 0 4V28L-72 -8Z"/>
+      <path fill="#71717a" d="M0 4 72 -32V-8L0 28Z"/>
+      <path fill="#f4f4f5" d="M-72 -32 0 -68 72 -32 0 4Z"/>
+      <path class="edge" d="M-72 -32 0 -68 72 -32V32L0 68 -72 32Z"/>
     </g>
-    <g class="lanes">
-      <path fill="#dfa3bc" d="M42 84 84 63 88 65 46 86Z"/>
-      <path fill="#9b3e64" d="M46 86 88 65V70L46 91Z"/>
-      <path fill="#bf6087" d="M42 84 46 86V91L42 89Z"/>
-      <path class="signal" d="M44 85 84 65"/>
-      <path fill="#dfa3bc" d="M42 95 84 74 88 76 46 97Z"/>
-      <path fill="#9b3e64" d="M46 97 88 76V81L46 102Z"/>
-      <path fill="#bf6087" d="M42 95 46 97V102L42 100Z"/>
-      <path class="signal" d="M84 76 44 96"/>
-    </g>
-    <g class="nodes">
-      <path fill="#f4f4f5" d="M74 49 96 38 118 49 96 60Z"/>
-      <path fill="#3f3f46" d="M74 49 96 60V100L74 89Z"/>
-      <path fill="#18181b" d="M96 60 118 49V89L96 100Z"/>
-      <path class="edge" d="M74 49 96 38 118 49V89L96 100 74 89Z"/>
+    <g transform="translate(374 210)">
+      <path fill="#3f3f46" d="M-72 8 0 44V68L-72 32Z"/>
+      <path fill="#18181b" d="M0 44 72 8V32L0 68Z"/>
+      <path fill="#bf6087" d="M-72 -8 0 28V44L-72 8Z"/>
+      <path fill="#9b3e64" d="M0 28 72 -8V8L0 44Z"/>
+      <path fill="#d4d4d8" d="M-72 -32 0 4V28L-72 -8Z"/>
+      <path fill="#71717a" d="M0 4 72 -32V-8L0 28Z"/>
+      <path fill="#f4f4f5" d="M-72 -32 0 -68 72 -32 0 4Z"/>
+      <path class="edge" d="M-72 -32 0 -68 72 -32V32L0 68 -72 32Z"/>
     </g>
   </g>
 </svg>
