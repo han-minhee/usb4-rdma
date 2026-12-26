@@ -16,6 +16,15 @@ REPO = "https://github.com/han-minhee/usb4-rdma"
 EXAMPLE = "crates/usb4-rdma/examples/round_trip.rs"
 
 
+def extract_performance(readme: str) -> str:
+    section = readme.split("## Performance\n", 1)[1]
+    for marker in ("<!-- /performance -->", "\n## ", "\n[Architecture]"):
+        if marker in section:
+            section = section.split(marker, 1)[0]
+            break
+    return section.strip()
+
+
 def main():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     files = [*ROOT.glob("docs/*.md"), *ROOT.glob("adapters/*/README.md"),
@@ -24,7 +33,7 @@ def main():
     pages = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in files}
     home = (SITE / "index.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    performance = readme.split("## Performance\n", 1)[1].split("\n[Architecture]", 1)[0].strip()
+    performance = extract_performance(readme)
     pages["index.md"] = home.replace("<!-- measured performance -->", performance)
     pages["sdk/round-trip.md"] = (
         "# One-sided write and read-back\n\n"
@@ -33,8 +42,13 @@ def main():
         "and read, then checks the returned bytes. "
         f"[View round_trip.rs on GitHub]({REPO}/blob/{revision}/{EXAMPLE})\n\n"
         f"```rust\n{(ROOT / EXAMPLE).read_text(encoding='utf-8')}```\n")
-    assets = {"docs/usb4-rdma-topology.svg": ROOT / "docs/usb4-rdma-topology.svg",
-              "assets/project.css": SITE / "project.css"}
+    assets = {
+        "docs/usb4-rdma-topology.svg": ROOT / "docs/usb4-rdma-topology.svg",
+        "docs/usb4-rdma-icon.svg": ROOT / "docs/usb4-rdma-icon.svg",
+        "assets/usb4-rdma-icon.svg": ROOT / "docs/usb4-rdma-icon.svg",
+        "assets/project.css": SITE / "project.css",
+        "assets/project.js": SITE / "project.js",
+    }
     for p in ROOT.glob("benchmarks/results/*.png"):
         assets[p.relative_to(ROOT).as_posix()] = p
 

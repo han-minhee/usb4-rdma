@@ -1,6 +1,9 @@
 # Benchmarks
 
-See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
+[![Part of dubu-stack](https://img.shields.io/badge/part%20of-dubu--stack-a8446c?style=flat-square)](https://github.com/han-minhee/dubu-stack)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-3f3f46?style=flat-square)](https://han-minhee.github.io/usb4-rdma/)
+
+Measured `usb4-rdma` results across host RDMA, GGML RPC, Open MPI, RCCL, and two-host inference. See [benchmark commands](../docs/BENCHMARK.md) to reproduce these runs.
 
 ## Current benchmarks
 

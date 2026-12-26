@@ -1,5 +1,7 @@
 # Quickstart
 
+[Docs](https://han-minhee.github.io/usb4-rdma/) · [Architecture](ARCHITECTURE.md) · [Rust SDK](../crates/README.md) · [dubu-stack USB4 guide](https://han-minhee.github.io/dubu-stack/docs/usb4/)
+
 !!! tip "Choose your path"
     - **No cables yet?** Skip directly to [local emulation](#local-emulation) to run two daemons and the Rust SDK example on one machine.
     - **Two hosts with USB4 cables?** Follow steps 1–3 below.
