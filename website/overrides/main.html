@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block header %}
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Primary">
+    <label class="md-header__button md-icon" for="__drawer" aria-label="Menu">
+      {% include ".icons/material/menu.svg" %}
+    </label>
+    <a class="brand" data-md-component="logo" href="{{ nav.homepage.url | url }}">
+      {% include "partials/logo.html" %}{{ config.site_name }}
+    </a>
+    <a href="{{ 'docs/QUICKSTART/' | url }}">Docs</a>
+    <a href="{{ config.repo_url }}">GitHub ↗</a>
+    {% include "partials/palette.html" %}
+    {% include "partials/javascripts/palette.html" %}
+    <label class="md-header__button md-icon" for="__search" aria-label="Search">
+      {% include ".icons/material/magnify.svg" %}
+    </label>
+    {% include "partials/search.html" %}
+  </nav>
+</header>
+{% endblock %}
+
+{% block footer %}
+<footer class="md-footer">
+  <nav class="md-grid" aria-label="Footer">
+    <a href="{{ config.repo_url }}/blob/main/LICENSE">MIT</a>
+    <a href="{{ config.repo_url }}/blob/main/TRADEMARKS.md">Trademarks</a>
+    <a href="https://han-minhee.github.io/dubu-stack/">dubu-stack ↗</a>
+  </nav>
+</footer>
+{% endblock %}
