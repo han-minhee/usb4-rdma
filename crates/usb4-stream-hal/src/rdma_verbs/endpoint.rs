@@ -150,7 +150,7 @@ fn local_iface_for_ip(target: std::net::IpAddr) -> Option<String> {
 fn rdma_device_matches_iface(dev_name: &str, iface: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
-        return dev_name == format!("rdma_{iface}");
+        dev_name == format!("rdma_{iface}")
     }
     #[cfg(target_os = "linux")]
     {
