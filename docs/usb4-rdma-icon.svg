@@ -1,17 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="usb4-rdma-title">
   <title id="usb4-rdma-title">usb4-rdma</title>
-  <defs>
-    <g id="node">
-      <path fill="#3f3f46" d="M-25 3 0 15V24L-25 12Z"/>
-      <path fill="#18181b" d="M0 15 25 3V12L0 24Z"/>
-      <path fill="#bf6087" d="M-25 -3 0 9V15L-25 3Z"/>
-      <path fill="#9b3e64" d="M0 9 25 -3V3L0 15Z"/>
-      <path fill="#d4d4d8" d="M-25 -12 0 0V9L-25 -3Z"/>
-      <path fill="#71717a" d="M0 0 25 -12V-3L0 9Z"/>
-      <path fill="#f4f4f5" stroke="#a1a1aa" stroke-width=".8" d="M-25 -12 0 -24 25 -12 0 0Z"/>
-    </g>
-  </defs>
-  <path stroke="#bf6087" stroke-width="5" d="M52 59H76M52 69H76"/>
-  <use href="#node" x="28" y="64"/>
-  <use href="#node" x="100" y="64"/>
+  <path fill="none" stroke="#a8446c" stroke-width="10" stroke-linecap="round" d="M46 50H82M46 78H82"/>
+  <rect x="10" y="26" width="40" height="76" rx="10" fill="#18181b" stroke="#52525b" stroke-width="3"/>
+  <rect x="78" y="26" width="40" height="76" rx="10" fill="#18181b" stroke="#52525b" stroke-width="3"/>
+  <rect x="20" y="42" width="20" height="16" rx="4" fill="#d4d4d8"/>
+  <rect x="20" y="68" width="20" height="18" rx="4" fill="#bf6087"/>
+  <rect x="88" y="42" width="20" height="16" rx="4" fill="#d4d4d8"/>
+  <rect x="88" y="68" width="20" height="18" rx="4" fill="#bf6087"/>
 </svg>

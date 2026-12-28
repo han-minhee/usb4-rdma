@@ -21,30 +21,36 @@ Connect machines directly with USB4 cables.
 
 <div class="machine-art">
 <button type="button" class="sculpture" aria-pressed="false" aria-label="Activate dual USB4 links">
-<svg viewBox="0 0 480 420" aria-hidden="true">
+<svg viewBox="0 0 480 260" aria-hidden="true">
   <g class="float">
-    <path class="links" d="M156 202H324 M156 218H324"/>
-    <path class="signal" d="M156 202H324"/>
-    <path class="signal" d="M324 218H156"/>
-    <g transform="translate(106 210)">
-      <path fill="#3f3f46" d="M-72 8 0 44V68L-72 32Z"/>
-      <path fill="#18181b" d="M0 44 72 8V32L0 68Z"/>
-      <path fill="#bf6087" d="M-72 -8 0 28V44L-72 8Z"/>
-      <path fill="#9b3e64" d="M0 28 72 -8V8L0 44Z"/>
-      <path fill="#d4d4d8" d="M-72 -32 0 4V28L-72 -8Z"/>
-      <path fill="#71717a" d="M0 4 72 -32V-8L0 28Z"/>
-      <path fill="#f4f4f5" d="M-72 -32 0 -68 72 -32 0 4Z"/>
-      <path class="edge" d="M-72 -32 0 -68 72 -32V32L0 68 -72 32Z"/>
+    <path class="links" d="M180 114H300 M180 154H300"/>
+    <path class="signal" d="M180 114H300"/>
+    <path class="signal" d="M300 154H180"/>
+    <text class="lane-tag" x="240" y="96" text-anchor="middle">2 × 40G USB4</text>
+    <text class="lane-sub" x="240" y="180" text-anchor="middle">RDMA</text>
+
+    <g>
+      <rect class="host-box" x="20" y="34" width="152" height="192" rx="14"/>
+      <text class="host-title" x="96" y="62" text-anchor="middle">HOST A</text>
+      <rect class="host-slot" x="38" y="78" width="116" height="44" rx="8"/>
+      <text class="host-label" x="96" y="105" text-anchor="middle">App · SDK</text>
+      <path class="host-ipc" d="M96 122V148"/>
+      <rect class="host-daemon" x="38" y="148" width="116" height="52" rx="8"/>
+      <text class="host-mono" x="96" y="179" text-anchor="middle">usb4-rdmad</text>
+      <rect class="host-port" x="172" y="107" width="8" height="14" rx="2"/>
+      <rect class="host-port" x="172" y="147" width="8" height="14" rx="2"/>
     </g>
-    <g transform="translate(374 210)">
-      <path fill="#3f3f46" d="M-72 8 0 44V68L-72 32Z"/>
-      <path fill="#18181b" d="M0 44 72 8V32L0 68Z"/>
-      <path fill="#bf6087" d="M-72 -8 0 28V44L-72 8Z"/>
-      <path fill="#9b3e64" d="M0 28 72 -8V8L0 44Z"/>
-      <path fill="#d4d4d8" d="M-72 -32 0 4V28L-72 -8Z"/>
-      <path fill="#71717a" d="M0 4 72 -32V-8L0 28Z"/>
-      <path fill="#f4f4f5" d="M-72 -32 0 -68 72 -32 0 4Z"/>
-      <path class="edge" d="M-72 -32 0 -68 72 -32V32L0 68 -72 32Z"/>
+
+    <g>
+      <rect class="host-box" x="308" y="34" width="152" height="192" rx="14"/>
+      <text class="host-title" x="384" y="62" text-anchor="middle">HOST B</text>
+      <rect class="host-slot" x="326" y="78" width="116" height="44" rx="8"/>
+      <text class="host-label" x="384" y="105" text-anchor="middle">App · SDK</text>
+      <path class="host-ipc" d="M384 122V148"/>
+      <rect class="host-daemon" x="326" y="148" width="116" height="52" rx="8"/>
+      <text class="host-mono" x="384" y="179" text-anchor="middle">usb4-rdmad</text>
+      <rect class="host-port" x="300" y="107" width="8" height="14" rx="2"/>
+      <rect class="host-port" x="300" y="147" width="8" height="14" rx="2"/>
     </g>
   </g>
 </svg>
@@ -72,5 +78,5 @@ Connect machines directly with USB4 cables.
   </div>
 </section>
 
-[**4.7×** the full-duplex throughput of 10 GbE TCP with dual USB4 · v0.1.0 ↗](benchmarks/README.md#host-rdma-and-10-gbe-tcp)
+[**4.7×** full-duplex vs 10 GbE · **76.5 Gbit/s** · **6.7 µs** ↗](benchmarks/README.md#host-rdma-and-10-gbe-tcp)
 { .measurement }
