@@ -3,6 +3,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingPolicy {
+    #[default]
+    Ecmp,
+    Wcmp,
+    MaxBandwidth,
+}
+
+impl RoutingPolicy {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Ecmp)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -22,6 +37,58 @@ pub struct Link {
     pub controller_b: String,
     #[serde(default = "default_speed")]
     pub speed_mbps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_a_to_b_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_b_to_a_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub express: Option<bool>,
+}
+
+impl Link {
+    #[inline]
+    pub fn speed_a_to_b(&self) -> u32 {
+        self.speed_a_to_b_mbps.unwrap_or(self.speed_mbps)
+    }
+
+    #[inline]
+    pub fn speed_b_to_a(&self) -> u32 {
+        self.speed_b_to_a_mbps.unwrap_or(self.speed_mbps)
+    }
+
+    #[inline]
+    pub fn speed_from(&self, node: NodeId) -> Option<u32> {
+        if node == self.a {
+            Some(self.speed_a_to_b())
+        } else if node == self.b {
+            Some(self.speed_b_to_a())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn speed_to(&self, node: NodeId) -> Option<u32> {
+        if node == self.b {
+            Some(self.speed_a_to_b())
+        } else if node == self.a {
+            Some(self.speed_b_to_a())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn effective_streams(&self) -> usize {
+        self.streams.map_or(1, usize::from)
+    }
+
+    #[inline]
+    pub fn is_asymmetric(&self) -> bool {
+        self.speed_a_to_b() != self.speed_b_to_a()
+    }
 }
 
 fn default_speed() -> u32 {
@@ -38,6 +105,8 @@ pub struct Cluster {
     pub queue_depth: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "RoutingPolicy::is_default")]
+    pub routing: RoutingPolicy,
 }
 
 fn default_queue_depth() -> usize {
@@ -71,8 +140,10 @@ impl Cluster {
         timeout_ms: u64,
         epoch: u64,
     ) -> Result<Self> {
-        if !(2..=64).contains(&nodes) {
-            return Err(Error::Config("chain topology requires 2..=64 nodes".into()));
+        if !(2..=256).contains(&nodes) {
+            return Err(Error::Config(
+                "chain topology requires 2..=256 nodes".into(),
+            ));
         }
         let edges = (0..nodes - 1).map(|i| (i as u32, (i + 1) as u32)).collect();
         Self::build_topology(
@@ -94,8 +165,8 @@ impl Cluster {
         timeout_ms: u64,
         epoch: u64,
     ) -> Result<Self> {
-        if !(3..=64).contains(&nodes) {
-            return Err(Error::Config("ring topology requires 3..=64 nodes".into()));
+        if !(3..=256).contains(&nodes) {
+            return Err(Error::Config("ring topology requires 3..=256 nodes".into()));
         }
         let edges = (0..nodes)
             .map(|i| (i as u32, ((i + 1) % nodes) as u32))
@@ -109,6 +180,180 @@ impl Cluster {
             timeout_ms,
             epoch,
         )
+    }
+
+    pub fn star(
+        nodes: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(3..=256).contains(&nodes) {
+            return Err(Error::Config("star topology requires 3..=256 nodes".into()));
+        }
+        let edges = (1..nodes).map(|i| (0u32, i as u32)).collect();
+        Self::build_topology(
+            nodes,
+            edges,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    pub fn tree(
+        nodes: usize,
+        branching: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(2..=256).contains(&nodes) || branching < 2 {
+            return Err(Error::Config(
+                "tree topology requires 2..=256 nodes and branching >= 2".into(),
+            ));
+        }
+        let edges = (1..nodes)
+            .map(|i| (((i - 1) / branching) as u32, i as u32))
+            .collect();
+        Self::build_topology(
+            nodes,
+            edges,
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grid(
+        rows: usize,
+        cols: usize,
+        wrap_torus: bool,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        let nodes = rows
+            .checked_mul(cols)
+            .ok_or_else(|| Error::Config("grid dimensions overflow".into()))?;
+        if rows < 2 || cols < 2 || nodes > 256 {
+            return Err(Error::Config(
+                "grid/torus topology requires rows >= 2, cols >= 2, and rows * cols <= 256".into(),
+            ));
+        }
+        let mut edge_set = BTreeSet::new();
+        let add = |set: &mut BTreeSet<(NodeId, NodeId)>, a: usize, b: usize| {
+            let (u, v) = (a as u32, b as u32);
+            if u != v {
+                set.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        };
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = r * cols + c;
+                if c + 1 < cols {
+                    add(&mut edge_set, u, u + 1);
+                } else if wrap_torus {
+                    add(&mut edge_set, u, r * cols);
+                }
+                if r + 1 < rows {
+                    add(&mut edge_set, u, u + cols);
+                } else if wrap_torus {
+                    add(&mut edge_set, u, c);
+                }
+            }
+        }
+        Self::build_topology(
+            nodes,
+            edge_set.into_iter().collect(),
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    pub fn skip_chain(
+        nodes: usize,
+        skip_stride: usize,
+        links_per_hop: usize,
+        speed_mbps: u32,
+        queue_depth: usize,
+        timeout_ms: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !(4..=256).contains(&nodes) || skip_stride < 2 || skip_stride >= nodes {
+            return Err(Error::Config(
+                "skip-chain topology requires 4..=256 nodes and 2 <= skip_stride < nodes".into(),
+            ));
+        }
+        let mut edge_set = BTreeSet::new();
+        for i in 0..nodes - 1 {
+            edge_set.insert((i as u32, (i + 1) as u32));
+        }
+        for i in 0..nodes - skip_stride {
+            edge_set.insert((i as u32, (i + skip_stride) as u32));
+        }
+        Self::build_topology(
+            nodes,
+            edge_set.into_iter().collect(),
+            links_per_hop,
+            speed_mbps,
+            queue_depth,
+            timeout_ms,
+            epoch,
+        )
+    }
+
+    /// Expand links with `streams > 1` into deterministic parallel lane entries identically on all nodes.
+    pub fn expand_lanes(&self) -> Result<Self> {
+        if self.links.iter().all(|l| l.effective_streams() == 1) {
+            return Ok(self.clone());
+        }
+        let mut expanded = Vec::new();
+        for l in &self.links {
+            let k = l.effective_streams();
+            if !(1..=8).contains(&k) {
+                return Err(Error::Config(format!(
+                    "link {} streams={k} out of range (1..=8)",
+                    l.id
+                )));
+            }
+            if k == 1 {
+                let mut single = l.clone();
+                single.streams = None;
+                expanded.push(single);
+            } else {
+                for lane in 0..k {
+                    let mut sub = l.clone();
+                    sub.id = format!("{}#{lane}", l.id);
+                    sub.streams = None;
+                    expanded.push(sub);
+                }
+            }
+        }
+        let out = Self {
+            epoch: self.epoch,
+            nodes: self.nodes.clone(),
+            links: expanded,
+            queue_depth: self.queue_depth,
+            timeout_ms: self.timeout_ms,
+            routing: self.routing,
+        };
+        out.validate()?;
+        Ok(out)
     }
 
     pub fn mesh(
@@ -182,6 +427,10 @@ impl Cluster {
                     controller_a: format!("ctrl{slot_a}"),
                     controller_b: format!("ctrl{slot_b}"),
                     speed_mbps,
+                    speed_a_to_b_mbps: None,
+                    speed_b_to_a_mbps: None,
+                    streams: None,
+                    express: None,
                 });
             }
         }
@@ -191,6 +440,7 @@ impl Cluster {
             links,
             queue_depth,
             timeout_ms,
+            routing: RoutingPolicy::Ecmp,
         };
         cluster.validate()?;
         Ok(cluster)
@@ -198,8 +448,8 @@ impl Cluster {
 
     pub fn validate(&self) -> Result<()> {
         if self.nodes.len() < 2
-            || self.nodes.len() > 64
-            || self.links.len() > 1024
+            || self.nodes.len() > 256
+            || self.links.len() > 4096
             || self.epoch == 0
             || self.epoch > i64::MAX as u64
             || !(2..=256).contains(&self.queue_depth)
@@ -207,7 +457,7 @@ impl Cluster {
             || self.timeout_ms > i64::MAX as u64
         {
             return Err(Error::Config(
-                "nodes=2..64, links<=1024, 0<epoch<=i64::MAX, queue=2..256, 4<=timeout<=i64::MAX required"
+                "nodes=2..256, links<=4096, 0<epoch<=i64::MAX, queue=2..256, 4<=timeout<=i64::MAX required"
                     .into(),
             ));
         }
@@ -222,6 +472,9 @@ impl Cluster {
                 || l.a == l.b
                 || !links.insert(&l.id)
                 || l.speed_mbps == 0
+                || l.speed_a_to_b() == 0
+                || l.speed_b_to_a() == 0
+                || l.streams.is_some_and(|s| !(1..=8).contains(&s))
             {
                 return Err(Error::Config("invalid/duplicate link".into()));
             }
@@ -318,5 +571,63 @@ controller_b = "c1"
 
         assert!(Cluster::ring(2, 1, 40000, 16, 5000, 1).is_err());
         assert!(Cluster::chain(3, 0, 40000, 16, 5000, 1).is_err());
+
+        let big_chain = Cluster::chain(256, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(big_chain.nodes.len(), 256);
+        assert_eq!(big_chain.links.len(), 255);
+        assert!(Cluster::chain(257, 1, 40000, 16, 5000, 1).is_err());
+
+        let star = Cluster::star(20, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(star.links.len(), 19);
+        let tree = Cluster::tree(15, 2, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(tree.links.len(), 14);
+        let grid = Cluster::grid(3, 4, false, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(grid.nodes.len(), 12);
+        assert_eq!(grid.links.len(), 17);
+        let torus = Cluster::grid(4, 4, true, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(torus.nodes.len(), 16);
+        assert_eq!(torus.links.len(), 32);
+        let skip = Cluster::skip_chain(8, 3, 1, 40000, 16, 5000, 1).unwrap();
+        assert_eq!(skip.links.len(), 7 + 5);
+
+        let mut lane_cfg = Cluster::chain(2, 1, 40000, 16, 5000, 1).unwrap();
+        let base_digest = lane_cfg.digest();
+        // Omitting optional fields must preserve the exact digest of legacy TOMLs.
+        let legacy_toml = r#"
+epoch = 1
+queue_depth = 16
+timeout_ms = 5000
+[[nodes]]
+id = 0
+name = "node0"
+[[nodes]]
+id = 1
+name = "node1"
+[[links]]
+id = "hop0-1-l0"
+a = 0
+b = 1
+endpoint_a = "/sys/kernel/config/thunderbolt/stream/0-1.0/u4rd0"
+endpoint_b = "/sys/kernel/config/thunderbolt/stream/0-1.0/u4rd0"
+controller_a = "ctrl0"
+controller_b = "ctrl0"
+speed_mbps = 40000
+"#;
+        assert_eq!(Cluster::parse(legacy_toml).unwrap().digest(), base_digest);
+
+        lane_cfg.links[0].streams = Some(3);
+        let expanded = lane_cfg.expand_lanes().unwrap();
+        assert_eq!(expanded.links.len(), 3);
+        assert_eq!(expanded.links[0].id, "hop0-1-l0#0");
+        assert_eq!(expanded.links[2].id, "hop0-1-l0#2");
+        assert!(expanded.links.iter().all(|l| l.streams.is_none()));
+
+        lane_cfg.links[0].speed_a_to_b_mbps = Some(120_000);
+        lane_cfg.links[0].speed_b_to_a_mbps = Some(40_000);
+        assert!(lane_cfg.links[0].is_asymmetric());
+        assert_eq!(lane_cfg.links[0].speed_from(0), Some(120_000));
+        assert_eq!(lane_cfg.links[0].speed_to(0), Some(40_000));
+        lane_cfg.links[0].speed_a_to_b_mbps = Some(0);
+        assert!(lane_cfg.validate().is_err());
     }
 }

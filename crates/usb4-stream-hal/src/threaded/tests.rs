@@ -11,6 +11,7 @@ fn test_caps(peer: u32) -> LinkCapabilities {
     LinkCapabilities {
         peer,
         speed_mbps: 40_000,
+        rx_speed_mbps: 0,
         controller_group: 0,
         transport_kind: TransportKind::Emulated,
         kernel_copies: false,

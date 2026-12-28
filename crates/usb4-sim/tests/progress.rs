@@ -141,6 +141,7 @@ impl Pair {
             links: Vec::new(),
             queue_depth: 16,
             timeout_ms: 20_000,
+            routing: usb4_rdma_core::RoutingPolicy::Ecmp,
         };
         let mut transports: [Vec<Box<dyn StreamTransport>>; 2] = [Vec::new(), Vec::new()];
         let mut rails = Vec::new();
@@ -166,6 +167,10 @@ impl Pair {
                 controller_a: format!("controller-{n}"),
                 controller_b: format!("controller-{n}"),
                 speed_mbps: 40_000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             });
         }
         let stopped = Arc::new(AtomicBool::new(false));

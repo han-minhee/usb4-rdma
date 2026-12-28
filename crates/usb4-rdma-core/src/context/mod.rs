@@ -41,6 +41,19 @@ pub struct FabricStats {
     pub link_count: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinkStats {
+    pub peer: crate::NodeId,
+    pub transport_kind: usb4_stream_hal::TransportKind,
+    pub tx_speed_mbps: u32,
+    pub rx_speed_mbps: u32,
+    pub controller_group: u64,
+    pub tx_payload_bytes: u64,
+    pub rx_payload_bytes: u64,
+    pub ready: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum OpKind {
     Send {

@@ -323,6 +323,41 @@ impl StreamTransport for RdmaVerbsLink {
         self.tx_free_mask != u64::MAX
     }
 
+    fn drain_tx_completions(&mut self) -> u64 {
+        if self.closed || self.tx_free_mask == u64::MAX {
+            return 0;
+        }
+        let mut total = 0u64;
+        let mut wcs = [IbvWc::default(); 32];
+        loop {
+            let Ok(n) = Self::poll_cq_batch(self.handles.send_cq, &mut wcs) else {
+                self.closed = true;
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            for wc in &wcs[..n] {
+                if wc.status != IBV_WC_SUCCESS {
+                    self.closed = true;
+                    return total;
+                }
+                let slot = wc.wr_id as usize;
+                if slot >= TX_SLOTS {
+                    self.closed = true;
+                    return total;
+                }
+                let (_, wire_len) = self.tx_in_flight[slot];
+                self.tx_free_mask |= 1u64 << slot;
+                total += wire_len as u64;
+            }
+            if n < wcs.len() {
+                break;
+            }
+        }
+        total
+    }
+
     fn poll_fast(
         &mut self,
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,

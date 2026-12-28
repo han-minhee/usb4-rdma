@@ -5,7 +5,7 @@ use std::{
 };
 use usb4_proto::{Error, Result};
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Service {
     pub name: String,
     pub protocol: String,
@@ -13,6 +13,11 @@ pub struct Service {
     pub protocol_version: Option<u32>,
     pub supported: bool,
     pub negotiated_speed: Option<String>,
+    pub rx_gbps: Option<f64>,
+    pub tx_gbps: Option<f64>,
+    pub rx_lanes: Option<u32>,
+    pub tx_lanes: Option<u32>,
+    pub router_depth: Option<u32>,
     pub peer_uuid: Option<String>,
     pub controller: Option<String>,
 }
@@ -53,11 +58,75 @@ pub struct PhysicalLink {
     /// Decimal GB/s before encoding, framing, and transport overhead.
     pub rx_raw_ceiling_gbytes_sec: Option<f64>,
     pub tx_raw_ceiling_gbytes_sec: Option<f64>,
+    pub router_depth: Option<u32>,
+    pub asymmetric: bool,
 }
 
 fn speed(value: &str) -> Option<f64> {
     let value = value.trim().strip_suffix(" Gb/s")?.parse::<f64>().ok()?;
     (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn read_lanes(dir: &Path, name: &str) -> Option<u32> {
+    fs::read_to_string(dir.join(name))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|n| (1..=3).contains(n))
+}
+
+fn read_directional_gbps(dir: &Path) -> (Option<f64>, Option<f64>, Option<u32>, Option<u32>) {
+    let rx_per_lane = fs::read_to_string(dir.join("rx_speed"))
+        .ok()
+        .as_deref()
+        .and_then(speed);
+    let tx_per_lane = fs::read_to_string(dir.join("tx_speed"))
+        .ok()
+        .as_deref()
+        .and_then(speed);
+    let rx_lanes = read_lanes(dir, "rx_lanes");
+    let tx_lanes = read_lanes(dir, "tx_lanes");
+    let rx_gbps = rx_per_lane.zip(rx_lanes).map(|(s, n)| s * n as f64);
+    let tx_gbps = tx_per_lane.zip(tx_lanes).map(|(s, n)| s * n as f64);
+    (rx_gbps, tx_gbps, rx_lanes, tx_lanes)
+}
+
+/// Parse Linux Thunderbolt sysfs device names (`<domain>-<hex_route>[.<svc>]`) into router hop depth.
+pub fn router_depth_from_device_name(name: &str) -> Option<u32> {
+    let base = name.split('.').next()?;
+    let (domain, route) = base.split_once('-')?;
+    if domain.is_empty()
+        || !domain.bytes().all(|b| b.is_ascii_digit())
+        || route.is_empty()
+        || !route.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    if route == "0" {
+        return Some(0);
+    }
+    Some((route.len() as u32).div_ceil(2))
+}
+
+/// Probe directional `(tx_mbps, rx_mbps)` speeds for a ConfigFS USB4STREAM endpoint from sysfs.
+pub fn endpoint_negotiated_speeds_mbps(endpoint: &Path, sysfs: &Path) -> Option<(u32, u32)> {
+    let service_name = endpoint.parent()?.file_name()?;
+    let canonical = sysfs.join(service_name).canonicalize().ok()?;
+    let parent = canonical.parent()?;
+    let (rx_gbps, tx_gbps, _, _) = read_directional_gbps(parent);
+    let to_mbps =
+        |gbps: f64| -> u32 { (gbps * 1000.0).round().clamp(1000.0, u32::MAX as f64) as u32 };
+    match (tx_gbps, rx_gbps) {
+        (Some(tx), Some(rx)) => Some((to_mbps(tx), to_mbps(rx))),
+        (Some(tx), None) => {
+            let v = to_mbps(tx);
+            Some((v, v))
+        }
+        (None, Some(rx)) => {
+            let v = to_mbps(rx);
+            Some((v, v))
+        }
+        (None, None) => None,
+    }
 }
 
 pub fn physical_links(sysfs: &Path) -> Result<Vec<PhysicalLink>> {
@@ -71,19 +140,19 @@ pub fn physical_links(sysfs: &Path) -> Result<Vec<PhysicalLink>> {
             continue;
         }
         let read = |name: &str| fs::read_to_string(p.join(name)).ok();
-        let lanes = |name| {
-            read(name)
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|n| (1..=3).contains(n))
-        };
         let rx_gbps_per_lane = read("rx_speed").as_deref().and_then(speed);
         let tx_gbps_per_lane = read("tx_speed").as_deref().and_then(speed);
-        let rx_lanes = lanes("rx_lanes");
-        let tx_lanes = lanes("tx_lanes");
+        let rx_lanes = read_lanes(&p, "rx_lanes");
+        let tx_lanes = read_lanes(&p, "tx_lanes");
         let rx_gbps = rx_gbps_per_lane.zip(rx_lanes).map(|(s, n)| s * n as f64);
         let tx_gbps = tx_gbps_per_lane.zip(tx_lanes).map(|(s, n)| s * n as f64);
+        let name: String = p.file_name().unwrap().to_string_lossy().into();
+        let router_depth = router_depth_from_device_name(&name);
+        let asymmetric = rx_gbps
+            .zip(tx_gbps)
+            .is_some_and(|(rx, tx)| (rx - tx).abs() > 0.01);
         links.push(PhysicalLink {
-            name: p.file_name().unwrap().to_string_lossy().into(),
+            name,
             rx_gbps_per_lane,
             tx_gbps_per_lane,
             rx_lanes,
@@ -92,6 +161,8 @@ pub fn physical_links(sysfs: &Path) -> Result<Vec<PhysicalLink>> {
             tx_gbps,
             rx_raw_ceiling_gbytes_sec: rx_gbps.map(|v| v / 8.0),
             tx_raw_ceiling_gbytes_sec: tx_gbps.map(|v| v / 8.0),
+            router_depth,
+            asymmetric,
         });
     }
     links.sort_by(|a, b| a.name.cmp(&b.name));
@@ -127,6 +198,14 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
                 })
                 .and_then(Path::parent)
                 .map(|p| p.display().to_string());
+            let (rx_gbps, tx_gbps, rx_lanes, tx_lanes) = parent
+                .as_deref()
+                .map(read_directional_gbps)
+                .unwrap_or((None, None, None, None));
+            let router_depth = parent
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| router_depth_from_device_name(&n.to_string_lossy()));
             out.push(Service {
                 name: p.file_name().unwrap().to_string_lossy().into(),
                 protocol: "stream".into(),
@@ -138,6 +217,11 @@ pub fn discover(sysfs: &Path) -> Result<Vec<Service>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p.join("rx_speed")).ok())
                     .map(|s| s.trim().into()),
+                rx_gbps,
+                tx_gbps,
+                rx_lanes,
+                tx_lanes,
+                router_depth,
                 peer_uuid: uuid,
                 controller,
             });
@@ -505,5 +589,123 @@ mod tests {
         let mut high_hop = base;
         high_hop.out_hopid = 2048;
         assert!(high_hop.validate().is_err());
+    }
+
+    #[test]
+    fn parses_router_depth_and_directional_speeds() {
+        assert_eq!(router_depth_from_device_name("0-0"), Some(0));
+        assert_eq!(router_depth_from_device_name("0-1"), Some(1));
+        assert_eq!(router_depth_from_device_name("0-1.0"), Some(1));
+        assert_eq!(router_depth_from_device_name("0-101"), Some(2));
+        assert_eq!(router_depth_from_device_name("0-301.0"), Some(2));
+        assert_eq!(router_depth_from_device_name("0-10301"), Some(3));
+        assert_eq!(router_depth_from_device_name("bad"), None);
+
+        let root = std::env::temp_dir().join(format!(
+            "u4rd-sysfs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sysfs = root.join("sysfs");
+        let cfg = root.join("configfs");
+        let cases = [
+            (
+                "0-1",
+                "10.0 Gb/s",
+                "10.0 Gb/s",
+                "1",
+                "1",
+                10.0,
+                10.0,
+                1,
+                false,
+            ),
+            (
+                "0-2",
+                "20.0 Gb/s",
+                "20.0 Gb/s",
+                "1",
+                "1",
+                20.0,
+                20.0,
+                1,
+                false,
+            ),
+            (
+                "0-3",
+                "20.0 Gb/s",
+                "20.0 Gb/s",
+                "2",
+                "2",
+                40.0,
+                40.0,
+                1,
+                false,
+            ),
+            (
+                "0-101",
+                "40.0 Gb/s",
+                "40.0 Gb/s",
+                "2",
+                "2",
+                80.0,
+                80.0,
+                2,
+                false,
+            ),
+            (
+                "0-301",
+                "40.0 Gb/s",
+                "40.0 Gb/s",
+                "3",
+                "1",
+                120.0,
+                40.0,
+                2,
+                true,
+            ),
+        ];
+        for (name, tx_s, rx_s, tx_l, rx_l, _, _, _, _) in cases {
+            let dev = sysfs.join(name);
+            let svc = dev.join(format!("{name}.0"));
+            fs::create_dir_all(&svc).unwrap();
+            fs::write(dev.join("tx_speed"), tx_s).unwrap();
+            fs::write(dev.join("rx_speed"), rx_s).unwrap();
+            fs::write(dev.join("tx_lanes"), tx_l).unwrap();
+            fs::write(dev.join("rx_lanes"), rx_l).unwrap();
+            fs::write(dev.join("unique_id"), format!("uuid-{name}")).unwrap();
+            fs::write(svc.join("key"), "stream").unwrap();
+            fs::write(svc.join("prtcid"), "1").unwrap();
+            fs::write(svc.join("prtcvers"), "1").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&svc, sysfs.join(format!("{name}.0"))).unwrap();
+            fs::create_dir_all(cfg.join(format!("{name}.0/u4rd"))).unwrap();
+        }
+        let plinks = physical_links(&sysfs).unwrap();
+        assert_eq!(plinks.len(), 5);
+        for (name, _, _, _, _, exp_tx, exp_rx, exp_depth, exp_asym) in cases {
+            let l = plinks.iter().find(|x| x.name == name).unwrap();
+            assert_eq!(l.tx_gbps, Some(exp_tx));
+            assert_eq!(l.rx_gbps, Some(exp_rx));
+            assert_eq!(l.router_depth, Some(exp_depth));
+            assert_eq!(l.asymmetric, exp_asym);
+            let ep = cfg.join(format!("{name}.0/u4rd"));
+            assert_eq!(
+                endpoint_negotiated_speeds_mbps(&ep, &sysfs),
+                Some(((exp_tx * 1000.0) as u32, (exp_rx * 1000.0) as u32))
+            );
+        }
+        let svcs = discover(&sysfs).unwrap();
+        assert_eq!(svcs.len(), 5);
+        let asym = svcs.iter().find(|s| s.name == "0-301.0").unwrap();
+        assert_eq!(asym.tx_gbps, Some(120.0));
+        assert_eq!(asym.rx_gbps, Some(40.0));
+        assert_eq!(asym.tx_lanes, Some(3));
+        assert_eq!(asym.rx_lanes, Some(1));
+        assert_eq!(asym.router_depth, Some(2));
+        let _ = fs::remove_dir_all(&root);
     }
 }

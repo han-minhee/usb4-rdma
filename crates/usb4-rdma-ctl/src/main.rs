@@ -49,8 +49,11 @@ enum Command {
     /// Preview, apply, or tear down USB4STREAM ConfigFS endpoint provisioning.
     Init {
         /// Thunderbolt stream service ID from `doctor` (auto-selected when only one exists).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         service: Option<String>,
+        /// Provision, reset, or tear down every supported USB4STREAM service discovered in sysfs.
+        #[arg(long, conflicts_with = "service")]
+        all: bool,
         /// ConfigFS endpoint name (max 8 bytes).
         #[arg(long, default_value = "u4rd")]
         name: String,
@@ -148,24 +151,82 @@ enum TopologyKind {
     Chain,
     Ring,
     Mesh,
+    Star,
+    Tree,
+    Grid,
+    Torus,
+    SkipChain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TopologyTransportArg {
+    Usb4stream,
+    Auto,
+    Rdma,
+    Usb4Ip,
+    Emulated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TopologyRoutingArg {
+    Ecmp,
+    Wcmp,
+    MaxBandwidth,
+}
+
+impl TopologyRoutingArg {
+    const fn policy(self) -> usb4_rdma_core::RoutingPolicy {
+        match self {
+            Self::Ecmp => usb4_rdma_core::RoutingPolicy::Ecmp,
+            Self::Wcmp => usb4_rdma_core::RoutingPolicy::Wcmp,
+            Self::MaxBandwidth => usb4_rdma_core::RoutingPolicy::MaxBandwidth,
+        }
+    }
 }
 
 #[derive(Subcommand)]
 enum TopologyCommand {
     /// Generate a cluster topology TOML configuration.
     Generate {
-        /// Topology family (chain, ring, or mesh).
+        /// Topology family (chain, ring, mesh, star, tree, grid, torus, or skip-chain).
         #[arg(value_enum)]
         kind: TopologyKind,
-        /// Number of nodes (2..=64; >= 3 for ring).
+        /// Number of nodes (2..=256; >= 3 for ring/star; 2..=64 for mesh; >= 4 for skip-chain).
         #[arg(long, default_value_t = 3)]
         nodes: usize,
+        /// Branching factor for `tree` topologies (>= 2).
+        #[arg(long, default_value_t = 2)]
+        branching: usize,
+        /// Row count for `grid` and `torus` topologies (>= 2).
+        #[arg(long, default_value_t = 2)]
+        rows: usize,
+        /// Column count for `grid` and `torus` topologies (>= 2).
+        #[arg(long, default_value_t = 2)]
+        cols: usize,
+        /// Skip edge stride for `skip-chain` topologies (2 <= stride < nodes).
+        #[arg(long, default_value_t = 2)]
+        skip_stride: usize,
         /// Parallel links per hop.
         #[arg(long, default_value_t = 1)]
         links_per_hop: usize,
         /// Per-link speed in Mbit/s.
         #[arg(long, default_value_t = 40000)]
         speed_mbps: u32,
+        /// Optional comma-separated link speeds in Mbit/s (cycles across links).
+        #[arg(long, value_name = "CSV")]
+        hop_speeds: Option<String>,
+        /// Optional directional asymmetric link speeds as `A_TO_B:B_TO_A` in Mbit/s (e.g. `120000:40000`).
+        #[arg(long, value_name = "A_TO_B:B_TO_A")]
+        asymmetric_speed: Option<String>,
+        /// Fabric routing policy (`ecmp`, `wcmp`, or `max-bandwidth`).
+        #[arg(long, value_enum, default_value_t = TopologyRoutingArg::Ecmp)]
+        routing: TopologyRoutingArg,
+        /// Optional sub-lane TCP stream count per link (`1..=8`).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        streams: Option<u8>,
+        /// Endpoint URI scheme to populate in generated links.
+        #[arg(long, value_enum, default_value_t = TopologyTransportArg::Usb4stream)]
+        transport: TopologyTransportArg,
         /// Per-VC link queue depth (2..=256).
         #[arg(long, default_value_t = 64)]
         queue_depth: usize,
@@ -199,6 +260,7 @@ fn main() -> anyhow::Result<()> {
         } => cmd_doctor(&sysfs, &configfs, require_40g, as_json || json),
         Command::Init {
             service,
+            all,
             name,
             in_hopid,
             out_hopid,
@@ -214,10 +276,11 @@ fn main() -> anyhow::Result<()> {
         } => {
             let as_json = as_json || json;
             if teardown {
-                cmd_teardown(service, name, &configfs, &sysfs, apply, as_json)
+                cmd_teardown(service, all, name, &configfs, &sysfs, apply, as_json)
             } else {
                 cmd_init(InitOpts {
                     service,
+                    all,
                     name,
                     in_hopid,
                     out_hopid,
@@ -280,6 +343,11 @@ fn cmd_doctor(
     let usb4_v2_80g = report.links.iter().any(|link| {
         link.rx_gbps.is_some_and(|v| v >= 75.0) && link.tx_gbps.is_some_and(|v| v >= 75.0)
     });
+    let usb4_v2_asymmetric_120g = report.links.iter().any(|link| {
+        link.asymmetric
+            && (link.rx_gbps.is_some_and(|v| v >= 110.0)
+                || link.tx_gbps.is_some_and(|v| v >= 110.0))
+    });
     let usb4_ip_interfaces = usb4_stream_hal::usb4_ip::discover_interfaces();
     let thunderbolt_rdma = usb4_stream_hal::rdma_verbs::discover_rdma_devices();
     let has_active_rdma = thunderbolt_rdma.devices.iter().any(|d| d.port_active);
@@ -308,6 +376,7 @@ fn cmd_doctor(
     value["thunderbolt_rdma"] = serde_json::to_value(&thunderbolt_rdma)?;
     value["two_lane_40g"] = two_lane_40g.into();
     value["usb4_v2_80g"] = usb4_v2_80g.into();
+    value["usb4_v2_asymmetric_120g"] = usb4_v2_asymmetric_120g.into();
     if cfg!(target_os = "linux") {
         let host_tuning =
             power::inspect_host_tuning(sysfs, configfs, &report.links, &report.services);
@@ -337,7 +406,7 @@ fn cmd_doctor(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!(
-            "OS: {} | Recommended backend: {recommended_backend} | 40G+: {two_lane_40g} | 80G+: {usb4_v2_80g}",
+            "OS: {} | Recommended backend: {recommended_backend} | 40G+: {two_lane_40g} | 80G+: {usb4_v2_80g} | 120G asym: {usb4_v2_asymmetric_120g}",
             std::env::consts::OS
         );
         println!(
@@ -348,6 +417,14 @@ fn cmd_doctor(
             thunderbolt_rdma.devices.len(),
             usb4_ip_interfaces.len()
         );
+        for link in &report.links {
+            if link.asymmetric || link.router_depth.is_some_and(|d| d > 1) {
+                println!(
+                    "  link {}: rx={:?} Gbps tx={:?} Gbps depth={:?} asymmetric={}",
+                    link.name, link.rx_gbps, link.tx_gbps, link.router_depth, link.asymmetric
+                );
+            }
+        }
         println!("Memlock sufficient for io_uring: {sufficient}");
         for hint in &usb4_ip_tuning {
             println!("USB4-IP tuning: {hint}");
@@ -362,6 +439,7 @@ fn cmd_doctor(
 
 struct InitOpts<'a> {
     service: Option<String>,
+    all: bool,
     name: String,
     in_hopid: i32,
     out_hopid: i32,
@@ -412,9 +490,44 @@ fn resolve_init_service(
     }
 }
 
+fn resolve_init_targets(
+    service: Option<String>,
+    all: bool,
+    base_name: &str,
+    services: &[configfs::Service],
+    sysfs: &Path,
+) -> anyhow::Result<Vec<(String, String, Option<configfs::Service>)>> {
+    if all {
+        let supported: Vec<&configfs::Service> = services.iter().filter(|s| s.supported).collect();
+        anyhow::ensure!(
+            !supported.is_empty(),
+            "no supported USB4STREAM services found under {}; run `usb4-rdma-ctl doctor`",
+            sysfs.display()
+        );
+        let multi = supported.len() > 1;
+        let out = supported
+            .into_iter()
+            .enumerate()
+            .map(|(i, svc)| {
+                let ep_name = if multi {
+                    format!("{base_name}{i}")
+                } else {
+                    base_name.to_string()
+                };
+                (svc.name.clone(), ep_name, Some(svc.clone()))
+            })
+            .collect();
+        return Ok(out);
+    }
+    let chosen = resolve_init_service(service, services, sysfs)?;
+    let meta = services.iter().find(|s| s.name == chosen).cloned();
+    Ok(vec![(chosen, base_name.to_string(), meta)])
+}
+
 fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
     let InitOpts {
         service,
+        all,
         name,
         in_hopid,
         out_hopid,
@@ -427,126 +540,164 @@ fn cmd_init(opts: InitOpts<'_>) -> anyhow::Result<()> {
         sysfs,
         as_json,
     } = opts;
-    let service = if let Some(service) = service {
-        service
+    let services = if service.is_none() || all {
+        configfs::discover(sysfs)?
     } else {
-        let services = configfs::discover(sysfs)?;
-        resolve_init_service(None, &services, sysfs)?
+        Vec::new()
     };
-    let p = configfs::Provision {
-        service,
-        name,
-        in_hopid,
-        out_hopid,
-        ring_size,
-        throttling_ns,
-    };
-    p.validate()?;
-    let mut report = serde_json::to_value(&p)?;
-    if busy_poll {
-        report["busy_poll"] = true.into();
-    }
-    if reset {
-        report["reset"] = true.into();
+    let targets = resolve_init_targets(service, all, &name, &services, sysfs)?;
+    let mut reports = Vec::with_capacity(targets.len());
+    for (svc_name, ep_name, meta) in targets {
+        let p = configfs::Provision {
+            service: svc_name,
+            name: ep_name,
+            in_hopid,
+            out_hopid,
+            ring_size,
+            throttling_ns,
+        };
+        p.validate()?;
+        let mut report = serde_json::to_value(&p)?;
+        if busy_poll {
+            report["busy_poll"] = true.into();
+        }
+        if reset {
+            report["reset"] = true.into();
+        }
+        if let Some(m) = &meta {
+            report["peer_uuid"] = serde_json::to_value(&m.peer_uuid)?;
+            report["tx_gbps"] = serde_json::to_value(m.tx_gbps)?;
+            report["rx_gbps"] = serde_json::to_value(m.rx_gbps)?;
+            report["router_depth"] = serde_json::to_value(m.router_depth)?;
+        }
+        if !as_json {
+            let meta_note = meta
+                .as_ref()
+                .map(|m| {
+                    format!(
+                        " peer_uuid={} tx_gbps={:?} rx_gbps={:?} depth={:?}",
+                        m.peer_uuid.as_deref().unwrap_or("-"),
+                        m.tx_gbps,
+                        m.rx_gbps,
+                        m.router_depth
+                    )
+                })
+                .unwrap_or_default();
+            println!(
+                "endpoint {}/{} (in_hopid={}, out_hopid={}, ring={}, throttling_ns={}, busy_poll={}, reset={}){meta_note}",
+                p.service,
+                p.name,
+                p.in_hopid,
+                p.out_hopid,
+                p.ring_size,
+                p.throttling_ns,
+                busy_poll,
+                reset
+            );
+        }
+        if apply {
+            let device = if reset {
+                p.reset_and_apply_with_busy_poll(configfs, busy_poll)?
+            } else {
+                p.apply_with_busy_poll(configfs, busy_poll)?
+            };
+            let ep_dir = configfs.join(&p.service).join(&p.name);
+            let in_hop = std::fs::read_to_string(ep_dir.join("in_hopid"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            let out_hop = std::fs::read_to_string(ep_dir.join("out_hopid"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            report["device"] = device.display().to_string().into();
+            if !as_json {
+                match (in_hop.as_deref(), out_hop.as_deref()) {
+                    (Some(in_id), Some(out_id)) => {
+                        println!(
+                            "device={} in_hopid={in_id} out_hopid={out_id}",
+                            device.display()
+                        );
+                        if p.in_hopid == -1 || p.out_hopid == -1 {
+                            let mut peer_cmd = format!(
+                                "peer: sudo usb4-rdma-ctl init --in-hopid {out_id} --out-hopid {in_id} --apply"
+                            );
+                            if p.name != "u4rd" {
+                                peer_cmd.push_str(&format!(" --name {}", p.name));
+                            }
+                            if busy_poll {
+                                peer_cmd.push_str(" --busy-poll");
+                            }
+                            println!("{peer_cmd}");
+                        }
+                    }
+                    _ => println!("device={}", device.display()),
+                }
+            }
+        } else if !as_json {
+            println!("preview only; pass --apply to provision host USB4STREAM endpoints");
+        }
+        reports.push(report);
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "endpoint {}/{} (in_hopid={}, out_hopid={}, ring={}, throttling_ns={}, busy_poll={}, reset={})",
-            p.service,
-            p.name,
-            p.in_hopid,
-            p.out_hopid,
-            p.ring_size,
-            p.throttling_ns,
-            busy_poll,
-            reset
-        );
-    }
-    if apply {
-        let device = if reset {
-            p.reset_and_apply_with_busy_poll(configfs, busy_poll)?
+        if all {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
         } else {
-            p.apply_with_busy_poll(configfs, busy_poll)?
-        };
-        let ep_dir = configfs.join(&p.service).join(&p.name);
-        let in_hop = std::fs::read_to_string(ep_dir.join("in_hopid"))
-            .ok()
-            .map(|s| s.trim().to_string());
-        let out_hop = std::fs::read_to_string(ep_dir.join("out_hopid"))
-            .ok()
-            .map(|s| s.trim().to_string());
-        if !as_json {
-            match (in_hop.as_deref(), out_hop.as_deref()) {
-                (Some(in_id), Some(out_id)) => {
-                    println!(
-                        "device={} in_hopid={in_id} out_hopid={out_id}",
-                        device.display()
-                    );
-                    if p.in_hopid == -1 || p.out_hopid == -1 {
-                        let mut peer_cmd = format!(
-                            "peer: sudo usb4-rdma-ctl init --in-hopid {out_id} --out-hopid {in_id} --apply"
-                        );
-                        if p.name != "u4rd" {
-                            peer_cmd.push_str(&format!(" --name {}", p.name));
-                        }
-                        if busy_poll {
-                            peer_cmd.push_str(" --busy-poll");
-                        }
-                        println!("{peer_cmd}");
-                    }
-                }
-                _ => println!("device={}", device.display()),
-            }
+            println!("{}", serde_json::to_string_pretty(&reports[0])?);
         }
-    } else if !as_json {
-        println!("preview only; pass --apply to provision host USB4STREAM endpoints");
     }
     Ok(())
 }
 
 fn cmd_teardown(
     service: Option<String>,
+    all: bool,
     name: String,
     configfs: &Path,
     sysfs: &Path,
     apply: bool,
     as_json: bool,
 ) -> anyhow::Result<()> {
-    let service = if let Some(service) = service {
-        service
+    let services = if service.is_none() || all {
+        configfs::discover(sysfs)?
     } else {
-        let services = configfs::discover(sysfs)?;
-        resolve_init_service(None, &services, sysfs)?
+        Vec::new()
     };
-    let p = configfs::Provision {
-        service,
-        name,
-        in_hopid: -1,
-        out_hopid: -1,
-        ring_size: 256,
-        throttling_ns: 0,
-    };
-    let removed = if apply { p.teardown(configfs)? } else { false };
+    let targets = resolve_init_targets(service, all, &name, &services, sysfs)?;
+    let mut reports = Vec::with_capacity(targets.len());
+    for (svc_name, ep_name, _) in targets {
+        let p = configfs::Provision {
+            service: svc_name,
+            name: ep_name,
+            in_hopid: -1,
+            out_hopid: -1,
+            ring_size: 256,
+            throttling_ns: 0,
+        };
+        let removed = if apply { p.teardown(configfs)? } else { false };
+        let report = serde_json::json!({
+            "service": p.service,
+            "name": p.name,
+            "teardown": true,
+            "applied": apply,
+            "removed": removed,
+        });
+        if !as_json {
+            if apply {
+                println!("teardown {}/{}: removed={removed}", p.service, p.name);
+            } else {
+                println!(
+                    "preview only; pass --apply to tear down {}/{}",
+                    p.service, p.name
+                );
+            }
+        }
+        reports.push(report);
+    }
     if as_json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "service": p.service,
-                "name": p.name,
-                "teardown": true,
-                "applied": apply,
-                "removed": removed,
-            })
-        );
-    } else if apply {
-        println!("teardown {}/{}: removed={removed}", p.service, p.name);
-    } else {
-        println!(
-            "preview only; pass --apply to tear down {}/{}",
-            p.service, p.name
-        );
+        if all {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&reports[0])?);
+        }
     }
     Ok(())
 }
@@ -621,18 +772,12 @@ fn cmd_couple(opts: CoupleOpts<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_monitor(socket: Option<PathBuf>, links: bool, as_json: bool) -> anyhow::Result<()> {
-    let socket = resolve_socket(socket);
-    let mut c = usb4_rdma_core::ipc::Client::connect(&socket)?;
+fn query_stats_slot(c: &mut usb4_rdma_core::ipc::Client, flags: u32) -> anyhow::Result<usize> {
     let slot = c
         .post(
             usb4_rdma_core::ipc::Descriptor {
                 op: usb4_rdma_core::ipc::OP_STATS,
-                flags: if links {
-                    usb4_rdma_core::ipc::STATS_LINKS
-                } else {
-                    0
-                },
+                flags,
                 ..Default::default()
             },
             &[],
@@ -650,27 +795,74 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool, as_json: bool) -> anyhow::R
         c.alive()?;
         std::thread::sleep(Duration::from_millis(1));
     }
+    Ok(slot)
+}
+
+fn cmd_monitor(socket: Option<PathBuf>, links: bool, as_json: bool) -> anyhow::Result<()> {
+    let socket = resolve_socket(socket);
+    let mut c = usb4_rdma_core::ipc::Client::connect(&socket)?;
+    let mut slot = query_stats_slot(
+        &mut c,
+        if links {
+            usb4_rdma_core::ipc::STATS_LINKS_V2
+        } else {
+            0
+        },
+    )?;
+    let mut is_v2 = links;
+    if links && c.state(slot)? == usb4_rdma_core::ipc::COMPLETE && c.response(slot)?.length == 0 {
+        let _ = c.finish(slot)?;
+        slot = query_stats_slot(&mut c, usb4_rdma_core::ipc::STATS_LINKS)?;
+        is_v2 = false;
+    }
     let mut link_stats = Vec::new();
     if links && c.state(slot)? == usb4_rdma_core::ipc::COMPLETE {
         let len = c.response(slot)?.length as usize;
-        anyhow::ensure!(
-            len > 0
-                && len <= usb4_rdma_core::ipc::WINDOW
-                && len.is_multiple_of(usb4_rdma_core::ipc::LINK_STATS_BYTES),
-            "daemon did not return per-link counters"
-        );
-        let mut bytes = vec![0; len];
-        c.read_completed_stats(slot, &mut bytes)?;
-        for link in bytes
-            .as_chunks::<{ usb4_rdma_core::ipc::LINK_STATS_BYTES }>()
-            .0
-        {
-            let tx = u64::from_le_bytes(link[..8].try_into()?);
-            let rx = u64::from_le_bytes(link[8..].try_into()?);
-            link_stats.push(serde_json::json!({
-                "submitted_payload_bytes": tx,
-                "received_payload_bytes": rx,
-            }));
+        if is_v2 {
+            anyhow::ensure!(
+                len > 0
+                    && len <= usb4_rdma_core::ipc::WINDOW
+                    && len.is_multiple_of(usb4_rdma_core::ipc::LINK_STATS_V2_BYTES),
+                "daemon did not return valid V2 per-link telemetry"
+            );
+            let mut bytes = vec![0; len];
+            c.read_completed_stats(slot, &mut bytes)?;
+            for rec in bytes
+                .as_chunks::<{ usb4_rdma_core::ipc::LINK_STATS_V2_BYTES }>()
+                .0
+            {
+                let st = usb4_rdma_core::ipc::decode_link_stats_v2(rec);
+                link_stats.push(serde_json::json!({
+                    "peer": st.peer,
+                    "transport": st.transport_kind.label(),
+                    "tx_speed_mbps": st.tx_speed_mbps,
+                    "rx_speed_mbps": st.rx_speed_mbps,
+                    "controller_group": st.controller_group,
+                    "ready": st.ready,
+                    "submitted_payload_bytes": st.tx_payload_bytes,
+                    "received_payload_bytes": st.rx_payload_bytes,
+                }));
+            }
+        } else {
+            anyhow::ensure!(
+                len > 0
+                    && len <= usb4_rdma_core::ipc::WINDOW
+                    && len.is_multiple_of(usb4_rdma_core::ipc::LINK_STATS_BYTES),
+                "daemon did not return per-link counters"
+            );
+            let mut bytes = vec![0; len];
+            c.read_completed_stats(slot, &mut bytes)?;
+            for link in bytes
+                .as_chunks::<{ usb4_rdma_core::ipc::LINK_STATS_BYTES }>()
+                .0
+            {
+                let tx = u64::from_le_bytes(link[..8].try_into()?);
+                let rx = u64::from_le_bytes(link[8..].try_into()?);
+                link_stats.push(serde_json::json!({
+                    "submitted_payload_bytes": tx,
+                    "received_payload_bytes": rx,
+                }));
+            }
         }
     }
     let d = c.finish(slot)?;
@@ -721,10 +913,23 @@ fn cmd_monitor(socket: Option<PathBuf>, links: bool, as_json: bool) -> anyhow::R
         );
         if links {
             for (i, ls) in link_stats.iter().enumerate() {
-                println!(
-                    "  link[{i}] tx_bytes={} rx_bytes={}",
-                    ls["submitted_payload_bytes"], ls["received_payload_bytes"]
-                );
+                if ls.get("peer").is_some() {
+                    println!(
+                        "  link[{i}] peer={} transport={} tx_mbps={} rx_mbps={} ready={} tx_bytes={} rx_bytes={}",
+                        ls["peer"],
+                        ls["transport"].as_str().unwrap_or(""),
+                        ls["tx_speed_mbps"],
+                        ls["rx_speed_mbps"],
+                        ls["ready"],
+                        ls["submitted_payload_bytes"],
+                        ls["received_payload_bytes"]
+                    );
+                } else {
+                    println!(
+                        "  link[{i}] tx_bytes={} rx_bytes={}",
+                        ls["submitted_payload_bytes"], ls["received_payload_bytes"]
+                    );
+                }
             }
         }
     }
@@ -744,6 +949,7 @@ fn inspect_topology_value(
     routes.verify_acyclic()?;
     let mut node_ids: Vec<u32> = cluster.nodes.iter().map(|n| n.id).collect();
     node_ids.sort_unstable();
+    let asymmetric_links = cluster.links.iter().filter(|l| l.is_asymmetric()).count();
     let mut route_entries = Vec::new();
     for &src in &node_ids {
         for &dst in &node_ids {
@@ -751,13 +957,20 @@ fn inspect_topology_value(
                 continue;
             }
             let list = routes.routes(src, dst)?;
+            let aggregate_bw: u64 = list.iter().map(|r| r.bottleneck_mbps).sum();
             let paths: Vec<serde_json::Value> = list
                 .iter()
                 .map(|r| {
+                    let weight = if aggregate_bw > 0 {
+                        (r.bottleneck_mbps as f64) / (aggregate_bw as f64)
+                    } else {
+                        0.0
+                    };
                     serde_json::json!({
                         "nodes": r.nodes,
                         "vc": r.vc,
                         "bottleneck_mbps": r.bottleneck_mbps,
+                        "weight": weight,
                     })
                 })
                 .collect();
@@ -767,6 +980,7 @@ fn inspect_topology_value(
                 "destination": dst,
                 "hops": hops,
                 "path_count": paths.len(),
+                "aggregate_bottleneck_mbps": aggregate_bw,
                 "paths": paths,
             }));
         }
@@ -779,8 +993,10 @@ fn inspect_topology_value(
     Ok(serde_json::json!({
         "epoch": routes.epoch,
         "digest": digest,
+        "routing": cluster.routing,
         "node_count": cluster.nodes.len(),
         "link_count": cluster.links.len(),
+        "asymmetric_links": asymmetric_links,
         "max_hops": routes.max_hops(),
         "transit_vcs": routes.transit_vc_count(),
         "acyclic": true,
@@ -788,18 +1004,46 @@ fn inspect_topology_value(
     }))
 }
 
+fn parse_asymmetric_speed(spec: &str) -> anyhow::Result<(u32, u32)> {
+    let (a, b) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("expected A_TO_B:B_TO_A in --asymmetric-speed '{spec}'"))?;
+    let a_mbps = a
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid forward speed '{a}' in --asymmetric-speed"))?;
+    let b_mbps = b
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid reverse speed '{b}' in --asymmetric-speed"))?;
+    Ok((a_mbps, b_mbps))
+}
+
 fn cmd_topology(command: TopologyCommand, as_json: bool) -> anyhow::Result<()> {
     match command {
         TopologyCommand::Generate {
             kind,
             nodes,
+            branching,
+            rows,
+            cols,
+            skip_stride,
             links_per_hop,
             speed_mbps,
+            hop_speeds,
+            asymmetric_speed,
+            routing,
+            streams,
+            transport,
             queue_depth,
             timeout_ms,
             epoch,
         } => {
-            let cluster = match kind {
+            let mut cluster = match kind {
                 TopologyKind::Chain => usb4_rdma_core::config::Cluster::chain(
                     nodes,
                     links_per_hop,
@@ -824,22 +1068,134 @@ fn cmd_topology(command: TopologyCommand, as_json: bool) -> anyhow::Result<()> {
                     timeout_ms,
                     epoch,
                 )?,
+                TopologyKind::Star => usb4_rdma_core::config::Cluster::star(
+                    nodes,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::Tree => usb4_rdma_core::config::Cluster::tree(
+                    nodes,
+                    branching,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::Grid => usb4_rdma_core::config::Cluster::grid(
+                    rows,
+                    cols,
+                    false,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::Torus => usb4_rdma_core::config::Cluster::grid(
+                    rows,
+                    cols,
+                    true,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
+                TopologyKind::SkipChain => usb4_rdma_core::config::Cluster::skip_chain(
+                    nodes,
+                    skip_stride,
+                    links_per_hop,
+                    speed_mbps,
+                    queue_depth,
+                    timeout_ms,
+                    epoch,
+                )?,
             };
+            cluster.routing = routing.policy();
+            let speeds_list: Option<Vec<u32>> = hop_speeds
+                .as_deref()
+                .map(|csv| {
+                    csv.split(',')
+                        .map(|tok| {
+                            tok.trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("invalid speed '{tok}' in --hop-speeds")
+                                })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                        .and_then(|v| {
+                            anyhow::ensure!(!v.is_empty(), "--hop-speeds cannot be empty");
+                            Ok(v)
+                        })
+                })
+                .transpose()?;
+            let asym = asymmetric_speed
+                .as_deref()
+                .map(parse_asymmetric_speed)
+                .transpose()?;
+            for (idx, l) in cluster.links.iter_mut().enumerate() {
+                if let Some(list) = speeds_list.as_ref() {
+                    l.speed_mbps = list[idx % list.len()];
+                }
+                if let Some((a_to_b, b_to_a)) = asym {
+                    l.speed_mbps = a_to_b.min(b_to_a);
+                    if a_to_b != b_to_a {
+                        l.speed_a_to_b_mbps = Some(a_to_b);
+                        l.speed_b_to_a_mbps = Some(b_to_a);
+                    }
+                }
+                if let Some(k) = streams {
+                    l.streams = Some(k);
+                }
+                match transport {
+                    TopologyTransportArg::Usb4stream => {}
+                    TopologyTransportArg::Auto => {
+                        let ep = format!("auto://127.0.0.1:{}", 19400 + idx);
+                        l.endpoint_a = ep.clone();
+                        l.endpoint_b = ep;
+                    }
+                    TopologyTransportArg::Rdma => {
+                        let ep = format!("rdma://127.0.0.1:{}", 19400 + idx);
+                        l.endpoint_a = ep.clone();
+                        l.endpoint_b = ep;
+                    }
+                    TopologyTransportArg::Usb4Ip => {
+                        let ep = format!("usb4-ip://127.0.0.1:{}", 19400 + idx);
+                        l.endpoint_a = ep.clone();
+                        l.endpoint_b = ep;
+                    }
+                    TopologyTransportArg::Emulated => {
+                        let ep = format!("emu://{}", l.id);
+                        l.endpoint_a = ep.clone();
+                        l.endpoint_b = ep;
+                    }
+                }
+            }
+            cluster.validate()?;
             print!("{}", cluster.to_toml()?);
         }
         TopologyCommand::Inspect { config, json } => {
             let as_json = as_json || json;
-            let cluster = usb4_rdma_core::config::Cluster::load(&config)?;
+            let cluster = usb4_rdma_core::config::Cluster::load(&config)?.expand_lanes()?;
             let routes = usb4_rdma_core::Routes::new(&cluster)?;
             let value = inspect_topology_value(&cluster, &routes)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!(
-                    "epoch={} nodes={} links={} max_hops={} transit_vcs={} acyclic=true digest={}",
+                    "epoch={} routing={:?} nodes={} links={} asymmetric_links={} max_hops={} transit_vcs={} acyclic=true digest={}",
                     routes.epoch,
+                    cluster.routing,
                     cluster.nodes.len(),
                     cluster.links.len(),
+                    value["asymmetric_links"],
                     routes.max_hops(),
                     routes.transit_vc_count(),
                     value["digest"].as_str().unwrap_or("")
@@ -932,6 +1288,11 @@ mod tests {
             protocol_version: Some(1),
             supported,
             negotiated_speed: None,
+            rx_gbps: None,
+            tx_gbps: None,
+            rx_lanes: None,
+            tx_lanes: None,
+            router_depth: None,
             peer_uuid: None,
             controller: None,
         };
@@ -945,6 +1306,115 @@ mod tests {
         assert!(
             resolve_init_service(None, &[svc("0-1.0", true), svc("1-1.0", true)], sysfs).is_err()
         );
+        let multi = resolve_init_targets(
+            None,
+            true,
+            "u4rd",
+            &[svc("0-1.0", true), svc("0-2.0", false), svc("1-1.0", true)],
+            sysfs,
+        )
+        .unwrap();
+        let pairs: Vec<(&str, &str)> = multi
+            .iter()
+            .map(|(s, n, _)| (s.as_str(), n.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("0-1.0", "u4rd0"), ("1-1.0", "u4rd1")]);
+        let single =
+            resolve_init_targets(None, true, "u4rd", &[svc("0-1.0", true)], sysfs).unwrap();
+        assert_eq!(single[0].0, "0-1.0");
+        assert_eq!(single[0].1, "u4rd");
+    }
+
+    #[test]
+    fn topology_new_families_and_flags_parse_and_inspect() {
+        for args in [
+            vec![
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "star",
+                "--nodes",
+                "5",
+            ],
+            vec![
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "tree",
+                "--nodes",
+                "7",
+                "--branching",
+                "2",
+            ],
+            vec![
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "grid",
+                "--rows",
+                "2",
+                "--cols",
+                "3",
+            ],
+            vec![
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "torus",
+                "--rows",
+                "2",
+                "--cols",
+                "3",
+            ],
+            vec![
+                "usb4-rdma-ctl",
+                "topology",
+                "generate",
+                "skip-chain",
+                "--nodes",
+                "6",
+                "--skip-stride",
+                "2",
+                "--hop-speeds",
+                "80000,40000",
+                "--asymmetric-speed",
+                "120000:40000",
+                "--routing",
+                "wcmp",
+                "--streams",
+                "2",
+                "--transport",
+                "usb4-ip",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Topology(TopologyCommand::Generate { .. })
+            ));
+        }
+        let (a, b) = parse_asymmetric_speed("120000:40000").unwrap();
+        assert_eq!((a, b), (120_000, 40_000));
+        assert!(parse_asymmetric_speed("0:40000").is_err());
+
+        let mut c = usb4_rdma_core::config::Cluster::ring(4, 1, 80_000, 16, 4000, 9).unwrap();
+        c.routing = usb4_rdma_core::RoutingPolicy::Wcmp;
+        c.links[2].speed_mbps = 40_000;
+        c.links[3].speed_mbps = 40_000;
+        c.links[0].speed_a_to_b_mbps = Some(120_000);
+        c.links[0].speed_b_to_a_mbps = Some(40_000);
+        let routes = usb4_rdma_core::Routes::new(&c).unwrap();
+        let report = inspect_topology_value(&c, &routes).unwrap();
+        assert_eq!(report["routing"], "wcmp");
+        assert_eq!(report["asymmetric_links"], 1);
+        let pair_02 = report["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source"] == 0 && r["destination"] == 2)
+            .unwrap();
+        assert!(pair_02["aggregate_bottleneck_mbps"].as_u64().unwrap() > 0);
+        assert!(pair_02["paths"][0]["weight"].as_f64().unwrap() > 0.0);
     }
 
     #[test]

@@ -101,6 +101,10 @@ pub struct Usb4IpInterface {
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
     pub speed_mbps: u32,
+    #[serde(default)]
+    pub tx_speed_mbps: u32,
+    #[serde(default)]
+    pub rx_speed_mbps: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
     pub up: bool,
@@ -308,11 +312,65 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                 let oper_up = std::fs::read_to_string(path.join("operstate"))
                     .ok()
                     .is_some_and(|s| s.trim() == "up");
-                let speed_mbps = std::fs::read_to_string(path.join("speed"))
+                let sysfs_speeds = {
+                    let read_dir =
+                        |dir: &std::path::Path| -> Option<(u32, u32)> {
+                            let parse_speed = |n: &str| -> Option<f64> {
+                                std::fs::read_to_string(dir.join(n))
+                                    .ok()?
+                                    .trim()
+                                    .strip_suffix(" Gb/s")?
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                            };
+                            let parse_lanes = |n: &str| -> Option<u32> {
+                                std::fs::read_to_string(dir.join(n))
+                                    .ok()?
+                                    .trim()
+                                    .parse::<u32>()
+                                    .ok()
+                                    .filter(|v| (1..=3).contains(v))
+                            };
+                            let tx = parse_speed("tx_speed").zip(parse_lanes("tx_lanes")).map(
+                                |(s, l)| {
+                                    (s * l as f64 * 1000.0)
+                                        .round()
+                                        .clamp(1000.0, u32::MAX as f64)
+                                        as u32
+                                },
+                            );
+                            let rx = parse_speed("rx_speed").zip(parse_lanes("rx_lanes")).map(
+                                |(s, l)| {
+                                    (s * l as f64 * 1000.0)
+                                        .round()
+                                        .clamp(1000.0, u32::MAX as f64)
+                                        as u32
+                                },
+                            );
+                            match (tx, rx) {
+                                (Some(t), Some(r)) => Some((t, r)),
+                                (Some(t), None) => Some((t, t)),
+                                (None, Some(r)) => Some((r, r)),
+                                (None, None) => None,
+                            }
+                        };
+                    path.join("device")
+                        .canonicalize()
+                        .ok()
+                        .and_then(|dev| dev.ancestors().find_map(read_dir))
+                };
+                let net_speed_mbps = std::fs::read_to_string(path.join("speed"))
                     .ok()
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .filter(|&v| v > 0)
-                    .map_or(40_000, |v| v as u32);
+                    .map(|v| v as u32);
+                let (tx_speed_mbps, rx_speed_mbps) = match (net_speed_mbps, sysfs_speeds) {
+                    (Some(s), _) => (s, s),
+                    (None, Some((tx, rx))) => (tx, rx),
+                    (None, None) => (40_000, 40_000),
+                };
+                let speed_mbps = tx_speed_mbps.min(rx_speed_mbps);
                 let mtu = std::fs::read_to_string(path.join("mtu"))
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok());
@@ -327,6 +385,8 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                         .map(|i| i.ipv6.iter().map(ToString::to_string).collect())
                         .unwrap_or_default(),
                     speed_mbps,
+                    tx_speed_mbps,
+                    rx_speed_mbps,
                     mtu,
                     up: oper_up || info.is_some_and(|i| i.up),
                     is_bridge: false,
@@ -381,6 +441,8 @@ pub fn discover_interfaces() -> Vec<Usb4IpInterface> {
                     .map(|i| i.ipv6.iter().map(ToString::to_string).collect())
                     .unwrap_or_default(),
                 speed_mbps,
+                tx_speed_mbps: speed_mbps,
+                rx_speed_mbps: speed_mbps,
                 mtu: mtus.get(&dev).copied(),
                 up: active_ifaces.contains(&dev) || has_ip,
                 is_bridge,
@@ -504,7 +566,82 @@ pub fn resolve_socket_addrs(spec: &str, default_port: u16) -> Result<Vec<SocketA
     Ok(addrs)
 }
 
-fn bind_reuse_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Bind a live TCP socket descriptor to a specific network interface name (`SO_BINDTODEVICE`
+/// on Linux, `IP_BOUND_IF`/`IPV6_BOUND_IF` on macOS).
+pub fn bind_socket_to_iface(fd: RawFd, iface: &str, is_ipv6: bool) -> io::Result<()> {
+    if iface.is_empty()
+        || iface.len() > 15
+        || !iface.is_ascii()
+        || iface.bytes().any(|b| b == 0 || b == b'/' || b == b'\\')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid network interface name",
+        ));
+    }
+    let cif = CString::new(iface)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface contains NUL"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = is_ipv6;
+        // SAFETY: `fd` is a live socket descriptor and `cif` is a NUL-terminated ASCII interface name.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                cif.as_ptr().cast(),
+                cif.as_bytes_with_nul().len() as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `cif` is a NUL-terminated C string.
+        let idx = unsafe { libc::if_nametoindex(cif.as_ptr()) };
+        if idx == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown network interface '{iface}'"),
+            ));
+        }
+        const IP_BOUND_IF: libc::c_int = 25;
+        const IPV6_BOUND_IF: libc::c_int = 125;
+        let (level, opt) = if is_ipv6 {
+            (libc::IPPROTO_IPV6, IPV6_BOUND_IF)
+        } else {
+            (libc::IPPROTO_IP, IP_BOUND_IF)
+        };
+        // SAFETY: `fd` is a live socket descriptor and `idx` is an initialized interface index.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                (&idx as *const libc::c_uint).cast(),
+                std::mem::size_of_val(&idx) as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (fd, is_ipv6, cif);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface binding unsupported on this OS",
+        ))
+    }
+}
+
+fn bind_reuse_listener_on_iface(addr: SocketAddr, iface: Option<&str>) -> io::Result<TcpListener> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -519,6 +656,9 @@ fn bind_reuse_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     // SAFETY: `fd` is live; set `FD_CLOEXEC`.
     let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    if let Some(ifname) = iface {
+        bind_socket_to_iface(fd.as_raw_fd(), ifname, addr.is_ipv6())?;
+    }
     let one: libc::c_int = 1;
     // SAFETY: `fd` is live and `one` is an initialized `c_int`.
     let _ = unsafe {
@@ -586,35 +726,40 @@ fn bind_raw_socket(fd: RawFd, addr: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-fn connect_with_optional_bind(
+fn connect_with_optional_bind_on_iface(
     remote: SocketAddr,
     local_addr: Option<SocketAddr>,
+    iface: Option<&str>,
     step_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    if let Some(mut laddr) = local_addr {
-        let same_family =
-            (laddr.is_ipv4() && remote.is_ipv4()) || (laddr.is_ipv6() && remote.is_ipv6());
-        if same_family {
-            laddr.set_port(0);
-            let domain = if remote.is_ipv4() {
-                libc::AF_INET
-            } else {
-                libc::AF_INET6
-            };
-            // SAFETY: valid domain/SOCK_STREAM arguments; FD is wrapped immediately.
-            let raw = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `raw` is a newly created owned socket FD.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            // SAFETY: `fd` is live; set `FD_CLOEXEC`.
-            let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-            bind_raw_socket(fd.as_raw_fd(), laddr)?;
-            let stream = TcpStream::from(fd);
-            connect_raw_with_timeout(&stream, remote, step_timeout)?;
-            return Ok(stream);
+    let bind_ip = local_addr.filter(|laddr| {
+        (laddr.is_ipv4() && remote.is_ipv4()) || (laddr.is_ipv6() && remote.is_ipv6())
+    });
+    if bind_ip.is_some() || iface.is_some() {
+        let domain = if remote.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        // SAFETY: valid domain/SOCK_STREAM arguments; FD is wrapped immediately.
+        let raw = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw` is a newly created owned socket FD.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `fd` is live; set `FD_CLOEXEC`.
+        let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        if let Some(ifname) = iface {
+            bind_socket_to_iface(fd.as_raw_fd(), ifname, remote.is_ipv6())?;
+        }
+        if let Some(mut laddr) = bind_ip {
+            laddr.set_port(0);
+            bind_raw_socket(fd.as_raw_fd(), laddr)?;
+        }
+        let stream = TcpStream::from(fd);
+        connect_raw_with_timeout(&stream, remote, step_timeout)?;
+        return Ok(stream);
     }
     TcpStream::connect_timeout(&remote, step_timeout)
 }
@@ -817,9 +962,17 @@ pub fn configure_tcp_express_socket(stream: &TcpStream) -> Result<()> {
 
 /// Bind a reusable non-blocking TCP listener for `local_bind` (default `0.0.0.0:19400`).
 pub fn bind_listener_for_peer(local_bind: Option<&str>) -> Result<TcpListener> {
+    bind_listener_for_peer_on_iface(local_bind, None)
+}
+
+/// Bind a reusable non-blocking TCP listener, optionally pinned to `iface`.
+pub fn bind_listener_for_peer_on_iface(
+    local_bind: Option<&str>,
+    iface: Option<&str>,
+) -> Result<TcpListener> {
     let bind_spec = local_bind.unwrap_or("0.0.0.0:19400");
     let addrs = resolve_socket_addrs(bind_spec, DEFAULT_TCP_PORT)?;
-    let listener = bind_reuse_listener(addrs[0])?;
+    let listener = bind_reuse_listener_on_iface(addrs[0], iface)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -927,6 +1080,16 @@ pub fn connect_tcp_with_addr(
     peer_addr: &str,
     timeout: Duration,
 ) -> Result<(TcpStream, SocketAddr, Option<SocketAddr>)> {
+    connect_tcp_with_addr_on_iface(local_bind, peer_addr, None, timeout)
+}
+
+/// Connect one tuned non-blocking TCP stream, optionally pinned to `iface`.
+pub fn connect_tcp_with_addr_on_iface(
+    local_bind: Option<&str>,
+    peer_addr: &str,
+    iface: Option<&str>,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr, Option<SocketAddr>)> {
     let deadline = Instant::now() + timeout;
     let peers = resolve_socket_addrs(peer_addr, DEFAULT_TCP_PORT)?;
     let local_addr = local_bind
@@ -939,9 +1102,10 @@ pub fn connect_tcp_with_addr(
             if rem.is_zero() {
                 return Err(Error::Timeout);
             }
-            match connect_with_optional_bind(
+            match connect_with_optional_bind_on_iface(
                 remote,
                 local_addr,
+                iface,
                 rem.min(Duration::from_millis(250)),
             ) {
                 Ok(stream) => {
@@ -1096,6 +1260,27 @@ pub fn connect_tcp_lanes(
     want_express: bool,
     timeout: Duration,
 ) -> Result<TcpLaneSet> {
+    connect_tcp_lanes_on_iface(
+        remote,
+        local_addr,
+        None,
+        epoch,
+        total_lanes,
+        want_express,
+        timeout,
+    )
+}
+
+/// Like [`connect_tcp_lanes`], optionally binding every sub-lane socket to `iface`.
+pub fn connect_tcp_lanes_on_iface(
+    remote: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    iface: Option<&str>,
+    epoch: u64,
+    total_lanes: usize,
+    want_express: bool,
+    timeout: Duration,
+) -> Result<TcpLaneSet> {
     let deadline = Instant::now() + timeout;
     let mut extra_bulk = Vec::with_capacity(total_lanes.saturating_sub(1));
     let mut express = Vec::with_capacity(total_lanes);
@@ -1104,7 +1289,7 @@ pub fn connect_tcp_lanes(
         if rem.is_zero() {
             return Err(Error::Timeout);
         }
-        let mut stream = connect_with_optional_bind(remote, local_addr, rem)?;
+        let mut stream = connect_with_optional_bind_on_iface(remote, local_addr, iface, rem)?;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(rem))?;
         let hdr = encode_lane_header(epoch, lane_idx as u8, total_lanes as u8);
@@ -1123,7 +1308,7 @@ pub fn connect_tcp_lanes(
         if rem.is_zero() {
             return Err(Error::Timeout);
         }
-        let mut stream = connect_with_optional_bind(remote, local_addr, rem)?;
+        let mut stream = connect_with_optional_bind_on_iface(remote, local_addr, iface, rem)?;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(rem))?;
         let hdr = encode_lane_header(epoch, LANE_FLAG_EXPRESS | lane_idx as u8, total_lanes as u8);
@@ -1161,13 +1346,24 @@ pub fn connect_tcp_peer(
     is_listener: bool,
     timeout: Duration,
 ) -> Result<TcpStream> {
+    connect_tcp_peer_on_iface(local_bind, peer_addr, None, is_listener, timeout)
+}
+
+/// Like [`connect_tcp_peer`], optionally binding the socket to `iface`.
+pub fn connect_tcp_peer_on_iface(
+    local_bind: Option<&str>,
+    peer_addr: Option<&str>,
+    iface: Option<&str>,
+    is_listener: bool,
+    timeout: Duration,
+) -> Result<TcpStream> {
     if is_listener {
-        let listener = bind_listener_for_peer(local_bind)?;
+        let listener = bind_listener_for_peer_on_iface(local_bind, iface)?;
         accept_one(&listener, timeout)
     } else {
         let peer = peer_addr
             .ok_or_else(|| Error::Config("USB4-IP connector requires a peer address".into()))?;
-        let (stream, _, _) = connect_tcp_with_addr(local_bind, peer, timeout)?;
+        let (stream, _, _) = connect_tcp_with_addr_on_iface(local_bind, peer, iface, timeout)?;
         Ok(stream)
     }
 }
@@ -1203,6 +1399,22 @@ pub fn inspect_usb4_ip_tuning(ifaces: &[Usb4IpInterface]) -> Vec<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let link_local_ifaces: Vec<&str> = ifaces
+            .iter()
+            .filter(|i| {
+                i.up && i
+                    .ipv4
+                    .iter()
+                    .any(|ip| ip.parse::<Ipv4Addr>().is_ok_and(|a| a.is_link_local()))
+            })
+            .map(|i| i.name.as_str())
+            .collect();
+        if link_local_ifaces.len() >= 2 {
+            warnings.push(format!(
+                "Multiple active USB4-IP interfaces ({}) carry 169.254.x.y link-local IPv4 addresses; pass ?iface=<dev> or scoped IPv6 [fe80::...%<dev>] to avoid ambiguous routing",
+                link_local_ifaces.join(", ")
+            ));
+        }
         for (name, path) in [
             ("net.core.rmem_max", "/proc/sys/net/core/rmem_max"),
             ("net.core.wmem_max", "/proc/sys/net/core/wmem_max"),
@@ -1584,7 +1796,7 @@ Thunderbolt/USB4:
 
     #[test]
     fn tcp_peer_connect_and_stream_link_round_trip() {
-        let listener = bind_reuse_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = bind_reuse_listener_on_iface("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
@@ -1600,6 +1812,7 @@ Thunderbolt/USB4:
         let caps = |peer| LinkCapabilities {
             peer,
             speed_mbps: 40_000,
+            rx_speed_mbps: 0,
             controller_group: 0,
             transport_kind: TransportKind::Usb4Ip,
             kernel_copies: true,
@@ -1627,5 +1840,31 @@ Thunderbolt/USB4:
             std::thread::yield_now();
         }
         assert_eq!(received.as_deref(), Some(b"usb4-ip-ping".as_slice()));
+    }
+
+    #[test]
+    fn warns_on_multiple_link_local_usb4_ip_interfaces() {
+        let mk = |name: &str, ip: &str| Usb4IpInterface {
+            name: name.into(),
+            hardware_port: Some("thunderbolt-net".into()),
+            ipv4: vec![ip.into()],
+            ipv6: Vec::new(),
+            speed_mbps: 40_000,
+            tx_speed_mbps: 40_000,
+            rx_speed_mbps: 40_000,
+            mtu: Some(9000),
+            up: true,
+            is_bridge: false,
+        };
+        let hints = inspect_usb4_ip_tuning(&[
+            mk("thunderbolt0", "169.254.1.1"),
+            mk("thunderbolt1", "169.254.2.1"),
+        ]);
+        if cfg!(target_os = "linux") {
+            assert!(
+                hints.iter().any(|h| h.contains("?iface=<dev>")),
+                "expected multi-interface link-local advisory, got {hints:?}"
+            );
+        }
     }
 }

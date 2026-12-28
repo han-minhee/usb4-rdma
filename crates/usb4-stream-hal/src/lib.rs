@@ -50,6 +50,8 @@ impl TransportKind {
 pub struct LinkCapabilities {
     pub peer: NodeId,
     pub speed_mbps: u32,
+    /// Optional receive-direction speed in Mbit/s (`0` means symmetric with `speed_mbps`).
+    pub rx_speed_mbps: u32,
     pub controller_group: u64,
     pub transport_kind: TransportKind,
     /// True when the kernel stages payload through its own DMA buffers (e.g. USB4STREAM).
@@ -58,6 +60,22 @@ pub struct LinkCapabilities {
     pub sqpoll: bool,
     /// True only for future kernel/hardware zero-copy DMA engines.
     pub zero_copy_dma: bool,
+}
+
+impl LinkCapabilities {
+    #[inline]
+    pub const fn tx_speed_mbps(&self) -> u32 {
+        self.speed_mbps
+    }
+
+    #[inline]
+    pub const fn effective_rx_speed_mbps(&self) -> u32 {
+        if self.rx_speed_mbps > 0 {
+            self.rx_speed_mbps
+        } else {
+            self.speed_mbps
+        }
+    }
 }
 
 pub enum Event {
@@ -139,6 +157,11 @@ pub trait StreamTransport: Send {
     /// Drain completed TX frame bytes tracked atomically outside `Event::Sent`.
     fn drain_completed_bytes(&mut self) -> u64 {
         0
+    }
+
+    /// Drain completed TX frame bytes without consuming RX frames (used during startup handshakes).
+    fn drain_tx_completions(&mut self) -> u64 {
+        self.drain_completed_bytes()
     }
 
     fn set_consumer_sleeping(&self, _sleeping: bool) {}

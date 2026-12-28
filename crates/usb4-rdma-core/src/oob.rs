@@ -521,9 +521,14 @@ mod tests {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40_000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             }],
             queue_depth: 16,
             timeout_ms: 2000,
+            routing: crate::config::RoutingPolicy::Ecmp,
         };
         let (sa, sb) = UnixStream::pair().unwrap();
         sa.set_nonblocking(true).unwrap();
@@ -531,6 +536,7 @@ mod tests {
         let caps = |peer| LinkCapabilities {
             peer,
             speed_mbps: 40_000,
+            rx_speed_mbps: 0,
             controller_group: 0,
             transport_kind: TransportKind::Emulated,
             kernel_copies: false,
