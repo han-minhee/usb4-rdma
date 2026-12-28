@@ -265,34 +265,85 @@
 .measurement strong { color: var(--u4-accent); }
 .machine-art { display: grid; }
 @media (max-width: 760px) {
-  .machine-art .sculpture { margin-block: -12px -24px; }
+  .machine-art .sculpture { margin-block: 8px 0; }
 }
 .sculpture:focus-visible { outline-offset: 10px; }
-.sculpture .edge {
+.sculpture .host-box {
+  fill: var(--u4-bg);
+  stroke: var(--u4-border-strong);
+  stroke-width: 1.5;
+  transition: stroke .25s;
+}
+.sculpture .host-slot {
+  fill: var(--u4-band);
+  stroke: var(--u4-border);
+  stroke-width: 1;
+}
+.sculpture .host-daemon {
+  fill: color-mix(in srgb, var(--u4-accent) 12%, var(--u4-band));
+  stroke: color-mix(in srgb, var(--u4-accent) 45%, transparent);
+  stroke-width: 1.25;
+}
+.sculpture .host-port {
+  fill: var(--u4-muted);
+  transition: fill .25s;
+}
+.sculpture .host-ipc {
   fill: none;
   stroke: var(--u4-border-strong);
-  vector-effect: non-scaling-stroke;
-}
-.sculpture .links { stroke: var(--u4-accent); stroke-width: 2; opacity: .42; }
-.sculpture .signal {
-  stroke: var(--u4-accent);
-  stroke-width: 6;
+  stroke-width: 1.5;
   stroke-linecap: round;
-  stroke-dasharray: 10 74;
 }
-.sculpture svg { transition: transform .65s cubic-bezier(.2,.9,.23,1.2); }
-.sculpture:is(:hover,:focus-visible) svg { transform: scale(1.035); }
-.sculpture[aria-pressed=true] svg { transform: scale(1.09); }
+.sculpture .host-title {
+  font: 700 11px/1 var(--md-code-font-family);
+  fill: var(--u4-muted);
+  letter-spacing: .08em;
+}
+.sculpture .host-label {
+  font: 600 13px/1 var(--u4-font-display);
+  fill: var(--u4-ink);
+}
+.sculpture .host-mono {
+  font: 600 12.5px/1 var(--md-code-font-family);
+  fill: var(--u4-ink);
+}
+.sculpture .lane-tag {
+  font: 600 11px/1 var(--md-code-font-family);
+  fill: var(--u4-accent);
+}
+.sculpture .lane-sub {
+  font: 600 10px/1 var(--md-code-font-family);
+  fill: var(--u4-muted);
+  letter-spacing: .06em;
+}
+.sculpture .links {
+  fill: none;
+  stroke: var(--u4-accent);
+  stroke-width: 2;
+  opacity: .35;
+  stroke-linecap: round;
+}
+.sculpture .signal {
+  fill: none;
+  stroke: var(--u4-accent);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-dasharray: 14 46;
+}
+.sculpture svg { transition: transform .5s cubic-bezier(.2,.9,.23,1.2); }
+.sculpture:is(:hover,:focus-visible) svg { transform: scale(1.02); }
+.sculpture[aria-pressed=true] svg { transform: scale(1.04); }
 @media (prefers-reduced-motion: reduce) {
   .sculpture svg { transform: none !important; }
 }
-.sculpture[aria-pressed=true] .signal { stroke-dasharray: 10 32; }
-.sculpture[aria-pressed=true] .edge { stroke: var(--u4-accent); stroke-width: 2; }
+.sculpture[aria-pressed=true] .signal { stroke-dasharray: 16 14; }
+.sculpture[aria-pressed=true] .host-box { stroke: var(--u4-accent); }
+.sculpture[aria-pressed=true] .host-port { fill: var(--u4-accent); }
 @media (prefers-reduced-motion: no-preference) {
-  .signal { animation: transmit 2.1s linear infinite; }
-  [aria-pressed=true] .signal { animation-duration: 1.2s; }
+  .signal { animation: transmit 2s linear infinite; }
+  [aria-pressed=true] .signal { animation-duration: 1.1s; }
 }
-@keyframes transmit { to { stroke-dashoffset: -168; } }
+@keyframes transmit { to { stroke-dashoffset: -120; } }
 @media (max-width: 760px) {
   .hero .intro p { margin-inline: auto; }
 }
@@ -358,7 +409,7 @@
   touch-action: manipulation;
   border-radius: 12%;
 }
-.sculpture svg { display: block; width: 100%; overflow: visible; }
+.sculpture svg { display: block; width: 100%; height: auto; overflow: visible; }
 @media (prefers-reduced-motion: no-preference) {
   .float { animation: hovercraft 5s ease-in-out infinite; }
   .intro > *, .sculpture, #install {

@@ -58,9 +58,7 @@ For a single machine, try [local emulation](docs/QUICKSTART.md#local-emulation).
 
 ## Performance
 
-Results for v0.1.0.
-
-10 GbE and dual USB4 show three-trial medians on two Ryzen AI Max+ 395 hosts at `d4d7249`. Single USB4 shows peak goodput and p50 latency from a separate run. Each 40 Gbit/s cable carried two streams. [Single-cable measurements](docs/PERFORMANCE_GOALS.md)
+Dual 40 Gbit/s USB4 vs 10 GbE TCP on two Ryzen AI Max+ 395 hosts (v0.1.0).
 
 | Workload | 10 GbE TCP | Single USB4 | Dual USB4 |
 | --- | ---: | ---: | ---: |
@@ -69,9 +67,7 @@ Results for v0.1.0.
 | 64 B ping-pong half-RTT (p50) | 34.90 µs | 6.0–6.7 µs | 6.69 µs |
 | 1 MiB host `f32` SUM AllReduce (p50) | 1,270.5 µs | 460.3 µs | 299.1 µs |
 
-A separate single-cable test used two streams and a 64 MiB payload. Five-trial medians were **15.12 Gbit/s A to B** and **14.47 Gbit/s B to A**. [Per-direction measurements](benchmarks/results/link-profile.json)
-
-[Benchmark methodology and results](benchmarks/README.md)
+[Benchmark results](benchmarks/README.md) · [Single-cable data](docs/PERFORMANCE_GOALS.md)
 <!-- /performance -->
 
 ## Part of dubu-stack

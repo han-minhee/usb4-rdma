@@ -19,8 +19,8 @@ Each host runs one `usb4-rdmad` process that owns the USB4STREAM endpoints. Appl
 
 The HAL and simulator share a framer. Core uses the HAL transport interface. Each plugin builds as a separate shared library and keeps vendor types out of the reactor.
 
-Separate bounded queues and per-virtual-channel credits (`0..=7`, up to 7 transit VCs) let direct and control traffic advance when bulk or transit traffic stalls. The router supports up to 256 nodes and 4096 links across directional asymmetric speeds (`10G`–`120G:40G`) and mixed transports under `ecmp`, `wcmp`, and `max-bandwidth` policies with SWRR weighted multi-rail/multi-path striping, fast-tier control pinning, and LASH acyclic virtual channels, forwards transit frames cut-through into egress TX rings when ready, reassembles multi-rail frames by offset, and reports success after remote commit. Repeated `--peer <id>=<spec>` flags converge multi-node topologies automatically via `U4LS`/`U4LC`/`U4LA` link-state discovery before starting the fabric. Cable failure ends the epoch and retires outstanding work.
-
-For one-sided SDK memory, core maps a sealed `memfd` owned by the client. OFI can also register ordinary host memory. That path progresses through its OFI endpoint and core host-memory registry, which validates the key and copies before producing an acknowledgement. The core tagged endpoint owns mask matching, eager and rendezvous flow, and the host software RMA envelope over QPs. The OFI library maps libfabric calls and CQ entries to that endpoint.
+- **Fabric routing:** Separate per-VC bounded queues (`0..=7`) isolate control from bulk traffic. Supports up to 256 nodes / 4096 links with `ecmp`, `wcmp`, and `max-bandwidth` policies, SWRR multi-rail striping, cut-through forwarding, and LASH acyclic VCs.
+- **Multi-node discovery:** Repeated `--peer <id>=<spec>` flags converge link-state topologies (`U4LS`/`U4LC`/`U4LA`) before fabric start; cable failure ends the epoch and retires in-flight work.
+- **Memory & OFI:** One-sided SDK memory maps a client-owned sealed `memfd`. OFI also registers host memory via core's host-memory registry and maps libfabric calls onto core's tagged/RMA endpoint.
 
 See [wire protocol](PROTOCOL.md), [memory ownership](MEMORY.md), and [qualification](QUALIFICATION.md).
