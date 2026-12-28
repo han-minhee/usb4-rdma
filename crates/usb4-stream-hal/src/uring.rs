@@ -820,7 +820,22 @@ mod tests {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use usb4_proto::protocol::Kind;
 
-    fn pair() -> (UringLink, UringLink) {
+    fn is_uring_unavailable(err: &Error) -> bool {
+        match err {
+            Error::Io(io) => {
+                matches!(
+                    io.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EACCES | libc::EPERM)
+                ) || matches!(
+                    io.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn pair() -> Option<(UringLink, UringLink)> {
         let (a, b) = UnixStream::pair().unwrap();
         let caps = LinkCapabilities {
             peer: 1,
@@ -833,14 +848,23 @@ mod tests {
             sqpoll: false,
             zero_copy_dma: false,
         };
-        let link =
-            |socket| UringLink::from_file(File::from(OwnedFd::from(socket)), caps, false).unwrap();
-        (link(a), link(b))
+        let open =
+            |socket| match UringLink::from_file(File::from(OwnedFd::from(socket)), caps, false) {
+                Ok(link) => Some(link),
+                Err(err) if is_uring_unavailable(&err) => {
+                    eprintln!("skipping io_uring test: {err}");
+                    None
+                }
+                Err(err) => panic!("failed to initialize io_uring link: {err}"),
+            };
+        Some((open(a)?, open(b)?))
     }
 
     #[test]
     fn fixed_buffer_completion_and_cancel() {
-        let (mut tx, mut rx) = pair();
+        let Some((mut tx, mut rx)) = pair() else {
+            return;
+        };
         let mut header = FrameHeader::control(Kind::Data, 0, 1, 1);
         header.total = 8192;
         let packet = Packet::new(header, &[17; 8192]).unwrap();
@@ -868,7 +892,9 @@ mod tests {
 
     #[test]
     fn peer_loss_reports_poll_error() {
-        let (mut left, right) = pair();
+        let Some((mut left, right)) = pair() else {
+            return;
+        };
         left.wait[0] = true;
         assert!(left.poll().unwrap().is_none());
         assert!(left.active[2]);
@@ -887,7 +913,9 @@ mod tests {
 
     #[test]
     fn ping_pong_tx_and_ring_fd_wakeup() {
-        let (mut tx, mut rx) = pair();
+        let Some((mut tx, mut rx)) = pair() else {
+            return;
+        };
         assert_ne!(rx.raw_fd(), Some(rx.file.as_raw_fd()));
         assert!(!rx.has_pending_tx());
         // Arm RX ReadFixed so ring_fd wakes when data arrives.
@@ -931,7 +959,9 @@ mod tests {
 
     #[test]
     fn linked_poll_then_read_delivers_data() {
-        let (mut tx, mut rx) = pair();
+        let Some((mut tx, mut rx)) = pair() else {
+            return;
+        };
         rx.wait[0] = true;
         assert!(rx.poll().unwrap().is_none());
         assert!(rx.active[2] && rx.active[0]);
@@ -963,7 +993,9 @@ mod tests {
 
     #[test]
     fn multi_frame_read_drains_via_poll_fast_without_stall() {
-        let (mut tx, mut rx) = pair();
+        let Some((mut tx, mut rx)) = pair() else {
+            return;
+        };
         for seq in 0..2u64 {
             let mut h = FrameHeader::control(Kind::Data, 0, 1, 1);
             h.request = seq;
