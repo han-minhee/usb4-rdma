@@ -145,6 +145,62 @@ impl Context {
         })
     }
 
+    pub fn link_stats(&self) -> Result<Vec<LinkStats>> {
+        let mut inner = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        let slot = inner
+            .client
+            .post(
+                Descriptor {
+                    op: OP_STATS,
+                    flags: STATS_LINKS_V2,
+                    ..Default::default()
+                },
+                &[],
+            )?
+            .ok_or(Error::Exhausted)?;
+        let start = Instant::now();
+        let mut last_alive = start;
+        while !matches!(inner.client.state(slot)?, COMPLETE | FAILED) {
+            let now = Instant::now();
+            if now.saturating_duration_since(start) > Duration::from_secs(5) {
+                inner.reap_slots.push(slot);
+                return Err(Error::Timeout);
+            }
+            if now.saturating_duration_since(last_alive) >= Duration::from_millis(10) {
+                inner.client.alive()?;
+                last_alive = now;
+            }
+            std::thread::yield_now();
+        }
+        let d = inner.client.response(slot)?;
+        if d.status != STATUS_OK {
+            let _ = inner.client.finish(slot);
+            return Err(Error::RemoteError(d.status));
+        }
+        let len = d.length as usize;
+        if len > WINDOW || !len.is_multiple_of(LINK_STATS_V2_BYTES) {
+            let _ = inner.client.finish(slot);
+            return Err(Error::Protocol("invalid v2 link stats payload"));
+        }
+        let mut raw = vec![0u8; len];
+        if len > 0 {
+            inner.client.read_completed_stats(slot, &mut raw)?;
+        }
+        let _ = inner.client.finish(slot)?;
+        let mut out = Vec::with_capacity(len / LINK_STATS_V2_BYTES);
+        for chunk in raw.as_chunks::<LINK_STATS_V2_BYTES>().0 {
+            out.push(decode_link_stats_v2(chunk));
+        }
+        Ok(out)
+    }
+
+    /// Override the per-operation timeout on this context (clamped to >= 100 ms).
+    pub fn set_op_timeout(&self, timeout: Duration) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| Error::Disconnected)?;
+        inner.op_timeout = timeout.max(Duration::from_millis(100));
+        Ok(())
+    }
+
     pub fn alloc_pd(&self) -> ProtectionDomain {
         ProtectionDomain {
             inner: self.inner.clone(),

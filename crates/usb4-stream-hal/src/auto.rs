@@ -32,23 +32,60 @@ pub const CAP_IB_RDMA: u8 = 1 << 1;
 /// Peer supports paired express TCP sockets per USB4-IP lane (`U4LN` flag `0x80`).
 pub const CAP_USB4_IP_EXPRESS: u8 = 1 << 2;
 
+/// Explicit TCP bootstrap role override for URI-based links (helpful across firewalls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkRole {
+    Listen,
+    Connect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointSpec {
     Usb4Stream(PathBuf),
     Auto {
         addr: String,
         rdma_dev: Option<String>,
+        iface: Option<String>,
+        role: Option<LinkRole>,
     },
     Rdma {
         addr: String,
         rdma_dev: Option<String>,
+        iface: Option<String>,
+        role: Option<LinkRole>,
     },
     Usb4Ip {
         addr: String,
+        iface: Option<String>,
+        role: Option<LinkRole>,
     },
 }
 
-fn split_addr_and_dev(rest: &str) -> Result<(String, Option<String>)> {
+#[derive(Default)]
+struct EndpointQuery {
+    rdma_dev: Option<String>,
+    iface: Option<String>,
+    role: Option<LinkRole>,
+}
+
+fn validate_iface_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 15
+        || !name.is_ascii()
+        || name == "."
+        || name == ".."
+        || name
+            .bytes()
+            .any(|b| b == 0 || b == b'/' || b == b'\\' || b.is_ascii_whitespace())
+    {
+        return Err(Error::Config(format!(
+            "invalid network interface name '{name}' (expected 1..=15 ASCII chars)"
+        )));
+    }
+    Ok(())
+}
+
+fn split_addr_and_query(rest: &str, allow_dev: bool) -> Result<(String, EndpointQuery)> {
     let (addr, query) = match rest.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q.trim())),
         None => (rest.trim(), None),
@@ -56,46 +93,76 @@ fn split_addr_and_dev(rest: &str) -> Result<(String, Option<String>)> {
     if addr.is_empty() {
         return Err(Error::Config("empty endpoint host/address".into()));
     }
-    let mut rdma_dev = None;
+    let mut parsed = EndpointQuery::default();
     if let Some(q) = query {
         for pair in q.split('&').filter(|s| !s.is_empty()) {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "dev" && !v.is_empty() {
-                    rdma_dev = Some(v.to_string());
-                } else {
+            let Some((k, v)) = pair.split_once('=') else {
+                return Err(Error::Config(format!(
+                    "invalid endpoint query parameter '{pair}'"
+                )));
+            };
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(Error::Config(format!(
+                    "empty value for endpoint query parameter '{k}'"
+                )));
+            }
+            match k {
+                "dev" if allow_dev => parsed.rdma_dev = Some(v.to_string()),
+                "iface" => {
+                    validate_iface_name(v)?;
+                    parsed.iface = Some(v.to_string());
+                }
+                "role" => {
+                    parsed.role = Some(match v.to_ascii_lowercase().as_str() {
+                        "listen" | "server" => LinkRole::Listen,
+                        "connect" | "client" => LinkRole::Connect,
+                        _ => {
+                            return Err(Error::Config(format!(
+                                "invalid role '{v}' (expected listen or connect)"
+                            )));
+                        }
+                    });
+                }
+                _ => {
                     return Err(Error::Config(format!(
                         "unsupported endpoint query parameter '{pair}'"
                     )));
                 }
-            } else {
-                return Err(Error::Config(format!(
-                    "invalid endpoint query parameter '{pair}'"
-                )));
             }
         }
     }
-    Ok((addr.to_string(), rdma_dev))
+    Ok((addr.to_string(), parsed))
 }
 
 /// Parse a link endpoint string into either a URI-based transport or a Linux ConfigFS path.
 pub fn parse_endpoint(raw: &str) -> Result<EndpointSpec> {
     let s = raw.trim();
     if let Some(rest) = s.strip_prefix("auto://") {
-        let (addr, rdma_dev) = split_addr_and_dev(rest)?;
-        return Ok(EndpointSpec::Auto { addr, rdma_dev });
+        let (addr, q) = split_addr_and_query(rest, true)?;
+        return Ok(EndpointSpec::Auto {
+            addr,
+            rdma_dev: q.rdma_dev,
+            iface: q.iface,
+            role: q.role,
+        });
     }
     if let Some(rest) = s.strip_prefix("rdma://") {
-        let (addr, rdma_dev) = split_addr_and_dev(rest)?;
-        return Ok(EndpointSpec::Rdma { addr, rdma_dev });
+        let (addr, q) = split_addr_and_query(rest, true)?;
+        return Ok(EndpointSpec::Rdma {
+            addr,
+            rdma_dev: q.rdma_dev,
+            iface: q.iface,
+            role: q.role,
+        });
     }
     if let Some(rest) = s.strip_prefix("usb4-ip://") {
-        if rest.contains('?') {
-            return Err(Error::Config(format!(
-                "query parameters are not supported for usb4-ip endpoint: {raw}"
-            )));
-        }
-        let (addr, _) = split_addr_and_dev(rest)?;
-        return Ok(EndpointSpec::Usb4Ip { addr });
+        let (addr, q) = split_addr_and_query(rest, false)?;
+        return Ok(EndpointSpec::Usb4Ip {
+            addr,
+            iface: q.iface,
+            role: q.role,
+        });
     }
     if s.is_empty() {
         return Err(Error::Config("empty endpoint".into()));
@@ -136,6 +203,8 @@ pub struct LinkNegotiation {
     pub speed_mbps: u32,
     /// Requested USB4-IP parallel TCP lane count (`0` from legacy peers is treated as `1`).
     pub desired_lanes: u8,
+    /// Optional receive-direction speed in Mbit/s (`0` from legacy peers means symmetric `speed_mbps`).
+    pub rx_speed_mbps: u32,
 }
 
 impl LinkNegotiation {
@@ -154,6 +223,7 @@ impl LinkNegotiation {
         b[36..44].copy_from_slice(&self.device_guid.to_le_bytes());
         b[44..48].copy_from_slice(&self.speed_mbps.to_le_bytes());
         b[48] = self.desired_lanes;
+        b[52..56].copy_from_slice(&self.rx_speed_mbps.to_le_bytes());
         b
     }
 
@@ -181,6 +251,7 @@ impl LinkNegotiation {
             ]),
             speed_mbps: u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
             desired_lanes: b[48],
+            rx_speed_mbps: u32::from_le_bytes([b[52], b[53], b[54], b[55]]),
         })
     }
 
@@ -228,10 +299,15 @@ pub fn negotiate_over_tcp_ex(
     } else {
         0
     };
+    let local_ip = stream.local_addr().ok().map(|a| a.ip());
     let pending = match mode {
         NegotiateMode::Usb4IpOnly => None,
-        NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare(rdma_dev, true)?),
-        NegotiateMode::Auto => RdmaPendingEndpoint::prepare(rdma_dev, true).ok(),
+        NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare_for_local_ip(
+            rdma_dev, local_ip, true,
+        )?),
+        NegotiateMode::Auto => {
+            RdmaPendingEndpoint::prepare_for_local_ip(rdma_dev, local_ip, true).ok()
+        }
     };
 
     let local_neg = match &pending {
@@ -253,6 +329,7 @@ pub fn negotiate_over_tcp_ex(
                 device_guid: m.guid,
                 speed_mbps: m.speed_mbps,
                 desired_lanes: clamped_lanes,
+                rx_speed_mbps: m.speed_mbps,
             }
         }
         None => LinkNegotiation {
@@ -265,8 +342,9 @@ pub fn negotiate_over_tcp_ex(
             gid_index: 0,
             gid: [0; 16],
             device_guid: 0,
-            speed_mbps: caps.speed_mbps,
+            speed_mbps: caps.tx_speed_mbps(),
             desired_lanes: clamped_lanes,
+            rx_speed_mbps: caps.effective_rx_speed_mbps(),
         },
     };
 
@@ -354,9 +432,18 @@ pub fn negotiate_over_tcp_ex(
     caps.fixed_buffers = false;
     caps.sqpoll = false;
     caps.zero_copy_dma = false;
-    if peer_neg.speed_mbps > 0 && caps.speed_mbps > 0 {
-        caps.speed_mbps = caps.speed_mbps.min(peer_neg.speed_mbps);
-    }
+    let min_nonzero = |a: u32, b: u32| match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    };
+    let peer_tx = peer_neg.speed_mbps;
+    let peer_rx = if peer_neg.rx_speed_mbps > 0 {
+        peer_neg.rx_speed_mbps
+    } else {
+        peer_neg.speed_mbps
+    };
+    caps.speed_mbps = min_nonzero(caps.tx_speed_mbps(), peer_rx);
+    caps.rx_speed_mbps = min_nonzero(caps.effective_rx_speed_mbps(), peer_tx);
     Ok(NegotiatedTransport::Usb4Ip {
         stream,
         caps,
@@ -391,25 +478,34 @@ mod tests {
     #[test]
     fn parses_endpoint_uris_and_legacy_paths() {
         assert_eq!(
-            parse_endpoint("auto://169.254.1.2:19400?dev=rdma_en1").unwrap(),
+            parse_endpoint("auto://169.254.1.2:19400?dev=rdma_en1&iface=en1&role=connect").unwrap(),
             EndpointSpec::Auto {
                 addr: "169.254.1.2:19400".into(),
                 rdma_dev: Some("rdma_en1".into()),
+                iface: Some("en1".into()),
+                role: Some(LinkRole::Connect),
             }
         );
         assert_eq!(
-            parse_endpoint("rdma://[fe80::1%en1]:19400").unwrap(),
+            parse_endpoint("rdma://[fe80::1%en1]:19400?role=listen").unwrap(),
             EndpointSpec::Rdma {
                 addr: "[fe80::1%en1]:19400".into(),
                 rdma_dev: None,
+                iface: None,
+                role: Some(LinkRole::Listen),
             }
         );
         assert_eq!(
-            parse_endpoint("usb4-ip://169.254.1.2:19400").unwrap(),
+            parse_endpoint("usb4-ip://169.254.1.2:19400?iface=thunderbolt0").unwrap(),
             EndpointSpec::Usb4Ip {
                 addr: "169.254.1.2:19400".into(),
+                iface: Some("thunderbolt0".into()),
+                role: None,
             }
         );
+        assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?dev=rdma_en1").is_err());
+        assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?iface=bad/name").is_err());
+        assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?role=invalid").is_err());
         assert!(
             parse_endpoint("tcp://10.0.0.1").is_err()
                 || matches!(
@@ -439,22 +535,27 @@ mod tests {
             gid_index: 1,
             gid: [0xAB; 16],
             device_guid: 0xDEAD_BEEF_CAFE_BABE,
-            speed_mbps: 80_000,
+            speed_mbps: 120_000,
             desired_lanes: 4,
+            rx_speed_mbps: 40_000,
         };
         let encoded = orig.encode();
         let decoded = LinkNegotiation::decode(&encoded).unwrap();
         assert_eq!(decoded, orig);
         let mut legacy = encoded;
         legacy[48] = 0;
-        assert_eq!(LinkNegotiation::decode(&legacy).unwrap().desired_lanes, 0);
+        legacy[52..56].fill(0);
+        let leg = LinkNegotiation::decode(&legacy).unwrap();
+        assert_eq!(leg.desired_lanes, 0);
+        assert_eq!(leg.rx_speed_mbps, 0);
     }
 
     #[test]
     fn negotiate_over_tcp_ex_agrees_min_lanes_and_express() {
-        let caps = |peer| LinkCapabilities {
+        let caps = |peer, tx_mbps, rx_mbps| LinkCapabilities {
             peer,
-            speed_mbps: 20_000,
+            speed_mbps: tx_mbps,
+            rx_speed_mbps: rx_mbps,
             controller_group: 0,
             transport_kind: TransportKind::Usb4Ip,
             kernel_copies: true,
@@ -478,7 +579,7 @@ mod tests {
                     None,
                     2,
                     srv_expr,
-                    caps(0),
+                    caps(0, 40_000, 120_000),
                     16,
                     Duration::from_secs(3),
                 )
@@ -491,7 +592,7 @@ mod tests {
                 None,
                 4,
                 cli_expr,
-                caps(1),
+                caps(1, 120_000, 40_000),
                 16,
                 Duration::from_secs(3),
             )
@@ -502,11 +603,13 @@ mod tests {
                     NegotiatedTransport::Usb4Ip {
                         agreed_lanes: cl,
                         express: ce,
+                        caps: ccaps,
                         ..
                     },
                     NegotiatedTransport::Usb4Ip {
                         agreed_lanes: sl,
                         express: se,
+                        caps: scaps,
                         ..
                     },
                 ) => {
@@ -514,6 +617,10 @@ mod tests {
                     assert_eq!(sl, 2);
                     assert_eq!(ce, expect_expr);
                     assert_eq!(se, expect_expr);
+                    assert_eq!(ccaps.tx_speed_mbps(), 120_000);
+                    assert_eq!(ccaps.effective_rx_speed_mbps(), 40_000);
+                    assert_eq!(scaps.tx_speed_mbps(), 40_000);
+                    assert_eq!(scaps.effective_rx_speed_mbps(), 120_000);
                 }
                 _ => panic!("expected Usb4Ip negotiated transport"),
             }
@@ -527,6 +634,7 @@ mod tests {
         let caps = |peer| LinkCapabilities {
             peer,
             speed_mbps: 40_000,
+            rx_speed_mbps: 0,
             controller_group: 0,
             transport_kind: TransportKind::Usb4Ip,
             kernel_copies: true,

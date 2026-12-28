@@ -297,3 +297,73 @@ fn routing_flags_preserve_payload_flags_and_validate() {
     raw[COMPACT_SHORT_HEADER - 4..].copy_from_slice(&crc.to_le_bytes());
     assert!(decode_header(raw).is_err());
 }
+
+#[test]
+fn extended_hops_and_all_transit_vcs_round_trip() {
+    let mut buf = [0u8; MAX_FRAME];
+    for hops in [1u32, DEFAULT_HOPS, MAX_HOPS] {
+        // Compact U4C path (node < 64, direct VC 0).
+        let mut ch = FrameHeader::control(Kind::Data, 0, 1, 7);
+        ch.connection = 1;
+        ch.request = 10;
+        ch.hops = hops;
+        ch.total = 4;
+        ch.flags = FLAG_DIRECT | FLAG_HEADER_CRC;
+        assert_eq!(ch.wire_header_len(), COMPACT_SHORT_HEADER);
+        let cp = Packet::new(ch, b"abcd").unwrap();
+        let cn = cp.encode(&mut buf).unwrap();
+        let cq = Packet::decode(&buf[..cn]).unwrap();
+        assert_eq!(cq.header.hops, hops);
+
+        // Full U4RD path (node >= 64).
+        let mut fh = FrameHeader::control(Kind::Data, 64, 128, 7);
+        fh.hops = hops;
+        fh.total = 4;
+        fh.set_routing(MAX_TRANSIT_VCS, MAX_ROUTE_PATHS - 1);
+        assert_eq!(fh.wire_header_len(), HEADER);
+        let fp = Packet::new(fh, b"wxyz").unwrap();
+        let fn_len = fp.encode(&mut buf).unwrap();
+        let fq = Packet::decode(&buf[..fn_len]).unwrap();
+        assert_eq!(fq.header.hops, hops);
+        assert_eq!(fq.header.virtual_channel(), MAX_TRANSIT_VCS);
+        assert_eq!(fq.header.route_path(), MAX_ROUTE_PATHS - 1);
+    }
+
+    for invalid_hops in [0u32, MAX_HOPS + 1] {
+        let mut bad = FrameHeader::control(Kind::Data, 0, 1, 7);
+        bad.hops = invalid_hops;
+        assert!(bad.validate().is_err());
+    }
+
+    for vc in 1..=MAX_TRANSIT_VCS {
+        for path in 0..MAX_ROUTE_PATHS {
+            let mut h = FrameHeader::control(Kind::Data, 0, 2, 7);
+            h.hops = 128;
+            h.total = 4;
+            h.set_routing(vc, path);
+            let p = Packet::new(h, b"test").unwrap();
+            let n = p.encode(&mut buf).unwrap();
+            let q = Packet::decode(&buf[..n]).unwrap();
+            assert_eq!(q.header.virtual_channel(), vc);
+            assert_eq!(q.header.route_path(), path);
+            assert_eq!(q.header.hops, 128);
+        }
+    }
+
+    for vc in 0..MAX_VCS {
+        let mut credit = FrameHeader::control(Kind::Credit, 1, 0, 7);
+        credit.flags = vc as u32;
+        credit.aux = 8;
+        let expected_hdr = if vc <= 1 {
+            COMPACT_SHORT_HEADER
+        } else {
+            HEADER
+        };
+        assert_eq!(credit.wire_header_len(), expected_hdr);
+        let p = Packet::new(credit, &[]).unwrap();
+        let n = p.encode(&mut buf).unwrap();
+        let q = Packet::decode(&buf[..n]).unwrap();
+        assert_eq!(q.header.flags, vc as u32);
+        assert_eq!(q.header.aux, 8);
+    }
+}

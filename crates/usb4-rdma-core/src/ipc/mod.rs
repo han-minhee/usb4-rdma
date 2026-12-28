@@ -38,6 +38,54 @@ pub const OP_RDMA_READ: u32 = 10;
 /// Request a payload of little-endian (submitted, received) u64 pairs.
 pub const STATS_LINKS: u32 = 1;
 pub const LINK_STATS_BYTES: usize = 16;
+/// Request a payload of 48-byte structured per-link telemetry records.
+pub const STATS_LINKS_V2: u32 = 2;
+pub const LINK_STATS_V2_BYTES: usize = 48;
+
+pub fn transport_kind_to_u8(kind: usb4_stream_hal::TransportKind) -> u8 {
+    match kind {
+        usb4_stream_hal::TransportKind::Usb4Stream => 1,
+        usb4_stream_hal::TransportKind::ThunderboltRdma => 2,
+        usb4_stream_hal::TransportKind::Usb4Ip => 3,
+        usb4_stream_hal::TransportKind::Emulated => 4,
+        _ => 0,
+    }
+}
+
+pub fn transport_kind_from_u8(code: u8) -> usb4_stream_hal::TransportKind {
+    match code {
+        1 => usb4_stream_hal::TransportKind::Usb4Stream,
+        2 => usb4_stream_hal::TransportKind::ThunderboltRdma,
+        3 => usb4_stream_hal::TransportKind::Usb4Ip,
+        _ => usb4_stream_hal::TransportKind::Emulated,
+    }
+}
+
+pub fn encode_link_stats_v2(stat: &crate::LinkStats) -> [u8; LINK_STATS_V2_BYTES] {
+    let mut b = [0u8; LINK_STATS_V2_BYTES];
+    b[0..4].copy_from_slice(&stat.peer.to_le_bytes());
+    b[4] = transport_kind_to_u8(stat.transport_kind);
+    b[5] = u8::from(stat.ready);
+    b[8..12].copy_from_slice(&stat.tx_speed_mbps.to_le_bytes());
+    b[12..16].copy_from_slice(&stat.rx_speed_mbps.to_le_bytes());
+    b[16..24].copy_from_slice(&stat.controller_group.to_le_bytes());
+    b[24..32].copy_from_slice(&stat.tx_payload_bytes.to_le_bytes());
+    b[32..40].copy_from_slice(&stat.rx_payload_bytes.to_le_bytes());
+    b
+}
+
+pub fn decode_link_stats_v2(b: &[u8; LINK_STATS_V2_BYTES]) -> crate::LinkStats {
+    crate::LinkStats {
+        peer: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+        transport_kind: transport_kind_from_u8(b[4]),
+        ready: b[5] != 0,
+        tx_speed_mbps: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+        rx_speed_mbps: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+        controller_group: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+        tx_payload_bytes: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        rx_payload_bytes: u64::from_le_bytes(b[32..40].try_into().unwrap()),
+    }
+}
 
 /// Descriptor flag bits for RDMA operations.
 pub const FLAG_IPC_WITH_IMM: u32 = 1 << 0;

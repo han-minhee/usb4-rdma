@@ -1,10 +1,11 @@
 use crate::{
     Error, NodeId, Result,
-    config::Cluster,
+    config::{Cluster, RoutingPolicy},
     fast_hash::FastMap,
-    protocol::{MAX_ROUTE_PATHS, MAX_TRANSIT_VCS},
+    protocol::{MAX_HOPS, MAX_ROUTE_PATHS, MAX_TRANSIT_VCS},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 const MAX_LASH_LAYERS: usize = MAX_TRANSIT_VCS - 1;
 const ESCAPE_LAYER: usize = MAX_TRANSIT_VCS - 1;
@@ -16,7 +17,7 @@ pub struct Route {
     pub bottleneck_mbps: u64,
 }
 
-/// USB4 specification maximum router chain depth across a fabric path.
+/// USB4 specification maximum router chain depth across a single physical USB4 domain.
 pub const USB4_MAX_ROUTERS: usize = 6;
 
 #[derive(Clone)]
@@ -24,11 +25,12 @@ pub struct Routes {
     routes: FastMap<(NodeId, NodeId), Vec<Route>>,
     transit_vcs: usize,
     max_hops: usize,
+    routing: RoutingPolicy,
     pub digest: [u8; 32],
     pub epoch: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct PathMetric {
     bottleneck: u64,
     sum_bw: u64,
@@ -55,8 +57,36 @@ impl PathMetric {
     }
 }
 
-fn undir(a: NodeId, b: NodeId) -> (NodeId, NodeId) {
-    if a < b { (a, b) } else { (b, a) }
+#[derive(Clone, PartialEq, Eq)]
+struct WidestKey {
+    bottleneck: u64,
+    neg_hops: Reverse<usize>,
+    sum_bw: u64,
+    neg_max_load: Reverse<u64>,
+    neg_sum_load: Reverse<u64>,
+    neg_nodes: Reverse<Vec<NodeId>>,
+}
+
+impl Ord for WidestKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.bottleneck
+            .cmp(&other.bottleneck)
+            .then_with(|| self.neg_hops.cmp(&other.neg_hops))
+            .then_with(|| self.sum_bw.cmp(&other.sum_bw))
+            .then_with(|| self.neg_max_load.cmp(&other.neg_max_load))
+            .then_with(|| self.neg_sum_load.cmp(&other.neg_sum_load))
+            .then_with(|| self.neg_nodes.cmp(&other.neg_nodes))
+    }
+}
+
+impl PartialOrd for WidestKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn edge_key(a: NodeId, b: NodeId, directed: bool) -> (NodeId, NodeId) {
+    if directed || a < b { (a, b) } else { (b, a) }
 }
 
 fn path_bottleneck(nodes: &[NodeId], edge_bw: &BTreeMap<(NodeId, NodeId), u64>) -> u64 {
@@ -65,6 +95,52 @@ fn path_bottleneck(nodes: &[NodeId], edge_bw: &BTreeMap<(NodeId, NodeId), u64>) 
         .map(|w| edge_bw[&(w[0], w[1])])
         .min()
         .unwrap_or(0)
+}
+
+fn build_max_bw_spanning_tree(
+    nodes: &[NodeId],
+    adj: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    edge_bw: &BTreeMap<(NodeId, NodeId), u64>,
+) -> (NodeId, BTreeMap<NodeId, NodeId>) {
+    // Root at the highest-capacity hub (degree and lower ID as deterministic tie-breakers).
+    let root = nodes
+        .iter()
+        .copied()
+        .max_by_key(|&u| {
+            let inc_bw: u64 = adj[&u]
+                .iter()
+                .map(|&v| {
+                    edge_bw
+                        .get(&(u, v))
+                        .copied()
+                        .unwrap_or(0)
+                        .min(edge_bw.get(&(v, u)).copied().unwrap_or(0))
+                })
+                .sum();
+            (inc_bw, adj[&u].len(), Reverse(u))
+        })
+        .expect("non-empty cluster");
+
+    let mut parent = BTreeMap::from([(root, root)]);
+    let mut visited = BTreeSet::from([root]);
+    let mut heap: BinaryHeap<(u64, Reverse<NodeId>, Reverse<NodeId>)> = BinaryHeap::new();
+    for &v in &adj[&root] {
+        let bw = edge_bw[&(root, v)].min(edge_bw[&(v, root)]);
+        heap.push((bw, Reverse(root), Reverse(v)));
+    }
+    while let Some((_, Reverse(u), Reverse(v))) = heap.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        parent.insert(v, u);
+        for &w in &adj[&v] {
+            if !visited.contains(&w) {
+                let bw = edge_bw[&(v, w)].min(edge_bw[&(w, v)]);
+                heap.push((bw, Reverse(v), Reverse(w)));
+            }
+        }
+    }
+    (root, parent)
 }
 
 fn tree_path(a: NodeId, b: NodeId, root: NodeId, parent: &BTreeMap<NodeId, NodeId>) -> Vec<NodeId> {
@@ -88,6 +164,27 @@ fn tree_path(a: NodeId, b: NodeId, root: NodeId, parent: &BTreeMap<NodeId, NodeI
     p
 }
 
+fn has_usable_edge(
+    src: NodeId,
+    dst: NodeId,
+    adj: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    edge_bw: &BTreeMap<(NodeId, NodeId), u64>,
+    forbidden: &BTreeSet<(NodeId, NodeId)>,
+    min_bw: u64,
+    directed: bool,
+) -> bool {
+    let out_ok = adj[&src]
+        .iter()
+        .any(|&v| !forbidden.contains(&edge_key(src, v, directed)) && edge_bw[&(src, v)] >= min_bw);
+    if !out_ok {
+        return false;
+    }
+    adj[&dst]
+        .iter()
+        .any(|&u| !forbidden.contains(&edge_key(u, dst, directed)) && edge_bw[&(u, dst)] >= min_bw)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_best_shortest_path(
     src: NodeId,
     dst: NodeId,
@@ -96,7 +193,11 @@ fn find_best_shortest_path(
     edge_load: &BTreeMap<(NodeId, NodeId), u64>,
     forbidden: &BTreeSet<(NodeId, NodeId)>,
     min_bw: u64,
+    directed: bool,
 ) -> Option<(Vec<NodeId>, u64)> {
+    if !has_usable_edge(src, dst, adj, edge_bw, forbidden, min_bw, directed) {
+        return None;
+    }
     let mut dist: BTreeMap<NodeId, usize> = BTreeMap::from([(src, 0)]);
     let mut q = VecDeque::from([src]);
     while let Some(u) = q.pop_front() {
@@ -105,7 +206,7 @@ fn find_best_shortest_path(
             break;
         }
         for &v in &adj[&u] {
-            if forbidden.contains(&undir(u, v)) || edge_bw[&(u, v)] < min_bw {
+            if forbidden.contains(&edge_key(u, v, directed)) || edge_bw[&(u, v)] < min_bw {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(e) = dist.entry(v) {
@@ -141,14 +242,15 @@ fn find_best_shortest_path(
                 if dist.get(&v).copied() != Some(d + 1) {
                     continue;
                 }
-                if forbidden.contains(&undir(u, v)) {
+                let ek = edge_key(u, v, directed);
+                if forbidden.contains(&ek) {
                     continue;
                 }
                 let bw = edge_bw[&(u, v)];
                 if bw < min_bw {
                     continue;
                 }
-                let load = edge_load.get(&undir(u, v)).copied().unwrap_or(0);
+                let load = edge_load.get(&ek).copied().unwrap_or(0);
                 let mut nodes = u_metric.nodes.clone();
                 nodes.push(v);
                 let cand = PathMetric {
@@ -169,6 +271,83 @@ fn find_best_shortest_path(
         }
     }
     best.remove(&dst).map(|m| (m.nodes, m.bottleneck))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_widest_path(
+    src: NodeId,
+    dst: NodeId,
+    adj: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    edge_bw: &BTreeMap<(NodeId, NodeId), u64>,
+    edge_load: &BTreeMap<(NodeId, NodeId), u64>,
+    forbidden: &BTreeSet<(NodeId, NodeId)>,
+    min_bw: u64,
+    max_hops: usize,
+    directed: bool,
+) -> Option<(Vec<NodeId>, u64)> {
+    if !has_usable_edge(src, dst, adj, edge_bw, forbidden, min_bw, directed) {
+        return None;
+    }
+    let start = WidestKey {
+        bottleneck: u64::MAX,
+        neg_hops: Reverse(0),
+        sum_bw: 0,
+        neg_max_load: Reverse(0),
+        neg_sum_load: Reverse(0),
+        neg_nodes: Reverse(vec![src]),
+    };
+    let mut best: BTreeMap<NodeId, WidestKey> = BTreeMap::from([(src, start.clone())]);
+    let mut heap = BinaryHeap::from([(start, src)]);
+    while let Some((cur, u)) = heap.pop() {
+        if let Some(known) = best.get(&u)
+            && cur < *known
+        {
+            continue;
+        }
+        if u == dst {
+            return Some((cur.neg_nodes.0, cur.bottleneck));
+        }
+        let hops = cur.neg_hops.0;
+        if hops >= max_hops {
+            continue;
+        }
+        for &v in &adj[&u] {
+            if cur.neg_nodes.0.contains(&v) {
+                continue;
+            }
+            let ek = edge_key(u, v, directed);
+            if forbidden.contains(&ek) {
+                continue;
+            }
+            let bw = edge_bw[&(u, v)];
+            if bw < min_bw {
+                continue;
+            }
+            let load = edge_load.get(&ek).copied().unwrap_or(0);
+            let mut next_nodes = cur.neg_nodes.0.clone();
+            next_nodes.push(v);
+            let cand = WidestKey {
+                bottleneck: cur.bottleneck.min(bw),
+                neg_hops: Reverse(hops + 1),
+                sum_bw: cur.sum_bw.saturating_add(bw),
+                neg_max_load: Reverse(cur.neg_max_load.0.max(load)),
+                neg_sum_load: Reverse(cur.neg_sum_load.0.saturating_add(load)),
+                neg_nodes: Reverse(next_nodes),
+            };
+            match best.get_mut(&v) {
+                Some(prev) if cand <= *prev => {}
+                Some(prev) => {
+                    *prev = cand.clone();
+                    heap.push((cand, v));
+                }
+                None => {
+                    best.insert(v, cand.clone());
+                    heap.push((cand, v));
+                }
+            }
+        }
+    }
+    None
 }
 
 type Cdg = FastMap<(NodeId, NodeId), Vec<(NodeId, NodeId)>>;
@@ -200,26 +379,129 @@ fn try_add_to_cdg(cdg: &mut Cdg, nodes: &[NodeId]) -> bool {
     for w in nodes.windows(3) {
         let e1 = (w[0], w[1]);
         let e2 = (w[1], w[2]);
-        if e1 == e2 || cdg_can_reach(cdg, e2, e1) {
-            for (from, to) in added.into_iter().rev() {
-                if let Some(list) = cdg.get_mut(&from)
-                    && list.last().copied() == Some(to)
-                {
-                    list.pop();
-                    if list.is_empty() {
-                        cdg.remove(&from);
-                    }
-                }
-            }
+        if e1 == e2 {
+            rollback_cdg(cdg, added);
             return false;
         }
-        let entry = cdg.entry(e1).or_default();
-        if !entry.contains(&e2) {
-            entry.push(e2);
-            added.push((e1, e2));
+        if cdg.get(&e1).is_some_and(|list| list.contains(&e2)) {
+            continue;
         }
+        if cdg_can_reach(cdg, e2, e1) {
+            rollback_cdg(cdg, added);
+            return false;
+        }
+        cdg.entry(e1).or_default().push(e2);
+        added.push((e1, e2));
     }
     true
+}
+
+fn rollback_cdg(cdg: &mut Cdg, added: Vec<((NodeId, NodeId), (NodeId, NodeId))>) {
+    for (from, to) in added.into_iter().rev() {
+        if let Some(list) = cdg.get_mut(&from)
+            && list.last().copied() == Some(to)
+        {
+            list.pop();
+            if list.is_empty() {
+                cdg.remove(&from);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_pair_candidates(
+    policy: RoutingPolicy,
+    a: NodeId,
+    b: NodeId,
+    adj: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    edge_bw: &BTreeMap<(NodeId, NodeId), u64>,
+    edge_load: &mut BTreeMap<(NodeId, NodeId), u64>,
+    directed: bool,
+) -> Vec<(Vec<NodeId>, u64)> {
+    let empty_forbidden = BTreeSet::new();
+    let (p0, opt_bw) = match policy {
+        RoutingPolicy::MaxBandwidth => find_widest_path(
+            a,
+            b,
+            adj,
+            edge_bw,
+            edge_load,
+            &empty_forbidden,
+            1,
+            MAX_HOPS as usize,
+            directed,
+        )
+        .expect("connected graph has path"),
+        RoutingPolicy::Ecmp | RoutingPolicy::Wcmp => {
+            if let Some(&bw) = edge_bw.get(&(a, b)) {
+                (vec![a, b], bw)
+            } else {
+                find_best_shortest_path(
+                    a,
+                    b,
+                    adj,
+                    edge_bw,
+                    edge_load,
+                    &empty_forbidden,
+                    1,
+                    directed,
+                )
+                .expect("connected graph has shortest path")
+            }
+        }
+    };
+    let p0_hops = p0.len() - 1;
+    let mut out = vec![(p0, opt_bw)];
+    if policy == RoutingPolicy::Ecmp && out[0].0.len() == 2 {
+        return out;
+    }
+    if out[0].0.len() > 2 {
+        for w in out[0].0.windows(2) {
+            *edge_load.entry(edge_key(w[0], w[1], directed)).or_insert(0) += 1;
+        }
+    }
+    let mut forbidden = BTreeSet::new();
+    for w in out[0].0.windows(2) {
+        forbidden.insert(edge_key(w[0], w[1], directed));
+    }
+    let min_bw = match policy {
+        RoutingPolicy::Ecmp => opt_bw,
+        RoutingPolicy::Wcmp | RoutingPolicy::MaxBandwidth => (opt_bw / 4).max(1),
+    };
+    let max_extra_hops = match policy {
+        RoutingPolicy::Ecmp => 0,
+        RoutingPolicy::Wcmp => 1,
+        RoutingPolicy::MaxBandwidth => 2,
+    };
+    while out.len() < MAX_ROUTE_PATHS {
+        let next = match policy {
+            RoutingPolicy::Ecmp => {
+                find_best_shortest_path(a, b, adj, edge_bw, edge_load, &forbidden, min_bw, directed)
+                    .filter(|(pk, bw)| pk.len() - 1 == p0_hops && *bw == opt_bw)
+            }
+            RoutingPolicy::Wcmp | RoutingPolicy::MaxBandwidth => find_widest_path(
+                a,
+                b,
+                adj,
+                edge_bw,
+                edge_load,
+                &forbidden,
+                min_bw,
+                p0_hops + max_extra_hops,
+                directed,
+            ),
+        };
+        let Some((pk, bw)) = next else {
+            break;
+        };
+        for w in pk.windows(2) {
+            forbidden.insert(edge_key(w[0], w[1], directed));
+            *edge_load.entry(edge_key(w[0], w[1], directed)).or_insert(0) += 1;
+        }
+        out.push((pk, bw));
+    }
+    out
 }
 
 impl Routes {
@@ -229,67 +511,57 @@ impl Routes {
         let nodes: Vec<NodeId> = adj.keys().copied().collect();
         let mut edge_bw: BTreeMap<(NodeId, NodeId), u64> = BTreeMap::new();
         for link in &c.links {
-            let bw = link.speed_mbps as u64;
-            *edge_bw.entry((link.a, link.b)).or_insert(0) += bw;
-            *edge_bw.entry((link.b, link.a)).or_insert(0) += bw;
+            *edge_bw.entry((link.a, link.b)).or_insert(0) += link.speed_a_to_b() as u64;
+            *edge_bw.entry((link.b, link.a)).or_insert(0) += link.speed_b_to_a() as u64;
         }
+        let is_asymmetric = edge_bw
+            .iter()
+            .any(|(&(u, v), &bw)| edge_bw.get(&(v, u)).copied() != Some(bw));
 
-        let root = nodes[0];
-        let mut parent = BTreeMap::from([(root, root)]);
-        let mut q = VecDeque::from([root]);
-        while let Some(n) = q.pop_front() {
-            for &p in &adj[&n] {
-                if let std::collections::btree_map::Entry::Vacant(e) = parent.entry(p) {
-                    e.insert(n);
-                    q.push_back(p);
-                }
-            }
-        }
+        let (root, parent) = build_max_bw_spanning_tree(&nodes, &adj, &edge_bw);
 
         let mut candidates: CandidateMap = BTreeMap::new();
         let mut edge_load: BTreeMap<(NodeId, NodeId), u64> = BTreeMap::new();
 
-        for (idx_a, &a) in nodes.iter().enumerate() {
-            candidates.insert((a, a), vec![(vec![a], u64::MAX)]);
-            for &b in &nodes[idx_a + 1..] {
-                if let Some(&bw) = edge_bw.get(&(a, b)) {
-                    candidates.insert((a, b), vec![(vec![a, b], bw)]);
-                    candidates.insert((b, a), vec![(vec![b, a], bw)]);
-                    continue;
-                }
-                let empty_forbidden = BTreeSet::new();
-                let (p0, opt_bw) =
-                    find_best_shortest_path(a, b, &adj, &edge_bw, &edge_load, &empty_forbidden, 1)
-                        .expect("connected graph has shortest path");
-                for w in p0.windows(2) {
-                    *edge_load.entry(undir(w[0], w[1])).or_insert(0) += 1;
-                }
-                let target_hops = p0.len() - 1;
-                let mut forbidden = BTreeSet::new();
-                for w in p0.windows(2) {
-                    forbidden.insert(undir(w[0], w[1]));
-                }
-                let mut fwd = vec![(p0, opt_bw)];
-                while fwd.len() < MAX_ROUTE_PATHS {
-                    let Some((pk, bw)) = find_best_shortest_path(
-                        a, b, &adj, &edge_bw, &edge_load, &forbidden, opt_bw,
-                    ) else {
-                        break;
-                    };
-                    if pk.len() - 1 != target_hops || bw != opt_bw {
-                        break;
+        if is_asymmetric {
+            for &a in &nodes {
+                candidates.insert((a, a), vec![(vec![a], u64::MAX)]);
+                for &b in &nodes {
+                    if a == b {
+                        continue;
                     }
-                    for w in pk.windows(2) {
-                        forbidden.insert(undir(w[0], w[1]));
-                    }
-                    fwd.push((pk, bw));
+                    let list = compute_pair_candidates(
+                        c.routing,
+                        a,
+                        b,
+                        &adj,
+                        &edge_bw,
+                        &mut edge_load,
+                        true,
+                    );
+                    candidates.insert((a, b), list);
                 }
-                let rev: Vec<(Vec<NodeId>, u64)> = fwd
-                    .iter()
-                    .map(|(p, bw)| (p.iter().copied().rev().collect(), *bw))
-                    .collect();
-                candidates.insert((a, b), fwd);
-                candidates.insert((b, a), rev);
+            }
+        } else {
+            for (idx_a, &a) in nodes.iter().enumerate() {
+                candidates.insert((a, a), vec![(vec![a], u64::MAX)]);
+                for &b in &nodes[idx_a + 1..] {
+                    let fwd = compute_pair_candidates(
+                        c.routing,
+                        a,
+                        b,
+                        &adj,
+                        &edge_bw,
+                        &mut edge_load,
+                        false,
+                    );
+                    let rev: Vec<(Vec<NodeId>, u64)> = fwd
+                        .iter()
+                        .map(|(p, bw)| (p.iter().copied().rev().collect(), *bw))
+                        .collect();
+                    candidates.insert((a, b), fwd);
+                    candidates.insert((b, a), rev);
+                }
             }
         }
 
@@ -352,7 +624,9 @@ impl Routes {
             raw_routes.insert((src, dst), vec![route]);
         }
 
-        // Pass 2: admit secondary ECMP paths across LASH layers without breaking acyclicity.
+        // Pass 2: admit secondary ECMP/WCMP/MaxBandwidth paths across LASH layers without breaking acyclicity.
+        // Secondary paths (`path_id > 0`) MUST use a transit VC (`vc >= 1` after compaction) even if 1-hop,
+        // because `FLAG_DIRECT` forbids nonzero `FLAG_PATH_MASK` on the wire.
         for (&(src, dst), cands) in &candidates {
             if src == dst || cands.len() <= 1 || used_escape.contains(&(src, dst)) {
                 continue;
@@ -375,8 +649,8 @@ impl Routes {
         // Compact transit layer indices into dense 1..=transit_vcs.
         let mut used_layers = BTreeSet::new();
         for list in raw_routes.values() {
-            for r in list {
-                if r.nodes.len() > 2 {
+            for (path_id, r) in list.iter().enumerate() {
+                if !(path_id == 0 && r.nodes.len() <= 2) {
                     used_layers.insert(r.vc);
                 }
             }
@@ -390,13 +664,11 @@ impl Routes {
         let mut routes = FastMap::with_capacity_and_hasher(raw_routes.len(), Default::default());
         let mut max_hops = 0usize;
         for (pair, mut list) in raw_routes {
-            for r in &mut list {
-                if r.nodes.len() > 2 {
+            for (path_id, r) in list.iter_mut().enumerate() {
+                if !(path_id == 0 && r.nodes.len() <= 2) {
                     r.vc = layer_map[&r.vc];
                 }
-            }
-            if let Some(primary) = list.first() {
-                max_hops = max_hops.max(primary.nodes.len().saturating_sub(1));
+                max_hops = max_hops.max(r.nodes.len().saturating_sub(1));
             }
             routes.insert(pair, list);
         }
@@ -405,6 +677,7 @@ impl Routes {
             routes,
             transit_vcs: used_layers.len(),
             max_hops,
+            routing: c.routing,
             digest: c.digest(),
             epoch: c.epoch,
         };
@@ -435,7 +708,11 @@ impl Routes {
         1 + self.transit_vcs
     }
 
-    /// Maximum hop count across all computed cluster paths.
+    pub fn routing_policy(&self) -> RoutingPolicy {
+        self.routing
+    }
+
+    /// Maximum hop count across all admitted cluster paths.
     pub fn max_hops(&self) -> usize {
         self.max_hops
     }
@@ -578,10 +855,15 @@ mod tests {
                     controller_a: "a".into(),
                     controller_b: "b".into(),
                     speed_mbps,
+                    speed_a_to_b_mbps: None,
+                    speed_b_to_a_mbps: None,
+                    streams: None,
+                    express: None,
                 })
                 .collect(),
             queue_depth: 4,
             timeout_ms: 1000,
+            routing: RoutingPolicy::Ecmp,
         }
     }
 
@@ -599,7 +881,7 @@ mod tests {
 
     #[test]
     fn chains_have_exact_hop_counts_and_single_transit_vc() {
-        for n in [3u32, 4, 8] {
+        for n in [3u32, 4, 8, 70] {
             let edges: Vec<(u32, u32)> = (0..n - 1).map(|i| (i, i + 1)).collect();
             let c = cluster(&edges, n);
             let r = Routes::new(&c).unwrap();
@@ -694,5 +976,97 @@ mod tests {
         assert_eq!(r.vc_count(), 1);
         assert_eq!(r.max_hops(), 1);
         r.verify_acyclic().unwrap();
+    }
+
+    #[test]
+    fn asymmetric_directional_ring_routes_each_direction_on_120g_half() {
+        let mut c = Cluster::ring(4, 1, 40_000, 16, 1000, 1).unwrap();
+        for l in &mut c.links {
+            l.speed_a_to_b_mbps = Some(120_000);
+            l.speed_b_to_a_mbps = Some(40_000);
+        }
+        let r = Routes::new(&c).unwrap();
+        assert_eq!(r.path(0, 2).unwrap(), [0, 1, 2]);
+        assert_eq!(r.routes(0, 2).unwrap()[0].bottleneck_mbps, 120_000);
+        assert_eq!(r.path(2, 0).unwrap(), [2, 3, 0]);
+        assert_eq!(r.routes(2, 0).unwrap()[0].bottleneck_mbps, 120_000);
+        r.verify_acyclic().unwrap();
+    }
+
+    #[test]
+    fn wcmp_and_max_bandwidth_policies_cover_mixed_speed_topologies() {
+        // WCMP on 80G + 40G ring admits both halves.
+        let mut wcmp = weighted_cluster(
+            &[(0, 1, 80000), (1, 2, 80000), (2, 3, 40000), (3, 0, 40000)],
+            4,
+        );
+        wcmp.routing = RoutingPolicy::Wcmp;
+        let rw = Routes::new(&wcmp).unwrap();
+        let pair_02 = rw.routes(0, 2).unwrap();
+        assert_eq!(pair_02.len(), 2);
+        assert_eq!(pair_02[0].nodes, [0, 1, 2]);
+        assert_eq!(pair_02[0].bottleneck_mbps, 80_000);
+        assert_eq!(pair_02[1].nodes, [0, 3, 2]);
+        assert_eq!(pair_02[1].bottleneck_mbps, 40_000);
+        rw.verify_acyclic().unwrap();
+
+        // MaxBandwidth prefers 2-hop 80G over 1-hop 10G direct link.
+        let mut mb2 = weighted_cluster(&[(0, 1, 10_000), (0, 2, 80_000), (2, 1, 80_000)], 3);
+        mb2.routing = RoutingPolicy::MaxBandwidth;
+        let rm2 = Routes::new(&mb2).unwrap();
+        assert_eq!(rm2.path(0, 1).unwrap(), [0, 2, 1]);
+        assert_eq!(rm2.routes(0, 1).unwrap()[0].bottleneck_mbps, 80_000);
+        rm2.verify_acyclic().unwrap();
+
+        // MaxBandwidth prefers 3-hop 80G over 2-hop 10G path and keeps secondary 1-hop paths on transit VC >= 1.
+        let mut mb3 = weighted_cluster(
+            &[
+                (0, 1, 10_000),
+                (1, 2, 10_000),
+                (0, 3, 80_000),
+                (3, 4, 80_000),
+                (4, 2, 80_000),
+            ],
+            5,
+        );
+        mb3.routing = RoutingPolicy::MaxBandwidth;
+        let rm3 = Routes::new(&mb3).unwrap();
+        assert_eq!(rm3.path(0, 2).unwrap(), [0, 3, 4, 2]);
+        assert_eq!(rm3.routes(0, 2).unwrap()[0].bottleneck_mbps, 80_000);
+        rm3.verify_acyclic().unwrap();
+
+        // Secondary 1-hop path must not receive vc = 0 (FLAG_DIRECT conflict).
+        let mut mb_sec = weighted_cluster(&[(0, 1, 20_000), (0, 2, 80_000), (2, 1, 80_000)], 3);
+        mb_sec.routing = RoutingPolicy::MaxBandwidth;
+        let rs = Routes::new(&mb_sec).unwrap();
+        let list = rs.routes(0, 1).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].nodes, [0, 2, 1]);
+        assert_eq!(list[1].nodes, [0, 1]);
+        assert!(list[1].vc >= 1, "secondary path must use transit VC >= 1");
+        rs.verify_acyclic().unwrap();
+    }
+
+    #[test]
+    fn torus_star_tree_and_skip_chain_verify_acyclic() {
+        let torus = Cluster::grid(4, 4, true, 1, 40_000, 16, 1000, 1).unwrap();
+        let rt = Routes::new(&torus).unwrap();
+        assert!(rt.transit_vc_count() >= 1 && rt.transit_vc_count() <= MAX_TRANSIT_VCS);
+        rt.verify_acyclic().unwrap();
+
+        let star = Cluster::star(20, 1, 40_000, 16, 1000, 1).unwrap();
+        let rs = Routes::new(&star).unwrap();
+        assert_eq!(rs.max_hops(), 2);
+        rs.verify_acyclic().unwrap();
+
+        let tree = Cluster::tree(15, 2, 1, 40_000, 16, 1000, 1).unwrap();
+        let rtr = Routes::new(&tree).unwrap();
+        assert_eq!(rtr.max_hops(), 6);
+        rtr.verify_acyclic().unwrap();
+
+        let skip = Cluster::skip_chain(8, 3, 1, 40_000, 16, 1000, 1).unwrap();
+        let rsk = Routes::new(&skip).unwrap();
+        assert!(rsk.max_hops() <= 3);
+        rsk.verify_acyclic().unwrap();
     }
 }

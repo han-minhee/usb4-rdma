@@ -274,6 +274,14 @@ impl StreamTransport for StreamLink {
         self.flush_tx()
     }
 
+    fn drain_tx_completions(&mut self) -> u64 {
+        let mut total = 0u64;
+        while let Some((_, bytes)) = self.completed.pop_front() {
+            total += bytes as u64;
+        }
+        total
+    }
+
     fn shutdown(&mut self) -> Result<()> {
         self.closed = true;
         Ok(())

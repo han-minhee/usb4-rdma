@@ -29,6 +29,7 @@
 #[doc(inline)]
 pub use usb4_rdma_core::{
     AccessFlags, BorrowedMr, ChecksumMode, CompletionQueue, ConnectionRequest, Context, DeviceAttr,
-    EndpointHandle, Error, FabricStats, Listener, MrRef, NodeId, OwnedMr, ProtectionDomain,
-    QueuePair, Result, WcOpcode, WcStatus, WorkCompletion, default_socket_path,
+    EndpointHandle, Error, FabricStats, LinkStats, Listener, MrRef, NodeId, OwnedMr,
+    ProtectionDomain, QueuePair, Result, RoutingPolicy, TransportKind, WcOpcode, WcStatus,
+    WorkCompletion, default_socket_path,
 };

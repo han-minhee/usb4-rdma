@@ -11,6 +11,14 @@ use super::route_table::*;
 use super::*;
 
 impl Fabric {
+    fn initial_hops(&self) -> u32 {
+        if self.routes.max_hops() < crate::protocol::DEFAULT_HOPS as usize {
+            crate::protocol::DEFAULT_HOPS
+        } else {
+            crate::protocol::MAX_HOPS
+        }
+    }
+
     pub fn try_send(&mut self, mut packet: Packet) -> Result<bool> {
         if self.failed {
             return Err(Error::Disconnected);
@@ -18,7 +26,7 @@ impl Fabric {
         if packet.header.source != self.node || packet.header.epoch != self.routes.epoch {
             return Err(Error::Protocol("local identity/epoch"));
         }
-        packet.header.hops = 64;
+        packet.header.hops = self.initial_hops();
         self.queue(packet)
     }
 
@@ -47,7 +55,7 @@ impl Fabric {
         if header.source != self.node || header.epoch != self.routes.epoch {
             return Err(Error::Protocol("local identity/epoch"));
         }
-        header.hops = 64;
+        header.hops = self.initial_hops();
         header.length = length as u32;
         header.flags &= !FLAG_ROUTING_MASK;
         header.validate()?;
@@ -149,7 +157,7 @@ impl Fabric {
             return Err(Error::Protocol("local identity/epoch"));
         }
         let length = buf.len();
-        header.hops = 64;
+        header.hops = self.initial_hops();
         header.length = length as u32;
         header.flags &= !FLAG_ROUTING_MASK;
         header.validate()?;
@@ -294,7 +302,7 @@ impl Fabric {
         }
         let p = &mut self.ports[port];
         p.pending_credit_return[class] += count;
-        if p.pending_credit_return[class] >= self.credit_threshold {
+        if p.pending_credit_return[class] >= p.credit_threshold {
             let flush = std::mem::take(&mut p.pending_credit_return[class]);
             self.credit(port, class, flush)?;
         }

@@ -4,7 +4,7 @@ use crate::{
     protocol::{CHUNK, FLAG_WITH_IMM, FrameHeader, MAX_ROUTE_PATHS, MAX_VCS, Packet},
 };
 use std::{collections::VecDeque, time::Instant};
-use usb4_stream_hal::StreamTransport;
+use usb4_stream_hal::{StreamTransport, TransportKind};
 
 use super::*;
 
@@ -21,6 +21,11 @@ impl std::fmt::Display for LinkFailureCause {
 
 pub(super) struct Port {
     pub(super) peer: NodeId,
+    pub(super) tx_speed_mbps: u32,
+    pub(super) rx_speed_mbps: u32,
+    pub(super) transport_kind: TransportKind,
+    pub(super) controller_group: u64,
+    pub(super) credit_threshold: usize,
     pub(super) cost_scale_fp: u64,
     pub(super) backend: Box<dyn StreamTransport>,
     pub(super) ready: bool,
@@ -61,6 +66,75 @@ impl Port {
             ((queued as u128).saturating_mul(self.cost_scale_fp as u128) >> 20) as u64
         }
     }
+
+    #[inline]
+    pub(super) fn speed_normalized_tx_bytes(&self) -> u64 {
+        ((self.data_tx_bytes as u128).saturating_mul(self.cost_scale_fp as u128) >> 20) as u64
+    }
+}
+
+pub(super) fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Build a deterministic smooth weighted round-robin (SWRR) index schedule.
+pub(super) fn build_swrr_schedule(weights: &[u32], max_len: usize) -> Vec<usize> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    if weights.len() == 1 {
+        return vec![0];
+    }
+    let mut g = 0u32;
+    for &w in weights {
+        g = gcd_u32(g, w.max(1));
+    }
+    let mut norm: Vec<i64> = weights
+        .iter()
+        .map(|&w| (w.max(1) / g.max(1)) as i64)
+        .collect();
+    let total: i64 = norm.iter().sum();
+    if total as usize > max_len {
+        let scale = (max_len as f64) / (total as f64);
+        norm = norm
+            .iter()
+            .map(|&w| ((w as f64) * scale).round().max(1.0) as i64)
+            .collect();
+        while norm.iter().sum::<i64>() as usize > max_len {
+            if let Some(idx) = norm
+                .iter()
+                .enumerate()
+                .filter(|&(_, &v)| v > 1)
+                .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
+                .map(|(i, _)| i)
+            {
+                norm[idx] -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let weight_sum: i64 = norm.iter().sum();
+    let total_len = (weight_sum as usize).max(weights.len());
+    let mut current = vec![0i64; norm.len()];
+    let mut schedule = Vec::with_capacity(total_len);
+    for _ in 0..total_len {
+        let mut best = 0usize;
+        for i in 0..norm.len() {
+            current[i] += norm[i];
+            if current[i] > current[best] {
+                best = i;
+            }
+        }
+        current[best] -= weight_sum;
+        schedule.push(best);
+    }
+    schedule
 }
 
 #[derive(Clone, Copy)]
@@ -73,24 +147,27 @@ pub(super) struct SelectedPort {
 
 #[derive(Default)]
 pub(super) struct BlockedHops {
-    pub(super) hops: [NodeId; 16],
-    pub(super) count: usize,
-    pub(super) overflow: bool,
+    bits: [u64; 4],
+    overflow: bool,
 }
 
 impl BlockedHops {
     #[inline]
     pub(super) fn is_blocked(&self, next_hop: Option<NodeId>) -> bool {
-        self.overflow || next_hop.is_some_and(|n| self.hops[..self.count].contains(&n))
+        self.overflow
+            || next_hop.is_some_and(|n| {
+                let idx = n as usize;
+                idx >= 256 || (self.bits[idx / 64] & (1u64 << (idx % 64))) != 0
+            })
     }
 
     #[inline]
     pub(super) fn record(&mut self, next_hop: Option<NodeId>) {
         if let Some(n) = next_hop
-            && self.count < self.hops.len()
+            && (n as usize) < 256
         {
-            self.hops[self.count] = n;
-            self.count += 1;
+            let idx = n as usize;
+            self.bits[idx / 64] |= 1u64 << (idx % 64);
         } else {
             self.overflow = true;
         }
@@ -148,13 +225,21 @@ pub(super) struct RouteTable {
     pub(super) num_vcs: usize,
     pub(super) peer_ports: FastMap<NodeId, Vec<usize>>,
     pub(super) peer_ports_flat: Vec<Vec<usize>>,
+    pub(super) peer_fast_count: FastMap<NodeId, usize>,
+    pub(super) peer_fast_count_flat: Vec<usize>,
+    pub(super) peer_stripe_schedule: FastMap<NodeId, Vec<usize>>,
+    pub(super) peer_stripe_schedule_flat: Vec<Vec<usize>>,
     pub(super) tx_routes: FastMap<(NodeId, NodeId, u8), (NodeId, u8)>,
     pub(super) rx_routes: FastMap<(NodeId, NodeId, u8), (NodeId, u8)>,
     pub(super) tx_path_counts: FastMap<(NodeId, NodeId), u8>,
+    pub(super) path_fast_count: FastMap<(NodeId, NodeId), u8>,
+    pub(super) path_stripe_schedule: FastMap<(NodeId, NodeId), Vec<u8>>,
     pub(super) route_stride: usize,
     pub(super) tx_routes_flat: Vec<Option<(NodeId, u8)>>,
     pub(super) rx_routes_flat: Vec<Option<(NodeId, u8)>>,
     pub(super) tx_path_counts_flat: Vec<u8>,
+    pub(super) path_fast_count_flat: Vec<u8>,
+    pub(super) path_stripe_schedule_flat: Vec<Vec<u8>>,
 }
 
 pub(super) fn port_ref<'a>(
@@ -240,6 +325,25 @@ impl RouteTable {
         }
     }
 
+    fn fast_path_count(&self, src: NodeId, dst: NodeId) -> usize {
+        let count = if let Some(pair) = self.flat_pair(src, dst) {
+            self.path_fast_count_flat[pair] as usize
+        } else {
+            self.path_fast_count.get(&(src, dst)).copied().unwrap_or(0) as usize
+        };
+        count.max(1)
+    }
+
+    fn path_schedule(&self, src: NodeId, dst: NodeId) -> &[u8] {
+        if let Some(pair) = self.flat_pair(src, dst) {
+            &self.path_stripe_schedule_flat[pair]
+        } else {
+            self.path_stripe_schedule
+                .get(&(src, dst))
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
     pub(super) fn peer_order(&self, peer: NodeId) -> Result<&[usize]> {
         if (peer as usize) < self.peer_ports_flat.len()
             && !self.peer_ports_flat[peer as usize].is_empty()
@@ -251,6 +355,25 @@ impl RouteTable {
                 .filter(|o| !o.is_empty())
                 .map(Vec::as_slice)
                 .ok_or(Error::Disconnected)
+        }
+    }
+
+    fn peer_fast_len(&self, peer: NodeId) -> usize {
+        let len = if (peer as usize) < self.peer_fast_count_flat.len() {
+            self.peer_fast_count_flat[peer as usize]
+        } else {
+            self.peer_fast_count.get(&peer).copied().unwrap_or(0)
+        };
+        len.max(1)
+    }
+
+    fn peer_schedule(&self, peer: NodeId) -> &[usize] {
+        if (peer as usize) < self.peer_stripe_schedule_flat.len() {
+            &self.peer_stripe_schedule_flat[peer as usize]
+        } else {
+            self.peer_stripe_schedule
+                .get(&peer)
+                .map_or(&[], Vec::as_slice)
         }
     }
 
@@ -267,9 +390,9 @@ impl RouteTable {
         header: &FrameHeader,
     ) -> Result<Option<SelectedPort>> {
         let data = header.kind.is_data_plane();
-        // Keep strictly ordered QP control/immediate frames pinned to one lane, while allowing
-        // request-keyed responses/requests (`Ack`, `Grant`, `RdmaWriteAck`, `RdmaReadReq`) to
-        // pick the lowest-queue-cost lane and avoid bulk head-of-line blocking.
+        // Keep strictly ordered QP control/immediate frames pinned to one fast lane, while
+        // allowing request-keyed responses/requests (`Ack`, `Grant`, `RdmaWriteAck`, `RdmaReadReq`)
+        // to pick the lowest-queue-cost lane and avoid bulk head-of-line blocking.
         let ordered_on_link = header.connection != 0
             && (matches!(
                 header.kind,
@@ -301,8 +424,11 @@ impl RouteTable {
                 unreachable!()
             }
             if !data {
+                let fast_paths = self
+                    .fast_path_count(node, header.destination)
+                    .min(path_count);
                 let path_id = if header.connection != 0 {
-                    (header.connection as usize) % path_count
+                    (header.connection as usize) % fast_paths
                 } else {
                     0
                 };
@@ -310,8 +436,9 @@ impl RouteTable {
                     .tx_route(node, header.destination, path_id)
                     .ok_or_else(|| Error::Config("unknown route".into()))?;
                 let order = self.peer_order(next)?;
-                let count = order.len();
-                let fixed = ordered_on_link.then_some((header.connection % count as u64) as usize);
+                let fast_count = self.peer_fast_len(next).min(order.len());
+                let fixed =
+                    ordered_on_link.then_some((header.connection % fast_count as u64) as usize);
                 let mut selected = None;
                 let mut score = (u64::MAX, u64::MAX);
                 for (ordinal, &port_idx) in order.iter().enumerate() {
@@ -324,7 +451,7 @@ impl RouteTable {
                         continue;
                     }
                     let cost = p.weighted_queue_cost(self.num_vcs);
-                    let candidate = (cost, p.data_tx_bytes);
+                    let candidate = (cost, p.speed_normalized_tx_bytes());
                     if candidate < score {
                         score = candidate;
                         selected = Some(port_idx);
@@ -361,9 +488,18 @@ impl RouteTable {
             } else {
                 0
             };
-            let pref_path = if multi { chunk_idx % path_count } else { 0 };
+            let path_sched = self.path_schedule(node, header.destination);
+            let pref_path = if multi && !path_sched.is_empty() {
+                path_sched[chunk_idx % path_sched.len()] as usize
+            } else {
+                0
+            };
+            let fast_paths = self
+                .fast_path_count(node, header.destination)
+                .min(path_count);
             let fixed_path = (!multi && header.connection != 0)
-                .then_some((header.connection as usize) % path_count);
+                .then_some((header.connection as usize) % fast_paths);
+            let path_sched_len = path_sched.len().max(1);
             let mut selected = None;
             let mut score = (true, true, true, u64::MAX, u64::MAX);
             for path_id in 0..path_count {
@@ -374,11 +510,12 @@ impl RouteTable {
                     .tx_route(node, header.destination, path_id)
                     .ok_or_else(|| Error::Config("unknown route".into()))?;
                 let order = self.peer_order(next)?;
-                let count = order.len();
+                let fast_count = self.peer_fast_len(next).min(order.len());
                 let fixed_link =
-                    ordered_on_link.then_some((header.connection % count as u64) as usize);
-                let pref_link = if multi {
-                    (chunk_idx / path_count) % count
+                    ordered_on_link.then_some((header.connection % fast_count as u64) as usize);
+                let peer_sched = self.peer_schedule(next);
+                let pref_link = if multi && !peer_sched.is_empty() {
+                    peer_sched[(chunk_idx / path_sched_len) % peer_sched.len()]
                 } else {
                     0
                 };
@@ -398,7 +535,7 @@ impl RouteTable {
                         multi && path_id != pref_path,
                         multi && ordinal != pref_link,
                         cost,
-                        p.data_tx_bytes,
+                        p.speed_normalized_tx_bytes(),
                     );
                     if candidate < score {
                         score = candidate;
@@ -429,10 +566,11 @@ impl RouteTable {
             return Err(Error::Protocol("incorrect traffic class"));
         }
         let order = self.peer_order(next)?;
-        let count = order.len();
-        let fixed = ordered_on_link.then_some((header.connection % count as u64) as usize);
-        let stripe = (data && header.total > CHUNK as u64)
-            .then_some((header.offset as usize / CHUNK) % count);
+        let fast_count = self.peer_fast_len(next).min(order.len());
+        let fixed = ordered_on_link.then_some((header.connection % fast_count as u64) as usize);
+        let peer_sched = self.peer_schedule(next);
+        let stripe = (data && header.total > CHUNK as u64 && !peer_sched.is_empty())
+            .then(|| peer_sched[(header.offset as usize / CHUNK) % peer_sched.len()]);
         let mut selected = None;
         let mut score = (true, true, u64::MAX, u64::MAX);
         for (ordinal, &port_idx) in order.iter().enumerate() {
@@ -454,7 +592,7 @@ impl RouteTable {
                 credit_stalled,
                 stripe.is_some_and(|preferred| ordinal != preferred),
                 cost,
-                p.data_tx_bytes,
+                p.speed_normalized_tx_bytes(),
             );
             if candidate < score {
                 score = candidate;

@@ -11,6 +11,7 @@ fn link_pair() -> (StreamLink, StreamLink) {
     let caps = |peer| LinkCapabilities {
         peer,
         speed_mbps: 40000,
+        rx_speed_mbps: 0,
         controller_group: 0,
         transport_kind: TransportKind::Emulated,
         kernel_copies: false,
@@ -24,33 +25,37 @@ fn link_pair() -> (StreamLink, StreamLink) {
     )
 }
 
-fn link_pair_between(a_peer: NodeId, b_peer: NodeId, group: u64) -> (StreamLink, StreamLink) {
-    let (a, b) = UnixStream::pair().unwrap();
-    a.set_nonblocking(true).unwrap();
-    b.set_nonblocking(true).unwrap();
-    let caps = |peer| LinkCapabilities {
-        peer,
-        speed_mbps: 40000,
-        controller_group: group,
-        transport_kind: TransportKind::Emulated,
-        kernel_copies: false,
-        fixed_buffers: false,
-        sqpoll: false,
-        zero_copy_dma: false,
-    };
-    (
-        StreamLink::new(Box::new(a), caps(b_peer)),
-        StreamLink::new(Box::new(b), caps(a_peer)),
-    )
-}
-
 fn build_cluster_fabrics(c: &Cluster) -> Vec<Fabric> {
     let n = c.nodes.len();
     let mut per_node: Vec<Vec<Box<dyn StreamTransport>>> = (0..n).map(|_| Vec::new()).collect();
     for (idx, l) in c.links.iter().enumerate() {
-        let (la, lb) = link_pair_between(l.a, l.b, idx as u64);
-        per_node[l.a as usize].push(Box::new(la));
-        per_node[l.b as usize].push(Box::new(lb));
+        let (sa, sb) = UnixStream::pair().unwrap();
+        sa.set_nonblocking(true).unwrap();
+        sb.set_nonblocking(true).unwrap();
+        let caps_a = LinkCapabilities {
+            peer: l.b,
+            speed_mbps: l.speed_a_to_b(),
+            rx_speed_mbps: l.speed_b_to_a(),
+            controller_group: idx as u64,
+            transport_kind: TransportKind::Emulated,
+            kernel_copies: false,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        };
+        let caps_b = LinkCapabilities {
+            peer: l.a,
+            speed_mbps: l.speed_b_to_a(),
+            rx_speed_mbps: l.speed_a_to_b(),
+            controller_group: idx as u64,
+            transport_kind: TransportKind::Emulated,
+            kernel_copies: false,
+            fixed_buffers: false,
+            sqpoll: false,
+            zero_copy_dma: false,
+        };
+        per_node[l.a as usize].push(Box::new(StreamLink::new(Box::new(sa), caps_a)));
+        per_node[l.b as usize].push(Box::new(StreamLink::new(Box::new(sb), caps_b)));
     }
     let mut fabrics: Vec<Fabric> = c
         .nodes
@@ -95,9 +100,14 @@ fn pair_cluster(timeout_ms: u64) -> Cluster {
             controller_a: "c0".into(),
             controller_b: "c1".into(),
             speed_mbps: 40000,
+            speed_a_to_b_mbps: None,
+            speed_b_to_a_mbps: None,
+            streams: None,
+            express: None,
         }],
         queue_depth: 4,
         timeout_ms,
+        routing: crate::config::RoutingPolicy::Ecmp,
     }
 }
 
@@ -112,6 +122,10 @@ fn bonded_pair_cluster(timeout_ms: u64) -> Cluster {
         controller_a: "c1".into(),
         controller_b: "c1".into(),
         speed_mbps: 40000,
+        speed_a_to_b_mbps: None,
+        speed_b_to_a_mbps: None,
+        streams: None,
+        express: None,
     });
     c
 }
@@ -365,6 +379,10 @@ fn stripes_64k_across_two_controllers() {
         controller_a: "c0".into(),
         controller_b: "c0".into(),
         speed_mbps: 40000,
+        speed_a_to_b_mbps: None,
+        speed_b_to_a_mbps: None,
+        streams: None,
+        express: None,
     });
     c.links.push(Link {
         id: "l3".into(),
@@ -375,6 +393,10 @@ fn stripes_64k_across_two_controllers() {
         controller_a: "c1".into(),
         controller_b: "c1".into(),
         speed_mbps: 40000,
+        speed_a_to_b_mbps: None,
+        speed_b_to_a_mbps: None,
+        streams: None,
+        express: None,
     });
     // Reorder c.links so same-controller links sit adjacent: [c0, c0, c1, c1] -> ports [0, 1, 2, 3].
     c.links.swap(1, 2);
@@ -385,6 +407,7 @@ fn stripes_64k_across_two_controllers() {
         let caps = |p, g| LinkCapabilities {
             peer: p,
             speed_mbps: 40000,
+            rx_speed_mbps: 0,
             controller_group: g,
             transport_kind: TransportKind::Emulated,
             kernel_copies: false,
@@ -534,10 +557,15 @@ fn cut_through_forwards_multi_hop_chain_without_queuing() {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             })
             .collect(),
         queue_depth: 16,
         timeout_ms: 2000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let mut fabrics = build_cluster_fabrics(&c);
     let now = Instant::now();
@@ -629,10 +657,15 @@ fn expired_hop_limit_rejected_on_relay() {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             })
             .collect(),
         queue_depth: 8,
         timeout_ms: 2000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let mut fabrics = build_cluster_fabrics(&c);
     let now = Instant::now();
@@ -676,10 +709,15 @@ fn stalled_transit_vc_never_blocks_direct_vc() {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             })
             .collect(),
         queue_depth: 4,
         timeout_ms: 2000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let mut fabrics = build_cluster_fabrics(&c);
     let now = Instant::now();
@@ -798,10 +836,15 @@ fn test_topology(edges: Vec<(NodeId, NodeId)>) -> Cluster {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             })
             .collect(),
         queue_depth: 4,
         timeout_ms: 4000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     }
 }
 
@@ -960,6 +1003,10 @@ fn bonded_chain_stripes_across_parallel_links_per_hop() {
                 controller_a: format!("ctrl{lane}"),
                 controller_b: format!("ctrl{lane}"),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             });
         }
     }
@@ -974,6 +1021,7 @@ fn bonded_chain_stripes_across_parallel_links_per_hop() {
         links,
         queue_depth: 8,
         timeout_ms: 4000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let mut fabrics = build_cluster_fabrics(&c);
     let base = Instant::now();
@@ -1052,10 +1100,15 @@ fn ring_ecmp_keeps_per_connection_ack_and_write_imm_on_same_path() {
                 controller_a: "c0".into(),
                 controller_b: "c1".into(),
                 speed_mbps: 40000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             })
             .collect(),
         queue_depth: 16,
         timeout_ms: 4000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let mut fabrics = build_cluster_fabrics(&c);
     let base = Instant::now();
@@ -1187,6 +1240,10 @@ fn hybrid_transport_priority_orders_native_before_usb4_ip() {
                 controller_a: "ip".into(),
                 controller_b: "ip".into(),
                 speed_mbps: 40_000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             },
             Link {
                 id: "rdma0".into(),
@@ -1197,16 +1254,22 @@ fn hybrid_transport_priority_orders_native_before_usb4_ip() {
                 controller_a: "rdma".into(),
                 controller_b: "rdma".into(),
                 speed_mbps: 40_000,
+                speed_a_to_b_mbps: None,
+                speed_b_to_a_mbps: None,
+                streams: None,
+                express: None,
             },
         ],
         queue_depth: 16,
         timeout_ms: 2000,
+        routing: crate::config::RoutingPolicy::Ecmp,
     };
     let (sa0, _sb0) = UnixStream::pair().unwrap();
     let (sa1, _sb1) = UnixStream::pair().unwrap();
     let caps_ip = LinkCapabilities {
         peer: 1,
         speed_mbps: 40_000,
+        rx_speed_mbps: 0,
         controller_group: 1,
         transport_kind: TransportKind::Usb4Ip,
         kernel_copies: true,
@@ -1217,6 +1280,7 @@ fn hybrid_transport_priority_orders_native_before_usb4_ip() {
     let caps_rdma = LinkCapabilities {
         peer: 1,
         speed_mbps: 40_000,
+        rx_speed_mbps: 0,
         controller_group: 2,
         transport_kind: TransportKind::ThunderboltRdma,
         kernel_copies: false,
@@ -1236,4 +1300,301 @@ fn hybrid_transport_priority_orders_native_before_usb4_ip() {
     // Port 1 (ThunderboltRdma) must be ordered ahead of port 0 (Usb4Ip).
     assert_eq!(fabric.route_table.peer_ports[&1], vec![1, 0]);
     assert!(fabric.ports[1].cost_scale_fp < fabric.ports[0].cost_scale_fp);
+}
+
+#[test]
+fn mixed_speed_bond_stripes_proportionally_and_pins_ordered_control() {
+    let mut c = pair_cluster(2000);
+    c.queue_depth = 24;
+    c.links[0].speed_mbps = 80_000;
+    c.links.push(Link {
+        id: "slow".into(),
+        a: 0,
+        b: 1,
+        endpoint_a: "e2".into(),
+        endpoint_b: "e3".into(),
+        controller_a: "c1".into(),
+        controller_b: "c1".into(),
+        speed_mbps: 20_000,
+        speed_a_to_b_mbps: None,
+        speed_b_to_a_mbps: None,
+        streams: None,
+        express: None,
+    });
+    let mut fabrics = build_cluster_fabrics(&c);
+    let base = Instant::now();
+
+    // Ordered RTS and small immediate writes must pin strictly to the 80G fast link (port 0).
+    for req in 1..=6u64 {
+        let mut rts = FrameHeader::control(Kind::Rts, 0, 1, c.epoch);
+        rts.connection = req;
+        rts.request = req;
+        assert!(
+            fabrics[0]
+                .try_send_direct_at(rts, 0, base, &mut |_| Ok(()))
+                .unwrap()
+        );
+        let mut imm = FrameHeader::control(Kind::RdmaWrite, 0, 1, c.epoch);
+        imm.connection = req;
+        imm.request = 100 + req;
+        imm.flags = FLAG_WITH_IMM;
+        imm.total = 256;
+        assert!(
+            fabrics[0]
+                .try_send_direct_at(imm, 256, base, &mut |b| {
+                    b.fill(req as u8);
+                    Ok(())
+                })
+                .unwrap()
+        );
+    }
+    assert_eq!(fabrics[0].ports[1].data_tx_bytes, 0);
+    assert!(fabrics[0].ports[1].control.is_empty());
+
+    // Settle the ordered immediate writes before measuring proportional bulk SWRR striping.
+    let mut imm_recv = 0usize;
+    for step in 0..40 {
+        let t = base + Duration::from_millis(step);
+        fabrics[0].poll_at(t).unwrap();
+        fabrics[0].flush_tx().unwrap();
+        fabrics[1]
+            .poll_and_deliver_at(t, |h, _| {
+                if h.kind == Kind::RdmaWrite {
+                    imm_recv += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        fabrics[1].flush_tx().unwrap();
+        if imm_recv == 6 && fabrics[0].ports[0].credits[0] >= 20 {
+            break;
+        }
+    }
+    assert_eq!(imm_recv, 6);
+
+    // Multi-chunk bulk transfer should stripe roughly 4:1 across 80G vs 20G via SWRR.
+    let chunks = 20usize;
+    let total = (chunks * CHUNK) as u64;
+    let mut sent = 0usize;
+    let mut recv = 0usize;
+    for step in 0..800 {
+        let t = base + Duration::from_millis(step);
+        while sent < chunks {
+            let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 1, c.epoch);
+            h.connection = 99;
+            h.request = 99;
+            h.offset = (sent * CHUNK) as u64;
+            h.total = total;
+            if fabrics[0]
+                .try_send_direct_at(h, CHUNK, t, &mut |b| {
+                    b.fill(0x42);
+                    Ok(())
+                })
+                .unwrap()
+            {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        fabrics[0].poll_at(t).unwrap();
+        fabrics[0].flush_tx().unwrap();
+        fabrics[1]
+            .poll_and_deliver_at(t, |h, _| {
+                if h.request == 99 {
+                    recv += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        fabrics[1].flush_tx().unwrap();
+        if recv == chunks {
+            break;
+        }
+    }
+    assert_eq!(recv, chunks);
+    let counts: Vec<(u64, u64)> = fabrics[0].link_payload_bytes().collect();
+    assert!(
+        counts[0].0 >= counts[1].0 * 3,
+        "expected ~4:1 striping across 80G/20G, got {counts:?}"
+    );
+    assert!(
+        counts[1].0 > 0,
+        "slow link should carry proportional bulk chunks"
+    );
+}
+
+#[test]
+fn wcmp_unequal_speed_ring_stripes_proportionally_without_deadlock() {
+    let mut c = Cluster::ring(4, 1, 80_000, 16, 4000, 21).unwrap();
+    c.routing = crate::config::RoutingPolicy::Wcmp;
+    // Lower half (0-3-2) runs at 40G while upper half (0-1-2) runs at 80G.
+    c.links[2].speed_mbps = 40_000;
+    c.links[3].speed_mbps = 40_000;
+    let mut fabrics = build_cluster_fabrics(&c);
+    let base = Instant::now();
+
+    // Control stays pinned to the 80G primary path (path 0).
+    let mut rts = FrameHeader::control(Kind::Rts, 0, 2, c.epoch);
+    rts.connection = 1;
+    rts.request = 1;
+    assert!(
+        fabrics[0]
+            .try_send_direct_at(rts, 0, base, &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(fabrics[0].ports[0].data_tx_bytes == 0);
+
+    let chunks = 12usize;
+    let total = (chunks * CHUNK) as u64;
+    let mut sent = 0usize;
+    let mut recv = 0usize;
+    let mut path_hits = [0usize; 2];
+    for step in 0..800 {
+        let t = base + Duration::from_millis(step);
+        while sent < chunks {
+            let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 2, c.epoch);
+            h.connection = 5;
+            h.request = 50;
+            h.offset = (sent * CHUNK) as u64;
+            h.total = total;
+            if fabrics[0]
+                .try_send_direct_at(h, CHUNK, t, &mut |b| {
+                    b.fill(0x55);
+                    Ok(())
+                })
+                .unwrap()
+            {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        for (idx, f) in fabrics.iter_mut().enumerate() {
+            if idx == 2 {
+                f.poll_and_deliver_at(t, |h, _| {
+                    if h.request == 50 {
+                        path_hits[h.route_path()] += 1;
+                        recv += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                f.poll_at(t).unwrap();
+            }
+            f.flush_tx().unwrap();
+        }
+        if recv == chunks {
+            break;
+        }
+    }
+    assert_eq!(recv, chunks);
+    assert_eq!(
+        path_hits,
+        [8, 4],
+        "expected 2:1 WCMP split on 80G vs 40G ring halves"
+    );
+}
+
+#[test]
+fn daisy_chains_16_and_70_nodes_deliver_end_to_end() {
+    for nodes in [16usize, 70usize] {
+        let c = Cluster::chain(nodes, 1, 40_000, 8, 60_000, 30 + nodes as u64).unwrap();
+        let mut fabrics = build_cluster_fabrics(&c);
+        let dst = (nodes - 1) as NodeId;
+        let base = Instant::now();
+        let mut h = FrameHeader::control(Kind::RdmaWrite, 0, dst, c.epoch);
+        h.connection = 1;
+        h.request = 7;
+        h.total = 128;
+        assert!(
+            fabrics[0]
+                .try_send_direct_at(h, 128, base, &mut |b| {
+                    b.fill(0x9A);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let expected_initial_hops = if nodes - 1 < 64 { 64 } else { 255 };
+        let mut got_hops = None;
+        for step in 0..(nodes * 6 + 100) {
+            let t = base + Duration::from_millis(step as u64);
+            for (idx, f) in fabrics.iter_mut().enumerate() {
+                if idx == dst as usize {
+                    f.poll_and_deliver_at(t, |hdr, data| {
+                        assert_eq!(hdr.source, 0);
+                        assert_eq!(data, &[0x9A; 128]);
+                        got_hops = Some(hdr.hops);
+                        Ok(())
+                    })
+                    .unwrap();
+                } else {
+                    f.poll_at(t).unwrap();
+                }
+                f.flush_tx().unwrap();
+            }
+            if got_hops.is_some() {
+                break;
+            }
+        }
+        // Only intermediate relays (nodes - 2) decrement hops; origin does not.
+        assert_eq!(
+            got_hops,
+            Some(expected_initial_hops - (nodes as u32 - 2)),
+            "nodes={nodes}"
+        );
+    }
+}
+
+#[test]
+fn star_20_leaf_hub_forwards_under_credit_pressure() {
+    let c = Cluster::star(21, 1, 40_000, 4, 10_000, 55).unwrap();
+    let mut fabrics = build_cluster_fabrics(&c);
+    let base = Instant::now();
+    // Each leaf i in 1..=20 sends 2 frames to leaf ((i % 20) + 1) through hub 0.
+    let mut sent = [0usize; 21];
+    let mut recv = 0usize;
+    for step in 0..800 {
+        let t = base + Duration::from_millis(step);
+        for src in 1..=20u32 {
+            let dst = (src % 20) + 1;
+            while sent[src as usize] < 2 {
+                let mut h = FrameHeader::control(Kind::RdmaWrite, src, dst, c.epoch);
+                h.connection = u64::from(src);
+                h.request = (sent[src as usize] + 1) as u64;
+                h.total = 1024;
+                if fabrics[src as usize]
+                    .try_send_direct_at(h, 1024, t, &mut |b| {
+                        b.fill(src as u8);
+                        Ok(())
+                    })
+                    .unwrap()
+                {
+                    sent[src as usize] += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        for (idx, f) in fabrics.iter_mut().enumerate() {
+            if idx == 0 {
+                f.poll_at(t).unwrap();
+            } else {
+                f.poll_and_deliver_at(t, |hdr, data| {
+                    assert_eq!(hdr.destination as usize, idx);
+                    assert_eq!(data.len(), 1024);
+                    assert!(data.iter().all(|&b| b == hdr.source as u8));
+                    recv += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            f.flush_tx().unwrap();
+        }
+        if recv == 40 {
+            break;
+        }
+    }
+    assert_eq!(recv, 40);
 }

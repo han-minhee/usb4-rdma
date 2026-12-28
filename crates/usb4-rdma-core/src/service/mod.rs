@@ -567,6 +567,16 @@ impl Service {
                                 payload.extend_from_slice(&tx.to_le_bytes());
                                 payload.extend_from_slice(&rx.to_le_bytes());
                             }
+                        } else if d.flags == STATS_LINKS_V2 {
+                            let stats = self.fabric.link_stats_v2();
+                            if stats.len() > WINDOW / LINK_STATS_V2_BYTES {
+                                self.state.complete(ci, si, d, STATUS_GENERAL_ERR)?;
+                                continue;
+                            }
+                            payload.reserve_exact(stats.len() * LINK_STATS_V2_BYTES);
+                            for stat in &stats {
+                                payload.extend_from_slice(&encode_link_stats_v2(stat));
+                            }
                         }
                         let (oob_enabled, oob_tx_packets, oob_rx_packets) =
                             match self.state.oob.as_ref() {
@@ -768,19 +778,20 @@ impl Service {
             return Ok(false);
         }
         let mut progress = false;
-        let mut blocked = [0; 64];
-        let mut blocked_count = 0;
+        let mut blocked = [0u64; 4];
         let mut blocked_overflow = false;
         for _ in 0..outgoing.len() {
             let h = outgoing.pop_front().expect("bounded queue iteration");
-            if blocked_overflow || blocked[..blocked_count].contains(&h.destination) {
+            let dst = h.destination as usize;
+            let is_blocked =
+                blocked_overflow || dst >= 256 || (blocked[dst / 64] & (1u64 << (dst % 64))) != 0;
+            if is_blocked {
                 outgoing.push_back(h);
             } else if fabric.try_send_direct_at(h, 0, now, &mut |_| Ok(()))? {
                 progress = true;
             } else {
-                if blocked_count < blocked.len() {
-                    blocked[blocked_count] = h.destination;
-                    blocked_count += 1;
+                if dst < 256 {
+                    blocked[dst / 64] |= 1u64 << (dst % 64);
                 } else {
                     blocked_overflow = true;
                 }

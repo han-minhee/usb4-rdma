@@ -314,6 +314,8 @@ mod tests {
             tx_gbps: Some(40.0),
             rx_raw_ceiling_gbytes_sec: Some(2.5),
             tx_raw_ceiling_gbytes_sec: Some(5.0),
+            router_depth: Some(1),
+            asymmetric: true,
         }];
         let services = vec![
             Service {
@@ -323,6 +325,11 @@ mod tests {
                 protocol_version: Some(1),
                 supported: true,
                 negotiated_speed: None,
+                rx_gbps: None,
+                tx_gbps: None,
+                rx_lanes: None,
+                tx_lanes: None,
+                router_depth: Some(1),
                 peer_uuid: None,
                 controller: Some("/sys/devices/pci0000:00/0000:00:08.3".into()),
             },
@@ -333,6 +340,11 @@ mod tests {
                 protocol_version: Some(1),
                 supported: true,
                 negotiated_speed: None,
+                rx_gbps: None,
+                tx_gbps: None,
+                rx_lanes: None,
+                tx_lanes: None,
+                router_depth: Some(1),
                 peer_uuid: None,
                 controller: Some("/sys/devices/pci0000:00/0000:00:08.3".into()),
             },

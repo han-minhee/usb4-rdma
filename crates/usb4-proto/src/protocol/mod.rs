@@ -59,9 +59,13 @@ pub const FLAG_EAGER: u32 = 1 << 1;
 
 pub const EAGER_INLINE_MAX: usize = 32 * 1024;
 
+pub const DEFAULT_HOPS: u32 = 64;
+
+pub const MAX_HOPS: u32 = 255;
+
 pub const MAX_ROUTE_PATHS: usize = 4;
 
-pub const MAX_TRANSIT_VCS: usize = 4;
+pub const MAX_TRANSIT_VCS: usize = 7;
 
 pub const MAX_VCS: usize = 1 + MAX_TRANSIT_VCS;
 
@@ -210,7 +214,7 @@ impl FrameHeader {
             flags: 0,
             source,
             destination,
-            hops: 64,
+            hops: DEFAULT_HOPS,
             tag_or_imm: 0,
             epoch,
             connection: 0,
@@ -224,7 +228,7 @@ impl FrameHeader {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.hops == 0 || self.hops > 64 {
+        if self.hops == 0 || self.hops > MAX_HOPS {
             return Err(Error::Protocol("hop limit"));
         }
         if (self.flags & FLAG_DIRECT) != 0 && (self.flags & (FLAG_PATH_MASK | FLAG_VC_MASK)) != 0 {

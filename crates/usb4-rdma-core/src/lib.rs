@@ -4,11 +4,13 @@
 compile_error!("usb4-rdma requires Linux or macOS host interfaces");
 
 pub mod config;
+pub mod discovery;
 pub(crate) mod fast_hash;
 pub mod pool;
 pub mod rdma;
 
 pub use usb4_proto::{Error, NodeId, Result, protocol, reassembly};
+pub use usb4_stream_hal::TransportKind;
 
 mod context;
 mod fabric;
@@ -21,7 +23,10 @@ mod qp;
 mod service;
 pub mod tagged;
 
-pub use context::{CompletionQueue, Context, FabricStats, ProtectionDomain, default_socket_path};
+pub use config::RoutingPolicy;
+pub use context::{
+    CompletionQueue, Context, FabricStats, LinkStats, ProtectionDomain, default_socket_path,
+};
 pub use fabric::{
     ChecksumMode, Fabric, LinkFailure, LinkFailureCause, Route, Routes, USB4_MAX_ROUTERS,
 };

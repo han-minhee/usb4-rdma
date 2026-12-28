@@ -155,7 +155,12 @@ pub(super) fn unpack_request(
 
 #[inline]
 pub(super) fn compact_common_ok(h: &FrameHeader) -> Option<(u16, u16, u32, u32)> {
-    if h.source >= 64 || h.destination >= 64 || h.hops == 0 || h.hops > 64 || h.length > 0xF_FFFF {
+    if h.source >= 64
+        || h.destination >= 64
+        || h.hops == 0
+        || h.hops > MAX_HOPS
+        || h.length > 0xF_FFFF
+    {
         return None;
     }
     let epoch = u16::try_from(h.epoch).ok()?;

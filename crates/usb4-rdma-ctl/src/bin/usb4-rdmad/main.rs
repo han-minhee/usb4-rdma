@@ -8,11 +8,31 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use usb4_rdma_core::{ChecksumMode, Service};
+use usb4_rdma_core::{ChecksumMode, RoutingPolicy, Service};
 use usb4_rdma_ctl::common::{parse_byte_size_usize, resolve_socket};
 #[cfg(unix)]
 use usb4_rdma_ctl::lifecycle;
 use usb4_stream_hal::usb4_ip;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RoutingArg {
+    /// Equal-cost multi-path striping across shortest paths.
+    Ecmp,
+    /// Bandwidth-weighted multi-path striping across shortest/widest paths.
+    Wcmp,
+    /// Maximize directional bottleneck bandwidth (may pick higher-speed multi-hop paths).
+    MaxBandwidth,
+}
+
+impl RoutingArg {
+    const fn policy(self) -> RoutingPolicy {
+        match self {
+            Self::Ecmp => RoutingPolicy::Ecmp,
+            Self::Wcmp => RoutingPolicy::Wcmp,
+            Self::MaxBandwidth => RoutingPolicy::MaxBandwidth,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ChecksumArg {
@@ -126,13 +146,19 @@ struct Cli {
         conflicts_with = "config"
     )]
     endpoints: Vec<String>,
-    /// Peer IP or `host[:port]` for zero-config USB4-IP / Thunderbolt RDMA mode.
+    /// Peer IP, `host[:port]`, or repeatable `<peer_id>=<endpoint>` for zero-config multi-node discovery.
     #[arg(
-        long,
-        value_name = "HOST[:PORT]",
+        long = "peer",
+        value_name = "HOST[:PORT]|ID=SPEC",
         conflicts_with_all = ["config", "endpoints"]
     )]
-    peer: Option<String>,
+    peers: Vec<String>,
+    /// Routing policy for zero-config multi-peer discovery (`ecmp`, `wcmp`, `max-bandwidth`).
+    #[arg(long, value_enum, conflicts_with = "config")]
+    routing: Option<RoutingArg>,
+    /// Minimum expected node count before closing multi-peer `U4LS` topology discovery.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(2..=256), conflicts_with = "config")]
+    expect_nodes: Option<u16>,
     /// TCP listen/bootstrap port for zero-config USB4-IP / Thunderbolt RDMA mode.
     #[arg(long, default_value_t = usb4_ip::DEFAULT_TCP_PORT)]
     listen_port: u16,
@@ -222,6 +248,11 @@ fn parse_backend_env(raw: &str) -> anyhow::Result<Backend> {
         .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_BACKEND '{raw}': {e}"))
 }
 
+fn parse_routing_env(raw: &str) -> anyhow::Result<RoutingArg> {
+    <RoutingArg as ValueEnum>::from_str(raw, true)
+        .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_ROUTING '{raw}': {e}"))
+}
+
 fn parse_checksum_env(raw: &str) -> anyhow::Result<ChecksumArg> {
     <ChecksumArg as ValueEnum>::from_str(raw, true)
         .map_err(|e| anyhow::anyhow!("invalid USB4_RDMA_CHECKSUM '{raw}': {e}"))
@@ -249,7 +280,24 @@ fn main() -> anyhow::Result<()> {
             .map(|s| parse_backend_env(&s))
             .transpose()?,
     };
-    let peer = cli.peer.or_else(|| env_nonempty("USB4_RDMA_PEER"));
+    let peers: Vec<String> = if !cli.peers.is_empty() {
+        cli.peers
+    } else if let Some(raw) = env_nonempty("USB4_RDMA_PEER") {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let routing = match cli.routing {
+        Some(r) => r.policy(),
+        None => env_nonempty("USB4_RDMA_ROUTING")
+            .map(|s| parse_routing_env(&s))
+            .transpose()?
+            .map_or(RoutingPolicy::Ecmp, RoutingArg::policy),
+    };
     let checksum = if cli.checksum != ChecksumArg::Header {
         cli.checksum
     } else if let Some(raw) = env_nonempty("USB4_RDMA_CHECKSUM") {
@@ -296,7 +344,9 @@ fn main() -> anyhow::Result<()> {
         backend,
         emulated_dir: cli.emulated_dir.as_deref(),
         endpoints: &cli.endpoints,
-        peer: peer.as_deref(),
+        peers: &peers,
+        routing,
+        expect_nodes: cli.expect_nodes.map(usize::from),
         listen_port: cli.listen_port,
         rdma_device: cli.rdma_device.as_deref(),
         epoch: cli.epoch,
@@ -329,7 +379,9 @@ struct ServeOpts<'a> {
     backend: Option<Backend>,
     emulated_dir: Option<&'a Path>,
     endpoints: &'a [String],
-    peer: Option<&'a str>,
+    peers: &'a [String],
+    routing: RoutingPolicy,
+    expect_nodes: Option<usize>,
     listen_port: u16,
     rdma_device: Option<&'a str>,
     epoch: u64,
@@ -363,7 +415,9 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         backend,
         emulated_dir,
         endpoints,
-        peer,
+        peers,
+        routing,
+        expect_nodes,
         listen_port,
         rdma_device,
         epoch,
@@ -405,14 +459,43 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     } else {
         Vec::new()
     };
+    let multi_peer_mode = config.is_none()
+        && endpoints.is_empty()
+        && (peers.len() > 1 || peers.iter().any(|p| cluster::is_indexed_peer_spec(p)));
+    let single_peer = if !multi_peer_mode {
+        peers.first().map(String::as_str)
+    } else {
+        None
+    };
     let use_zero_config_net = config.is_none()
+        && !multi_peer_mode
         && !matches!(backend, Backend::Emulated | Backend::EmulatedUring)
         && endpoints.is_empty()
-        && (peer.is_some()
+        && (single_peer.is_some()
             || matches!(backend, Backend::Rdma | Backend::Usb4Ip)
             || (matches!(backend, Backend::Auto)
                 && cluster::discover_configfs_endpoints(configfs)?.is_empty()));
-    let (c, effective_backend, spin_us, active_probe_us, links) = if use_zero_config_net {
+    let (c, effective_backend, spin_us, active_probe_us, links) = if multi_peer_mode {
+        let spin_us_eff = spin_us.unwrap_or(default_spin_us);
+        let probe_us_eff = active_probe_us.unwrap_or(default_probe_us);
+        let (c, links) = links::open_multi_peer_network_cluster(links::MultiPeerNetOpts {
+            node,
+            backend,
+            peer_specs: peers,
+            listen_port,
+            rdma_device,
+            epoch,
+            routing,
+            expect_nodes,
+            emulated_dir,
+            sqpoll,
+            threaded: threaded.unwrap_or(default_threaded),
+            usb4_ip_uring,
+            spin_us: spin_us_eff,
+            ccd_cores: &ccd_cores,
+        })?;
+        (c, backend, spin_us_eff, probe_us_eff, links)
+    } else if use_zero_config_net {
         let spin_us_eff = spin_us.unwrap_or(default_spin_us);
         let probe_us_eff = active_probe_us.unwrap_or(default_probe_us);
         let desired_lanes = streams.unwrap_or(if matches!(backend, Backend::Rdma) {
@@ -423,7 +506,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         let (c, links) = links::open_zero_config_network_cluster(links::ZeroConfigNetOpts {
             node,
             backend,
-            peer,
+            peer: single_peer,
             listen_port,
             rdma_device,
             epoch,
@@ -437,17 +520,18 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         })?;
         (c, backend, spin_us_eff, probe_us_eff, links)
     } else {
-        let (c, local_endpoints) = resolve_serve_cluster(ClusterOpts {
+        let (c_raw, local_endpoints) = resolve_serve_cluster(ClusterOpts {
             config,
             node,
             backend,
             endpoints,
-            peer,
+            peer: single_peer,
             listen_port,
             rdma_device,
             epoch,
             configfs,
         })?;
+        let c = c_raw.expand_lanes()?;
         let effective_backend =
             resolve_effective_backend(backend, &c, node, local_endpoints.as_deref());
         let (eff_spin_default, eff_probe_default, eff_threaded_default) =
@@ -469,6 +553,7 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             threaded_opt: threaded,
             default_threaded: eff_threaded_default,
             usb4_ip_uring,
+            usb4_ip_express,
             spin_us: spin_us_eff,
             rx_cap,
             ccd_cores: &ccd_cores,
@@ -502,10 +587,11 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     for (idx, link) in links.iter().enumerate() {
         let caps = link.capabilities();
         eprintln!(
-            "usb4-rdma link[{idx}] peer={} transport={} speed_mbps={}",
+            "usb4-rdma link[{idx}] peer={} transport={} tx_mbps={} rx_mbps={}",
             caps.peer,
             caps.transport_kind.label(),
-            caps.speed_mbps
+            caps.tx_speed_mbps(),
+            caps.effective_rx_speed_mbps()
         );
     }
     let effective_dma_latency = if allow_cstates {
@@ -580,8 +666,9 @@ fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
     let max_hops = fabric.routes.max_hops();
     if max_hops > usb4_rdma_core::USB4_MAX_ROUTERS {
         eprintln!(
-            "usb4-rdma warning: cluster route depth {max_hops} exceeds USB4 specification limit of {} routers",
-            usb4_rdma_core::USB4_MAX_ROUTERS
+            "usb4-rdma notice: cluster route depth {max_hops} exceeds single-domain USB4 hardware limit of {} routers (host-relayed hops across separate domains are supported up to {})",
+            usb4_rdma_core::USB4_MAX_ROUTERS,
+            usb4_rdma_core::protocol::MAX_HOPS
         );
     }
     let server = usb4_rdma_core::ipc::Server::bind(

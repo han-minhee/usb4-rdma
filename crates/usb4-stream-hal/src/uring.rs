@@ -534,6 +534,17 @@ impl StreamTransport for UringLink {
         !self.completed.is_empty() || !self.framer.is_empty()
     }
 
+    fn drain_tx_completions(&mut self) -> u64 {
+        if !self.closed {
+            let _ = self.drain();
+        }
+        let mut total = 0u64;
+        while let Some((_, bytes)) = self.completed.pop_front() {
+            total += bytes as u64;
+        }
+        total
+    }
+
     fn spins_in_userspace(&self) -> bool {
         true
     }
@@ -814,6 +825,7 @@ mod tests {
         let caps = LinkCapabilities {
             peer: 1,
             speed_mbps: 40_000,
+            rx_speed_mbps: 0,
             controller_group: 0,
             transport_kind: TransportKind::Emulated,
             kernel_copies: false,

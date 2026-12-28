@@ -113,7 +113,8 @@ The client clears its local buffer before reading back the peer’s bytes. On su
 
 ## Custom topologies and containers
 
-- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node chains, rings, or meshes (see [examples/two-node.toml](../examples/two-node.toml), [examples/chain.toml](../examples/chain.toml), and [examples/ring.toml](../examples/ring.toml)). Generate and inspect topologies with `usb4-rdma-ctl topology generate <chain|ring|mesh> --nodes <N>` and `usb4-rdma-ctl topology inspect <file.toml>`.
+- **Custom cluster config**: Pass `-c <file.toml>` for 3+ node chains (up to 256 nodes / 255 host-relayed hops), rings, stars, trees, grids, tori, skip-chains, or meshes (see [examples/two-node.toml](../examples/two-node.toml), [examples/chain.toml](../examples/chain.toml), and [examples/ring.toml](../examples/ring.toml)). Generate and inspect topologies with `usb4-rdma-ctl topology generate <chain|ring|mesh|star|tree|grid|torus|skip-chain> --nodes <N>` (plus `--hop-speeds`, `--asymmetric-speed`, `--routing`, `--streams`, `--transport`) and `usb4-rdma-ctl topology inspect <file.toml>`.
+- **Zero-config multi-node**: Pass repeatable `--peer <peer_id>=<spec>` (e.g. `usb4-rdmad -n 1 --peer 0=usb4-ip://169.254.1.1:19400 --peer 2=rdma://169.254.2.2:19401?iface=en5`) to auto-converge topology and directional link speeds without writing a `cluster.toml`.
 - **Containers**: Grant ConfigFS read access, `/dev/tbstream*` read/write access, and access to the daemon socket under the same UID (`SO_PEERCRED`). For `--backend uring`, allow `io_uring_*` syscalls and `RLIMIT_MEMLOCK >= 8 MiB`.
 
 ## Troubleshooting

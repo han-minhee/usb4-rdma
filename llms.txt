@@ -5,9 +5,9 @@
 Add the SDK with `cargo add usb4-rdma`. Install the CLI and daemon with `cargo install usb4-rdma-ctl --version 0.1.3 --locked`. Connect with `usb4_rdma::Context::open_default()`. [SDK API](https://docs.rs/usb4-rdma/0.1.3/usb4_rdma/)
 
 - [Documentation site](https://han-minhee.github.io/usb4-rdma/) · [Two-host setup](docs/QUICKSTART.md) · [Local emulation](docs/QUICKSTART.md#local-emulation)
-- [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md) · [OOB TUN](crates/usb4-rdma-core/src/oob.rs) · [Host power & coupling](crates/usb4-stream-hal/src/power.rs)
+- [Architecture](docs/ARCHITECTURE.md) · [Crate guide](crates/README.md) · [Discovery](crates/usb4-rdma-core/src/discovery.rs) · [OOB TUN](crates/usb4-rdma-core/src/oob.rs) · [Host power & coupling](crates/usb4-stream-hal/src/power.rs)
 - [SDK exports](crates/usb4-rdma/src/lib.rs) · [One-sided round trip](crates/usb4-rdma/examples/round_trip.rs)
 - [Daemon and backends](crates/usb4-rdma-ctl/src/bin/usb4-rdmad/main.rs) · [Control CLI](crates/usb4-rdma-ctl/src/main.rs) · [Framework launchers](adapters/launch_common.py)
-- `usb4-rdma-ctl` commands (`--json`): `bench`, `doctor`, `init` (incl. `--teardown`), `couple`, `monitor`, `topology`
+- `usb4-rdma-ctl` commands (`--json`): `bench`, `doctor`, `init` (incl. `--all`, `--teardown`), `couple`, `monitor` (`--links` V2 telemetry), `topology` (`chain`, `ring`, `mesh`, `star`, `tree`, `grid`, `torus`, `skip-chain`)
 - [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md)
 - [Workspace checks](docs/DEVELOPMENT.md) · [Release procedure](docs/RELEASE.md)
