@@ -84,8 +84,17 @@ pub struct Fabric {
 
 impl Fabric {
     pub fn new(c: &Cluster, node: NodeId, links: Vec<Box<dyn StreamTransport>>) -> Result<Self> {
-        c.node(node)?;
         let routes = Routes::new(c)?;
+        Self::new_with_routes(c, node, routes, links)
+    }
+
+    pub(crate) fn new_with_routes(
+        c: &Cluster,
+        node: NodeId,
+        routes: Routes,
+        links: Vec<Box<dyn StreamTransport>>,
+    ) -> Result<Self> {
+        c.node(node)?;
         let num_vcs = routes.vc_count().clamp(1, MAX_VCS);
         let depth = c.queue_depth;
         // A partially opened bond must never silently shrink the fabric.
