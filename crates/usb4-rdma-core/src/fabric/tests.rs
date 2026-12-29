@@ -57,11 +57,12 @@ fn build_cluster_fabrics(c: &Cluster) -> Vec<Fabric> {
         per_node[l.a as usize].push(Box::new(StreamLink::new(Box::new(sa), caps_a)));
         per_node[l.b as usize].push(Box::new(StreamLink::new(Box::new(sb), caps_b)));
     }
+    let routes = Routes::new(c).unwrap();
     let mut fabrics: Vec<Fabric> = c
         .nodes
         .iter()
         .zip(per_node)
-        .map(|(node, links)| Fabric::new(c, node.id, links).unwrap())
+        .map(|(node, links)| Fabric::new_with_routes(c, node.id, routes.clone(), links).unwrap())
         .collect();
     let base = Instant::now();
     for step in 0..200 {
