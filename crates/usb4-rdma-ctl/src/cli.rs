@@ -12,9 +12,9 @@ use super::bench;
 pub(super) struct Cli {
     /// Emit machine-readable JSON output where supported.
     #[arg(long, default_value_t = false)]
-    json: bool,
+    pub(super) json: bool,
     #[command(subcommand)]
-    command: Command,
+    pub(super) command: Command,
 }
 
 #[derive(Subcommand)]

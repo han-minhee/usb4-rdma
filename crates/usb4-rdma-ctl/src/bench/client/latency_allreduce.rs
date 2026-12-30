@@ -6,7 +6,6 @@ use std::{
     time::Instant,
 };
 
-use super::super::helpers::*;
 use super::super::*;
 use super::ClientSession;
 

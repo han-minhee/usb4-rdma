@@ -1,5 +1,6 @@
 use super::super::rings::{BULK_WRITEV_FRAMES, CTRL_RING_CAP, TX_RING_CAP, TX_WRITEV_IOVS};
 use super::{TX_FIXED_BYTES, TxFlight, UringWorker};
+use std::sync::atomic::Ordering;
 use usb4_proto::{
     Result,
     protocol::{HEADER, Packet},

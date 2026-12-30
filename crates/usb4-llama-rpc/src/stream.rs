@@ -8,7 +8,7 @@ pub(crate) const RING_SLOTS: usize = 32;
 pub(crate) const DEFAULT_BULK_BATCH: usize = 4;
 pub(crate) const PREPOST_RECVS: usize = 8;
 pub(crate) const CREDIT_RETURN_THRESHOLD: u16 = (RING_SLOTS / 4) as u16;
-const MAX_INFLIGHT_OPS: usize = 24;
+pub(crate) const MAX_INFLIGHT_OPS: usize = 24;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IDLE_SPIN_US: u64 = 200;
 
@@ -27,6 +27,7 @@ const _: () = assert!(RING_SLOTS <= 32);
 const _: () = assert!(DEFAULT_BULK_BATCH <= RING_SLOTS);
 const _: () = assert!((HANDSHAKE_SEND_WR as usize) >= RING_SLOTS);
 
+#[derive(Clone, Copy)]
 pub(crate) struct RxSpan {
     start_slot: usize,
     len: usize,
@@ -34,28 +35,28 @@ pub(crate) struct RxSpan {
 }
 
 pub(crate) struct Stream {
-    qp: QueuePair,
-    tx: CompletionQueue,
-    rx: CompletionQueue,
-    tx_mr: OwnedMr,
-    rx_mr: OwnedMr,
-    imm_mr: OwnedMr,
-    peer_rkey: u64,
-    bulk_batch: usize,
-    idle_spin: Duration,
-    tx_head: usize,
-    tx_slot_busy: [bool; RING_SLOTS],
-    tx_op_slots: VecDeque<(u64, usize, usize)>,
-    next_batch_wr: u64,
+    pub(super) qp: QueuePair,
+    pub(super) tx: CompletionQueue,
+    pub(super) rx: CompletionQueue,
+    pub(super) tx_mr: OwnedMr,
+    pub(super) rx_mr: OwnedMr,
+    pub(super) imm_mr: OwnedMr,
+    pub(super) peer_rkey: u64,
+    pub(super) bulk_batch: usize,
+    pub(super) idle_spin: Duration,
+    pub(super) tx_head: usize,
+    pub(super) tx_slot_busy: [bool; RING_SLOTS],
+    pub(super) tx_op_slots: VecDeque<(u64, usize, usize)>,
+    pub(super) next_batch_wr: u64,
     pub(crate) tx_inflight_ops: usize,
-    peer_credits: usize,
+    pub(super) peer_credits: usize,
     pub(crate) staged: usize,
-    posted_recvs: usize,
-    rx_expected_slot: usize,
-    rx_ready: VecDeque<RxSpan>,
-    rx_unread_slots: usize,
-    rx_cursor: usize,
-    credits_to_return: u16,
+    pub(super) posted_recvs: usize,
+    pub(super) rx_expected_slot: usize,
+    pub(super) rx_ready: VecDeque<RxSpan>,
+    pub(super) rx_unread_slots: usize,
+    pub(super) rx_cursor: usize,
+    pub(super) credits_to_return: u16,
     pub(crate) failed: bool,
 }
 

@@ -1,5 +1,5 @@
 use super::rma::{self, Job as RmaJob, PendingRmaReply};
-use super::wire::{Address, Header, Link};
+use super::wire::{Address, EAGER_LIMIT, Header, Link};
 use crate::{
     CompletionQueue, ConnectionRequest, Context, Listener, ProtectionDomain,
     host_memory::HostMemory,

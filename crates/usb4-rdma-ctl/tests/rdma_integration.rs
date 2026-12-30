@@ -1,11 +1,14 @@
 //! Multiprocess end-to-end RDMA integration tests over emulated USB4 links.
 
+#[path = "rdma_integration/basic.rs"]
 mod basic;
 mod support;
+#[path = "rdma_integration/topology.rs"]
 mod topology;
+#[path = "rdma_integration/transport.rs"]
 mod transport;
 
-pub(super) const THREE_NODE_CHAIN_CFG: &str = r#"
+pub(crate) const THREE_NODE_CHAIN_CFG: &str = r#"
 epoch = 202
 queue_depth = 16
 timeout_ms = 5000

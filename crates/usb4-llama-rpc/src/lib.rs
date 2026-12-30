@@ -19,8 +19,8 @@ mod tests;
 
 pub use ffi::*;
 use stream::{
-    BATCH_WR_BASE, DEFAULT_BULK_BATCH, PREPOST_RECVS, RING_SLOTS, SLOT_SIZE, Stream, TIMEOUT,
-    exchange_ring_params, idle_spin_from_env,
+    BATCH_WR_BASE, DEFAULT_BULK_BATCH, MAX_INFLIGHT_OPS, PREPOST_RECVS, RING_SLOTS, SLOT_SIZE,
+    Stream, TIMEOUT, exchange_ring_params, idle_spin_from_env,
 };
 
 pub const USB4_RPC_HANDLE_BYTES: usize = 20;

@@ -4,7 +4,6 @@ use stats::VerifyResult;
 use std::time::Duration;
 use usb4_rdma_core::{WcOpcode, WcStatus};
 
-use super::super::helpers::*;
 use super::super::*;
 use super::ClientSession;
 

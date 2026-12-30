@@ -6,6 +6,7 @@ use crate::{
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
+#[derive(Clone)]
 struct PathMetric {
     bottleneck: u64,
     sum_bw: u64,

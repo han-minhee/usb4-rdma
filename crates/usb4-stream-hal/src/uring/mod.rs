@@ -259,7 +259,7 @@ impl UringLink {
 impl Drop for UringLink {
     fn drop(&mut self) {
         if !self.shutdown_attempted && self.ring.is_some() {
-            let _ = self.shutdown();
+            let _ = crate::StreamTransport::shutdown(self);
         }
         if self.ring.is_some() {
             // Kernel ownership is uncertain. Bounded per-link quarantine prevents

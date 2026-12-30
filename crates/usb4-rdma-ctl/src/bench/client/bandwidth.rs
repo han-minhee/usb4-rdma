@@ -7,7 +7,6 @@ use std::{
 };
 use usb4_rdma_core::WcStatus;
 
-use super::super::helpers::*;
 use super::super::*;
 use super::ClientSession;
 

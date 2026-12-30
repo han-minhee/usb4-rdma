@@ -13,6 +13,7 @@ use usb4_stream_hal::auto::{
 };
 use usb4_stream_hal::{LinkCapabilities, StreamTransport, TransportKind, configfs, usb4_ip};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_base_link_group(
     c: &Cluster,
     node: u32,
