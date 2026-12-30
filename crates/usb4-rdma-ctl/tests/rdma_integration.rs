@@ -5,7 +5,7 @@ mod basic;
 mod support;
 #[path = "rdma_integration/topology.rs"]
 mod topology;
-#[path = "rdma_integration/transport.rs"]
+#[path = "rdma_integration/transport/mod.rs"]
 mod transport;
 
 pub(crate) const THREE_NODE_CHAIN_CFG: &str = r#"

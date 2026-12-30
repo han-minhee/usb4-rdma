@@ -1,11 +1,8 @@
 use anyhow::{Result, ensure};
-use clap::{Subcommand, ValueEnum};
 use proto::{ControlResp, send_json};
-use stats::{AllReduceResult, BandwidthResult, DuplexTiming, LatencyResult, summarize_latency};
 use std::{
     io::{Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
-    path::PathBuf,
     time::{Duration, Instant},
 };
 use usb4_rdma_core::{
@@ -15,111 +12,10 @@ use usb4_rdma_core::{
 
 use super::*;
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum Suite {
-    All,
-    Latency,
-    Bandwidth,
-    Allreduce,
-    SendBw,
-    Mixed,
-    IdleWake,
-    Verify,
-}
+mod cli;
+mod results;
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum TransportSelect {
-    Both,
-    Rdma,
-    Tcp,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum Command {
-    /// Transfer and verify raw USB4STREAM bytes, independently of RDMA framing.
-    Raw {
-        /// ConfigFS endpoint directory.
-        #[arg(short = 'e', long)]
-        endpoint: PathBuf,
-        /// Total bytes to transfer (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64M", value_parser = crate::parse_byte_size)]
-        bytes: u64,
-        /// Run as receiver and verify incoming pattern bytes.
-        #[arg(long)]
-        receive: bool,
-        /// Use busy-poll (`busy_poll=1`) endpoint mapping.
-        #[arg(long)]
-        busy_poll: bool,
-        /// Transfer timeout in seconds.
-        #[arg(long, default_value_t = 30)]
-        timeout_secs: u64,
-    },
-    /// Run benchmark responder on the peer node.
-    Server {
-        /// Control TCP bind address (e.g. `0.0.0.0:19400` or `198.51.100.2:19400`).
-        #[arg(short = 'b', long, default_value = "0.0.0.0:19400")]
-        bind: String,
-        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
-        #[arg(short = 's', long)]
-        socket: Option<PathBuf>,
-        /// Pre-allocated RDMA memory region size (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64M", value_parser = crate::parse_byte_size_usize, help_heading = "Tuning")]
-        mr_bytes: usize,
-        /// Handle one client session and exit cleanly.
-        #[arg(long)]
-        once: bool,
-    },
-    /// Run benchmark initiator and compare USB4 RDMA vs Ethernet TCP.
-    Client {
-        /// Server control TCP address (`host[:port]`, default port `19400`).
-        peer: String,
-        /// Local `usb4-rdma-ctl` IPC socket path (defaults to `$USB4_RDMA_SOCKET` or runtime dir).
-        #[arg(short = 's', long)]
-        socket: Option<PathBuf>,
-        /// Which benchmark suites to execute.
-        #[arg(long, value_enum, default_value = "all")]
-        suite: Suite,
-        /// Which transports to benchmark.
-        #[arg(long, value_enum, default_value = "both")]
-        only: TransportSelect,
-        /// Comma-separated latency message sizes (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64,4K,64K,256K,1M", help_heading = "Tuning")]
-        lat_sizes: String,
-        /// Comma-separated bandwidth message sizes (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64K,1M,4M,16M", help_heading = "Tuning")]
-        bw_sizes: String,
-        /// Comma-separated `f32` element counts for 2-node AllReduce.
-        #[arg(long, default_value = "16384,262144,1048576", help_heading = "Tuning")]
-        allreduce_elems: String,
-        /// Measured latency iterations per size.
-        #[arg(long, default_value_t = 100, help_heading = "Tuning")]
-        lat_iters: usize,
-        /// Warmup iterations before latency timing.
-        #[arg(long, default_value_t = 10, help_heading = "Tuning")]
-        warmup: usize,
-        /// Target total bytes transferred per bandwidth test point (accepts K/M/G suffixes).
-        #[arg(long, default_value = "128M", value_parser = crate::parse_byte_size, help_heading = "Tuning")]
-        bw_total_bytes: u64,
-        /// Local RDMA memory region size (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64M", value_parser = crate::parse_byte_size_usize, help_heading = "Tuning")]
-        mr_bytes: usize,
-        /// Concurrent in-flight RDMA requests during bandwidth/send-bw suites (1..=32).
-        #[arg(long, default_value_t = 1, help_heading = "Tuning")]
-        inflight: usize,
-        /// Bulk RDMA_WRITE size for the `mixed` contention suite (accepts K/M/G suffixes).
-        #[arg(long, default_value = "4M", value_parser = crate::parse_byte_size_usize, help_heading = "Tuning")]
-        mixed_bulk_size: usize,
-        /// Comma-separated latency message sizes for the `mixed` suite (accepts K/M/G suffixes).
-        #[arg(long, default_value = "64,4K", help_heading = "Tuning")]
-        mixed_lat_sizes: String,
-        /// Idle sleep before each `idle-wake` ping-pong iteration in milliseconds.
-        #[arg(long, default_value_t = 10, help_heading = "Tuning")]
-        idle_ms: u64,
-        /// Optional path to write structured JSON results.
-        #[arg(short = 'o', long)]
-        json: Option<PathBuf>,
-    },
-}
+pub(crate) use cli::{Command, Suite, TransportSelect};
 
 #[inline]
 pub(super) fn sum_f32_le_slice(local: &[f32], recv_bytes: &[u8], out: &mut [f32]) {
@@ -412,92 +308,6 @@ pub(super) fn poll_send_recv(
         }
     }
     Ok(recv_wc.expect("recv completion"))
-}
-
-impl AllReduceResult {
-    pub(super) fn from_samples(
-        transport: &str,
-        elems: usize,
-        bytes: usize,
-        iters: usize,
-        samples: &mut [f64],
-        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
-    ) -> Self {
-        let (_, p50_us, _, p99_us, mean_us) = summarize_latency(samples);
-        Self {
-            transport: transport.into(),
-            elems,
-            bytes,
-            iters,
-            mean_us,
-            p50_us,
-            p99_us,
-            algbw_gbytes_per_sec: (bytes as f64) / (mean_us * 1e-6).max(1e-9) / 1e9,
-            rdma_tx_bytes_delta,
-            rdma_rx_bytes_delta,
-        }
-    }
-}
-
-impl LatencyResult {
-    pub(super) fn from_samples(
-        transport: &str,
-        op: &str,
-        size_bytes: usize,
-        iters: usize,
-        samples: &mut [f64],
-        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
-    ) -> Self {
-        let (min_us, p50_us, p95_us, p99_us, mean_us) = summarize_latency(samples);
-        Self {
-            transport: transport.into(),
-            op: op.into(),
-            size_bytes,
-            iters,
-            min_us,
-            p50_us,
-            p95_us,
-            p99_us,
-            mean_us,
-            rdma_tx_bytes_delta,
-            rdma_rx_bytes_delta,
-        }
-    }
-}
-
-impl BandwidthResult {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_transfer(
-        transport: &str,
-        op: &str,
-        size_bytes: usize,
-        iters: usize,
-        total_bytes: u64,
-        elapsed_secs: f64,
-        verified_crc32: u32,
-        duplex_timing: Option<DuplexTiming>,
-        inflight: Option<usize>,
-        (rdma_tx_bytes_delta, rdma_rx_bytes_delta): (u64, u64),
-    ) -> Self {
-        let elapsed_secs = elapsed_secs.max(1e-9);
-        Self {
-            transport: transport.into(),
-            op: op.into(),
-            size_bytes,
-            iters,
-            total_bytes,
-            elapsed_secs,
-            gbytes_per_sec: (total_bytes as f64) / elapsed_secs / 1e9,
-            gib_per_sec: (total_bytes as f64) / elapsed_secs / (1024.0 * 1024.0 * 1024.0),
-            gbits_per_sec: (total_bytes as f64) * 8.0 / elapsed_secs / 1e9,
-            verified_crc32,
-            duplex_timing,
-            inflight,
-            ops_per_sec: Some((iters as f64) / elapsed_secs),
-            rdma_tx_bytes_delta,
-            rdma_rx_bytes_delta,
-        }
-    }
 }
 
 pub(super) fn poll_exact(
