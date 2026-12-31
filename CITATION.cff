@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+type: software
+message: "If you use usb4-rdma in your research or software, please cite it using the metadata from this file."
+title: "usb4-rdma"
+abstract: "Userspace RDMA over direct USB4 and Thunderbolt cables with a Rust SDK, Libfabric/Open MPI provider, NCCL/RCCL network plugin, and llama.cpp RPC adapter."
+authors:
+  - family-names: "Han"
+    given-names: "Minhee"
+date-released: 2026-12-23
+url: "https://github.com/han-minhee/usb4-rdma"
+repository-code: "https://github.com/han-minhee/usb4-rdma"
+license: MIT
+keywords:
+  - usb4
+  - thunderbolt
+  - rdma
+  - rust
+  - nccl
+  - ofi
+  - distributed-inference

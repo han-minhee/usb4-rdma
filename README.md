@@ -80,7 +80,20 @@ Dual 40 Gbit/s USB4 vs 10 GbE TCP on two Ryzen AI Max+ 395 hosts (v0.1.0).
 | --- | --- |
 | Setup & emulation | [Quickstart](docs/QUICKSTART.md) · [Development](docs/DEVELOPMENT.md) |
 | Architecture | [Overview](docs/ARCHITECTURE.md) · [Wire protocol](docs/PROTOCOL.md) · [Memory ownership](docs/MEMORY.md) |
-| Performance & releases | [Benchmarks](benchmarks/README.md) · [Release](docs/RELEASE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) |
+| Performance & releases | [Benchmarks](benchmarks/README.md) · [Release](docs/RELEASE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Citation](#citation) |
+
+## Citation
+
+If you use `usb4-rdma` in your research or software, please cite it using [CITATION.cff](CITATION.cff) or the following BibTeX entry:
+
+```bibtex
+@software{han_2026_usb4_rdma,
+  author = {Han, Minhee},
+  title  = {{usb4-rdma}: Userspace RDMA over Direct USB4 and Thunderbolt Cables},
+  year   = {2026},
+  url    = {https://github.com/han-minhee/usb4-rdma}
+}
+```
 
 ## License
 
