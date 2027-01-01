@@ -1,3 +1,4 @@
+#[cfg(feature = "bench")]
 mod bench;
 mod cli;
 mod doctor;
@@ -24,6 +25,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let as_json = cli.json;
     match cli.command {
+        #[cfg(feature = "bench")]
         Command::Bench(command) => bench::run(command),
         Command::Doctor {
             sysfs,

@@ -13,8 +13,18 @@ documentation = "https://docs.rs/usb4-rdma"
 keywords = ["usb4", "thunderbolt", "rdma"]
 include = ["/src/", "/examples/", "/LICENSE"]
 
+[features]
+default = []
+uring = ["usb4-rdma-core/uring"]
+gpu-cuda = ["dep:usb4-gpu-staging", "usb4-gpu-staging/cuda"]
+gpu-rocm = ["dep:usb4-gpu-staging", "usb4-gpu-staging/rocm"]
+gpu-ze = ["dep:usb4-gpu-staging", "usb4-gpu-staging/ze"]
+gpu-uma = ["dep:usb4-gpu-staging", "usb4-gpu-staging/uma"]
+full = ["uring", "gpu-cuda", "gpu-rocm", "gpu-ze", "gpu-uma"]
+
 [dependencies]
 usb4-rdma-core.workspace = true
+usb4-gpu-staging = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

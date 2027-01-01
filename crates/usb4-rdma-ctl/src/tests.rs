@@ -1,5 +1,6 @@
+#[cfg(feature = "bench")]
+use super::bench;
 use super::{
-    bench,
     cli::{Cli, Command, TopologyCommand, TopologyKind},
     init::{resolve_init_service, resolve_init_targets},
     parse_byte_size,
@@ -47,6 +48,7 @@ fn cli_shortcuts_and_subcommands() {
     ));
     assert!(Cli::try_parse_from(["usb4-rdma-ctl", "-q", "doctor", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["usb4-rdma-ctl", "completions", "bash"]).is_ok());
+    #[cfg(feature = "bench")]
     assert!(matches!(
         Cli::try_parse_from([
             "usb4-rdma-ctl",
@@ -62,6 +64,7 @@ fn cli_shortcuts_and_subcommands() {
         .command,
         Command::Bench(bench::Command::Client { .. })
     ));
+    #[cfg(feature = "bench")]
     assert!(matches!(
         Cli::try_parse_from([
             "usb4-rdma-ctl",

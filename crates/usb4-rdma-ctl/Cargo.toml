@@ -21,8 +21,10 @@ name = "usb4-rdmad"
 path = "src/bin/usb4-rdmad/main.rs"
 
 [features]
-default = ["uring"]
+default = ["full"]
 uring = ["usb4-stream-hal/uring"]
+bench = []
+full = ["uring", "bench"]
 
 [dependencies]
 usb4-rdma-core.workspace = true

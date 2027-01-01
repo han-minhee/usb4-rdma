@@ -33,3 +33,11 @@ pub use usb4_rdma_core::{
     ProtectionDomain, QueuePair, Result, RoutingPolicy, TransportKind, WcOpcode, WcStatus,
     WorkCompletion, default_socket_path,
 };
+
+#[cfg(any(
+    feature = "gpu-cuda",
+    feature = "gpu-rocm",
+    feature = "gpu-ze",
+    feature = "gpu-uma"
+))]
+pub use usb4_gpu_staging as gpu_staging;

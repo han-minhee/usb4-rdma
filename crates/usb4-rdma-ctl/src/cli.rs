@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[cfg(feature = "bench")]
 use super::bench;
 
 const AFTER_HELP: &str = "\
@@ -37,6 +38,7 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Command {
     /// Run raw stream, RDMA, and AllReduce benchmarks.
+    #[cfg(feature = "bench")]
     #[command(subcommand)]
     Bench(bench::Command),
     /// Inspect USB4/Thunderbolt topology and local driver readiness.

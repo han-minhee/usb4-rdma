@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "Core protocol framing, RDMA verbs state, and reassembly primitives for usb4-rdma"
 
+[features]
+default = []
+uring = ["usb4-stream-hal/uring"]
+
 [dependencies]
 usb4-proto.workspace = true
 usb4-stream-hal.workspace = true

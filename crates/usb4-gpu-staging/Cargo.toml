@@ -17,6 +17,7 @@ cuda = ["dep:libloading", "dep:usb4-proto"]
 rocm = ["dep:libloading", "dep:usb4-proto"]
 ze = ["dep:libloading", "dep:usb4-proto"]
 uma = ["dep:usb4-proto"]
+full = ["cuda", "rocm", "ze", "uma"]
 
 [dependencies]
 libc.workspace = true
