@@ -14,6 +14,17 @@ use super::super::*;
 /// Publish pending staged entries once the local batch reaches this size.
 pub(super) const PROXY_BATCH_WATERMARK: usize = 16;
 
+/// Small frames (<= 16 KiB) publish immediately instead of waiting for a batch
+/// watermark or the worker to catch up, so single-packet send/recv and 10-14 KiB
+/// AllReduce writes avoid coalescing delay.
+pub(super) const SMALL_TX_IMMEDIATE_MAX: usize = 16 * 1024;
+
+/// Whether a submission must publish its doorbell immediately.
+#[inline]
+pub(super) const fn submission_is_immediate(is_data_plane: bool, len: usize) -> bool {
+    !is_data_plane || len <= SMALL_TX_IMMEDIATE_MAX
+}
+
 /// Publishes any staged tail with one `Release` store. Returns true when a
 /// new batch tail became visible.
 #[inline]
@@ -44,14 +55,17 @@ fn record_submission(
     head: &AlignedIndex,
     worker_sleeping: &AtomicBool,
     tx_wake: &WakeChannel,
-    control: bool,
+    immediate: bool,
 ) {
+    if immediate {
+        let _ = publish_with_wake(index, worker_sleeping, tx_wake);
+        return;
+    }
     let published_before = index.val.load(Ordering::Relaxed);
     let staged_after = index.staged_tail();
     let pending = staged_after.wrapping_sub(published_before);
     let worker_caught_up = published_before.wrapping_sub(head.val.load(Ordering::Acquire)) == 0;
-    let should_publish = control
-        || worker_sleeping.load(Ordering::Relaxed)
+    let should_publish = worker_sleeping.load(Ordering::Relaxed)
         || worker_caught_up
         || pending >= PROXY_BATCH_WATERMARK;
     if should_publish {
@@ -200,7 +214,7 @@ impl ThreadedLink {
                     &r.tx_head,
                     &r.worker_sleeping,
                     &r.tx_wake,
-                    !header.kind.is_data_plane(),
+                    submission_is_immediate(header.kind.is_data_plane(), len),
                 );
                 Ok(Some(id))
             }
@@ -267,7 +281,7 @@ impl ThreadedLink {
                     &r.tx_head,
                     &r.worker_sleeping,
                     &r.tx_wake,
-                    !header.kind.is_data_plane(),
+                    submission_is_immediate(header.kind.is_data_plane(), len),
                 );
                 Ok(Some(id))
             }
@@ -342,8 +356,22 @@ impl ThreadedLink {
             &r.tx_head,
             &r.worker_sleeping,
             &r.tx_wake,
-            false,
+            len <= SMALL_TX_IMMEDIATE_MAX,
         );
         Ok(Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_submission_immediate_boundary() {
+        assert!(submission_is_immediate(false, 0));
+        assert!(submission_is_immediate(true, 0));
+        assert!(submission_is_immediate(true, 64));
+        assert!(submission_is_immediate(true, SMALL_TX_IMMEDIATE_MAX));
+        assert!(!submission_is_immediate(true, SMALL_TX_IMMEDIATE_MAX + 1));
     }
 }

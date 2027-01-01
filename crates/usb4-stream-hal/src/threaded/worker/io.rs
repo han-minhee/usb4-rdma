@@ -47,6 +47,22 @@ pub(super) fn publish_tx_completion(
     }
 }
 
+/// Write one contiguous buffer to `fd`, using `send(..., MSG_NOSIGNAL | MSG_DONTWAIT)` for
+/// Linux TCP sockets and `write` elsewhere.
+#[inline]
+unsafe fn write_contiguous(fd: RawFd, is_tcp: bool, ptr: *const u8, len: usize) -> isize {
+    #[cfg(target_os = "linux")]
+    if is_tcp {
+        // SAFETY: caller supplies a live `fd` and `ptr..ptr+len` readable for the call.
+        // MSG_NOSIGNAL prevents SIGPIPE on peer reset.
+        return unsafe { libc::send(fd, ptr.cast(), len, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_tcp;
+    // SAFETY: caller supplies a live `fd` and `ptr..ptr+len` readable for the call.
+    unsafe { libc::write(fd, ptr.cast(), len) }
+}
+
 /// Write initialized `iovs` to `fd`, using `sendmsg(..., MSG_NOSIGNAL | MSG_DONTWAIT)` for
 /// Linux TCP sockets and `write`/`writev` elsewhere.
 #[inline]
@@ -107,23 +123,34 @@ pub(super) fn drain_ctrl_tx(
             slot.written = 0;
             *ctrl_encoded_t = ctrl_encoded_t.wrapping_add(1);
         }
-        let mut iovs = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; TX_WRITEV_IOVS];
-        for (k, iov) in iovs[..count].iter_mut().enumerate() {
-            let idx = ctrl_tx_h.wrapping_add(k) & (CTRL_RING_CAP - 1);
+        let n = if count == 1 {
+            let idx = *ctrl_tx_h & (CTRL_RING_CAP - 1);
             // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
             let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
             let rem = slot.wire_len - slot.written;
             // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
-            iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
-                .cast_mut()
-                .cast();
-            iov.iov_len = rem;
-        }
-        // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots for the call duration.
-        let n = unsafe { write_iovs(fd, is_tcp, &iovs[..count]) };
+            let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+            // SAFETY: ptr..ptr+rem points into live slot.frame for the call duration.
+            unsafe { write_contiguous(fd, is_tcp, ptr, rem) }
+        } else {
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; TX_WRITEV_IOVS];
+            for (k, iov) in iovs[..count].iter_mut().enumerate() {
+                let idx = ctrl_tx_h.wrapping_add(k) & (CTRL_RING_CAP - 1);
+                // SAFETY: Worker exclusively owns slots in [ctrl_tx_h..ctrl_tx_t).
+                let slot = unsafe { &*r.ctrl_tx_slots[idx].get() };
+                let rem = slot.wire_len - slot.written;
+                // SAFETY: slot.frame stays live and immutable until ctrl_tx_head advances past idx.
+                iov.iov_base = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) }
+                    .cast_mut()
+                    .cast();
+                iov.iov_len = rem;
+            }
+            // SAFETY: iovs[..count] point to live buffers inside CtrlTxSlots for the call duration.
+            unsafe { write_iovs(fd, is_tcp, &iovs[..count]) }
+        };
         if n == 0 {
             return Err(Error::Disconnected);
         }
@@ -212,50 +239,66 @@ pub(super) fn drain_bulk_tx(
         slot.written = 0;
         *encoded_t = encoded_t.wrapping_add(1);
     }
-    const MAX_BULK_IOVS: usize = BULK_WRITEV_FRAMES * 2;
-    let mut iovs = [libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    }; MAX_BULK_IOVS];
-    let mut iov_n = 0usize;
-    for k in 0..count {
-        let idx = tx_h.wrapping_add(k) & (TX_RING_CAP - 1);
+    let single_contiguous = count == 1 && {
+        let idx = *tx_h & (TX_RING_CAP - 1);
+        // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
+        unsafe { (*r.tx_slots[idx].get()).ext.is_none() }
+    };
+    let n = if single_contiguous {
+        let idx = *tx_h & (TX_RING_CAP - 1);
         // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
         let slot = unsafe { &*r.tx_slots[idx].get() };
-        if let Some(ext) = slot.ext.as_ref() {
-            if slot.written < slot.hdr_len {
-                // SAFETY: header slice [start+written..start+hdr_len] lives in slot.frame.
+        let rem = slot.wire_len - slot.written;
+        // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
+        let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+        // SAFETY: ptr..ptr+rem points into live slot.frame for the call duration.
+        unsafe { write_contiguous(fd, is_tcp, ptr, rem) }
+    } else {
+        const MAX_BULK_IOVS: usize = BULK_WRITEV_FRAMES * 2;
+        let mut iovs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; MAX_BULK_IOVS];
+        let mut iov_n = 0usize;
+        for k in 0..count {
+            let idx = tx_h.wrapping_add(k) & (TX_RING_CAP - 1);
+            // SAFETY: Worker exclusively owns slots in [tx_h..tx_t).
+            let slot = unsafe { &*r.tx_slots[idx].get() };
+            if let Some(ext) = slot.ext.as_ref() {
+                if slot.written < slot.hdr_len {
+                    // SAFETY: header slice [start+written..start+hdr_len] lives in slot.frame.
+                    let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
+                    iovs[iov_n] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: slot.hdr_len - slot.written,
+                    };
+                    iov_n += 1;
+                }
+                let payload_off = slot.written.saturating_sub(slot.hdr_len);
+                let payload_rem = ext.len().saturating_sub(payload_off);
+                if payload_rem > 0 {
+                    // SAFETY: `ext` keeps the MR mapping live and readable until dropped after writev.
+                    let ptr = unsafe { ext.as_ptr().add(payload_off) };
+                    iovs[iov_n] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: payload_rem,
+                    };
+                    iov_n += 1;
+                }
+            } else {
+                let rem = slot.wire_len - slot.written;
+                // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
                 let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
                 iovs[iov_n] = libc::iovec {
                     iov_base: ptr.cast_mut().cast(),
-                    iov_len: slot.hdr_len - slot.written,
+                    iov_len: rem,
                 };
                 iov_n += 1;
             }
-            let payload_off = slot.written.saturating_sub(slot.hdr_len);
-            let payload_rem = ext.len().saturating_sub(payload_off);
-            if payload_rem > 0 {
-                // SAFETY: `ext` keeps the MR mapping live and readable until dropped after writev.
-                let ptr = unsafe { ext.as_ptr().add(payload_off) };
-                iovs[iov_n] = libc::iovec {
-                    iov_base: ptr.cast_mut().cast(),
-                    iov_len: payload_rem,
-                };
-                iov_n += 1;
-            }
-        } else {
-            let rem = slot.wire_len - slot.written;
-            // SAFETY: slot.frame stays live and immutable until tx_head advances past idx.
-            let ptr = unsafe { slot.frame.as_ptr().add(slot.start + slot.written) };
-            iovs[iov_n] = libc::iovec {
-                iov_base: ptr.cast_mut().cast(),
-                iov_len: rem,
-            };
-            iov_n += 1;
         }
-    }
-    // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges for the call duration.
-    let n = unsafe { write_iovs(fd, is_tcp, &iovs[..iov_n]) };
+        // SAFETY: iovs[..iov_n] point to live slot/TxBufferRef ranges for the call duration.
+        unsafe { write_iovs(fd, is_tcp, &iovs[..iov_n]) }
+    };
     if n == 0 {
         return Err(Error::Disconnected);
     }

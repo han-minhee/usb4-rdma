@@ -205,9 +205,12 @@ impl ServiceState {
             // A single client WR >= 1 MiB is striped internally into 64 KiB chunks
             // round-robin across active healthy links, keeping one client WR and one
             // immediate completion. Smaller windows stream 64 KiB chunks as before.
-            let healthy_links = fabric.healthy_peer_links(d.peer);
-            let stripe = (window >= DUAL_STRIPE_THRESHOLD && healthy_links >= 2)
-                .then(|| StripeSchedule::new(window, healthy_links));
+            let stripe = if window >= DUAL_STRIPE_THRESHOLD {
+                let healthy_links = fabric.healthy_peer_links(d.peer);
+                (healthy_links >= 2).then(|| StripeSchedule::new(window, healthy_links))
+            } else {
+                None
+            };
             let max_chunks = stripe
                 .as_ref()
                 .map_or(32, |plan| plan.chunk_count().min(32));

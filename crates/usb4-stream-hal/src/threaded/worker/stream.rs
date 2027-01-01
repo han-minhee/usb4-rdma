@@ -90,8 +90,10 @@ pub(in crate::threaded) fn stream_worker_loop(
             )?;
         }
         if completed_bytes > 0 {
-            publish_tx_completion(completions, r, completed_bytes);
+            // Publish the head first so producers can reuse freed slots without
+            // waiting for completion bookkeeping, then record exact byte totals.
             r.tx_head.val.store(tx_h, Ordering::Release);
+            publish_tx_completion(completions, r, completed_bytes);
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
                 wake_fd(rx_wake);

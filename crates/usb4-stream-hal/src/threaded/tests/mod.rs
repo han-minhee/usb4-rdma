@@ -389,3 +389,105 @@ fn worker_drains_published_batch_and_observes_doorbell_sequence() {
     assert!(completed >= (frames * payload.len()) as u64);
     assert!(!a.tx_completions.has_pending());
 }
+
+#[test]
+fn small_frames_publish_immediately_without_flush_and_preserve_order() {
+    let (mut a, mut b) = spawn_stream_pair(5_000_000);
+    let payloads = [
+        vec![0x11u8; 64],
+        vec![0x22u8; 4096],
+        vec![0x33u8; 16 * 1024],
+    ];
+    let mut expected_wire_bytes = 0u64;
+    for (seq, payload) in payloads.iter().enumerate() {
+        let mut hdr = FrameHeader::control(Kind::Data, 0, 1, 1);
+        hdr.request = seq as u64;
+        hdr.total = payload.len() as u64;
+        hdr.length = payload.len() as u32;
+        expected_wire_bytes += hdr.wire_len() as u64;
+        assert!(
+            a.try_submit_with(&hdr, &mut |out| {
+                out.copy_from_slice(payload);
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        );
+        let RingKind::Direct(ra) = &a.mode else {
+            unreachable!();
+        };
+        // <= 16 KiB data-plane frames must publish their doorbell immediately even
+        // without an explicit flush or a worker catch-up round trip.
+        assert_eq!(ra.tx_tail.val.load(Ordering::Acquire), seq + 1);
+        assert!(ra.tx_tail.doorbell_seq.load(Ordering::Acquire) > seq as u64);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = 0usize;
+    while got < payloads.len() {
+        assert!(
+            Instant::now() < deadline,
+            "small immediate delivery timed out"
+        );
+        let _ = b
+            .poll_fast_batch(
+                payloads.len(),
+                &mut |h, data| {
+                    assert_eq!(h.request, got as u64);
+                    assert_eq!(data, payloads[got].as_slice());
+                    got += 1;
+                    Ok(true)
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        if got < payloads.len() {
+            std::thread::yield_now();
+        }
+    }
+
+    let RingKind::Direct(ra) = &a.mode else {
+        unreachable!();
+    };
+    let ra = ra.clone();
+    while ra.tx_head.val.load(Ordering::Acquire) != payloads.len() {
+        assert!(Instant::now() < deadline, "tx_head did not advance");
+        std::thread::yield_now();
+    }
+    let mut completed = 0u64;
+    while completed < expected_wire_bytes {
+        assert!(Instant::now() < deadline, "completion bytes timed out");
+        let drained = a.drain_completed_bytes();
+        completed += drained;
+        if drained == 0 {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(completed, expected_wire_bytes);
+    assert!(!a.tx_completions.has_pending());
+    assert!(!a.tx_completions.has_ready());
+    let drained_epoch = a.tx_completions.expected_epoch();
+    assert!(drained_epoch >= 1 && drained_epoch <= payloads.len() as u64);
+    assert_eq!(a.drain_completed_bytes(), 0);
+    assert_eq!(a.tx_completions.expected_epoch(), drained_epoch);
+}
+
+#[test]
+fn drain_completed_bytes_skips_empty_tracker_and_counts_fallback_exactly() {
+    let (mut a, _b) = spawn_stream_pair(50_000);
+    let RingKind::Direct(ra) = &a.mode else {
+        unreachable!();
+    };
+    let ra = ra.clone();
+    assert_eq!(a.tx_completions.expected_epoch(), 0);
+    for _ in 0..8 {
+        assert_eq!(a.drain_completed_bytes(), 0);
+    }
+    assert_eq!(a.tx_completions.expected_epoch(), 0);
+    assert_eq!(ra.tx_completed_bytes.load(Ordering::Acquire), 0);
+    // Overflow fallback bytes are accounted once and independent of tracker slots.
+    ra.tx_completed_bytes.fetch_add(1234, Ordering::Release);
+    assert_eq!(a.drain_completed_bytes(), 1234);
+    assert_eq!(a.drain_completed_bytes(), 0);
+    assert_eq!(ra.tx_completed_bytes.load(Ordering::Acquire), 0);
+}

@@ -23,18 +23,26 @@ impl StreamTransport for ThreadedLink {
         match &self.mode {
             RingKind::Generic(_) => 0,
             RingKind::Direct(r) => {
-                let mut bytes = r.tx_completed_bytes.swap(0, Ordering::AcqRel);
-                let mut batch = [CompletionRecord::default(); 32];
-                loop {
-                    let n = self.tx_completions.drain_ready(&mut batch);
-                    if n == 0 {
-                        break;
+                let mut bytes = 0u64;
+                // Empty polls must not touch the tracker lock or producer-owned
+                // cursor: only read the expected slot state and skip when empty.
+                if self.tx_completions.has_ready() {
+                    let mut batch = [CompletionRecord::default(); 32];
+                    loop {
+                        let n = self.tx_completions.drain_ready(&mut batch);
+                        if n == 0 {
+                            break;
+                        }
+                        bytes = bytes.saturating_add(
+                            batch[..n].iter().map(|record| record.bytes).sum::<u64>(),
+                        );
+                        if n < batch.len() {
+                            break;
+                        }
                     }
-                    bytes = bytes
-                        .saturating_add(batch[..n].iter().map(|record| record.bytes).sum::<u64>());
-                    if n < batch.len() {
-                        break;
-                    }
+                }
+                if r.tx_completed_bytes.load(Ordering::Relaxed) != 0 {
+                    bytes = bytes.saturating_add(r.tx_completed_bytes.swap(0, Ordering::AcqRel));
                 }
                 bytes
             }
@@ -69,6 +77,7 @@ impl StreamTransport for ThreadedLink {
                         != r.ctrl_rx_tail.val.load(Ordering::SeqCst)
                     || r.rx_head.val.load(Ordering::Relaxed) != r.rx_tail.val.load(Ordering::SeqCst)
                     || r.tx_completed_bytes.load(Ordering::SeqCst) != 0
+                    || self.tx_completions.has_ready()
                     || self.tx_completions.has_pending()
             }
         }

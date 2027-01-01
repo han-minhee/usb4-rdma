@@ -13,6 +13,8 @@ impl Service {
             self.fabric
                 .poll_and_deliver_at(now, |h, payload| state.incoming_raw(h, payload, now))?
         };
+        // Push peer responses queued while draining RX (e.g. eager-RTS / RDMA-write ACKs)
+        // onto the wire before running client/job bookkeeping for the rest of this tick.
         if !self.state.outgoing.is_empty()
             && Self::flush_outgoing(&mut self.fabric, &mut self.state.outgoing, now)?
         {

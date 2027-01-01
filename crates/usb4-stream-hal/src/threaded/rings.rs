@@ -403,6 +403,7 @@ pub(super) struct CompletionSlot {
 }
 
 const SLOT_EMPTY: u64 = 0;
+#[cfg(test)]
 const SLOT_WRITING: u64 = 1;
 const SLOT_READY: u64 = 2;
 
@@ -439,8 +440,20 @@ impl CompletionSlot {
         }
     }
 
+    /// Writes metadata into a slot already owned by this producer and publishes
+    /// `SLOT_READY` with `Release` so consumers cannot observe partial metadata.
+    #[inline]
+    fn publish_reserved(&self, epoch: u64, record: CompletionRecord) {
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.wr_id.store(record.wr_id, Ordering::Relaxed);
+        self.bytes.store(record.bytes, Ordering::Relaxed);
+        self.imm.store(record.imm, Ordering::Relaxed);
+        self.state.store(SLOT_READY, Ordering::Release);
+    }
+
     /// Claims an empty slot, writes metadata, and publishes `SLOT_READY` with
     /// `Release`. Returns `false` if the slot is occupied or already being written.
+    #[cfg(test)]
     #[inline]
     pub(super) fn try_publish(&self, epoch: u64, record: CompletionRecord) -> bool {
         if self
@@ -455,11 +468,7 @@ impl CompletionSlot {
         {
             return false;
         }
-        self.epoch.store(epoch, Ordering::Relaxed);
-        self.wr_id.store(record.wr_id, Ordering::Relaxed);
-        self.bytes.store(record.bytes, Ordering::Relaxed);
-        self.imm.store(record.imm, Ordering::Relaxed);
-        self.state.store(SLOT_READY, Ordering::Release);
+        self.publish_reserved(epoch, record);
         true
     }
 
@@ -468,11 +477,7 @@ impl CompletionSlot {
     #[inline]
     pub(super) fn publish(&self, epoch: u64, record: CompletionRecord) {
         self.state.store(SLOT_WRITING, Ordering::Release);
-        self.epoch.store(epoch, Ordering::Relaxed);
-        self.wr_id.store(record.wr_id, Ordering::Relaxed);
-        self.bytes.store(record.bytes, Ordering::Relaxed);
-        self.imm.store(record.imm, Ordering::Relaxed);
-        self.state.store(SLOT_READY, Ordering::Release);
+        self.publish_reserved(epoch, record);
     }
 
     /// Returns metadata only if the slot stays `SLOT_READY` with matching `expected_epoch`
@@ -504,6 +509,42 @@ impl CompletionSlot {
     }
 }
 
+/// Producer-owned epoch cursor isolated on its own cache line so consumer
+/// polling never invalidates producer publication state.
+#[repr(C, align(64))]
+struct ProducerEpoch {
+    seq: AtomicU64,
+    _pad: [u8; 56],
+}
+
+impl ProducerEpoch {
+    const fn new(v: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(v),
+            _pad: [0; 56],
+        }
+    }
+}
+
+/// Consumer-owned drain state (expected epoch + serialization lock) isolated on
+/// its own cache line so empty polls never bounce a producer-owned line.
+#[repr(C, align(64))]
+struct ConsumerEpoch {
+    seq: AtomicU64,
+    drain_lock: AtomicBool,
+    _pad: [u8; 55],
+}
+
+impl ConsumerEpoch {
+    const fn new(v: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(v),
+            drain_lock: AtomicBool::new(false),
+            _pad: [0; 55],
+        }
+    }
+}
+
 /// Pre-allocated ring of monotonic slot-epoch completion flags supporting
 /// out-of-order arrival and race-free contiguous prefix draining.
 ///
@@ -513,11 +554,8 @@ impl CompletionSlot {
 pub(super) struct SlotEpochTracker {
     slots: Box<[CompletionSlot]>,
     mask: usize,
-    next_epoch: AtomicU64,
-    expected_epoch: AtomicU64,
-    /// Serializes consumers so clearing a slot and advancing `expected_epoch`
-    /// form one atomic ownership transition with respect to producers.
-    drain_lock: AtomicBool,
+    next_epoch: ProducerEpoch,
+    expected_epoch: ConsumerEpoch,
 }
 
 impl SlotEpochTracker {
@@ -533,9 +571,8 @@ impl SlotEpochTracker {
         Self {
             slots,
             mask: cap - 1,
-            next_epoch: AtomicU64::new(0),
-            expected_epoch: AtomicU64::new(0),
-            drain_lock: AtomicBool::new(false),
+            next_epoch: ProducerEpoch::new(0),
+            expected_epoch: ConsumerEpoch::new(0),
         }
     }
 
@@ -546,18 +583,20 @@ impl SlotEpochTracker {
     }
 
     /// Reserves the next monotonic wrapping sequence token if the bounded window has room.
+    #[cfg(test)]
     #[inline]
     pub(super) fn reserve_epoch(&self) -> Option<u64> {
         let cap = self.slots.len() as u64;
         loop {
-            let cur = self.next_epoch.load(Ordering::Relaxed);
-            let expected = self.expected_epoch.load(Ordering::Acquire);
+            let cur = self.next_epoch.seq.load(Ordering::Relaxed);
+            let expected = self.expected_epoch.seq.load(Ordering::Acquire);
             if cur.wrapping_sub(expected) >= cap {
                 return None;
             }
             let next = cur.wrapping_add(1);
             if self
                 .next_epoch
+                .seq
                 .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
@@ -569,9 +608,10 @@ impl SlotEpochTracker {
     /// Publishes metadata for `epoch` within `[expected, expected + cap)`.
     /// Returns `false` if outside the unconsumed window or if the slot is already
     /// occupied/writing, preventing duplicates and overwrites.
+    #[cfg(test)]
     #[inline]
     pub(super) fn publish(&self, epoch: u64, record: CompletionRecord) -> bool {
-        let expected = self.expected_epoch.load(Ordering::Acquire);
+        let expected = self.expected_epoch.seq.load(Ordering::Acquire);
         if epoch.wrapping_sub(expected) >= self.slots.len() as u64 {
             return false;
         }
@@ -581,28 +621,50 @@ impl SlotEpochTracker {
     }
 
     /// Reserves and publishes one completion record, returning its sequence token if in window.
+    ///
+    /// A reserved epoch exclusively owns its slot: the bounded window plus the
+    /// consumer's clear-before-advance rule guarantee the slot was cleared before
+    /// `expected_epoch` advanced past `epoch - cap`, so no extra slot CAS is needed.
     #[inline]
     pub(super) fn publish_next(&self, record: CompletionRecord) -> Option<u64> {
-        let epoch = self.reserve_epoch()?;
-        if self.publish(epoch, record) {
-            Some(epoch)
-        } else {
-            // Roll back the reservation if publication was rejected so a gap can never
-            // block the contiguous prefix drained by consumers.
-            let _ = self.next_epoch.compare_exchange(
-                epoch.wrapping_add(1),
-                epoch,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-            None
-        }
+        let cap = self.slots.len() as u64;
+        let epoch = loop {
+            let cur = self.next_epoch.seq.load(Ordering::Relaxed);
+            let expected = self.expected_epoch.seq.load(Ordering::Acquire);
+            if cur.wrapping_sub(expected) >= cap {
+                return None;
+            }
+            let next = cur.wrapping_add(1);
+            if self
+                .next_epoch
+                .seq
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
+        let mut record = record;
+        record.epoch = epoch;
+        self.slot(epoch).publish_reserved(epoch, record);
+        Some(epoch)
     }
 
     /// Checks a specific sequence token (may be out of order) without advancing the prefix.
+    #[cfg(test)]
     #[inline]
     pub(super) fn try_complete(&self, epoch: u64) -> Option<CompletionRecord> {
         self.slot(epoch).try_complete(epoch)
+    }
+
+    /// True when the next expected completion slot has been published ready.
+    ///
+    /// Reads only consumer-owned state and the expected slot state, so empty
+    /// polls never perform a read-modify-write or touch the producer cursor.
+    #[inline]
+    pub(super) fn has_ready(&self) -> bool {
+        let expected = self.expected_epoch.seq.load(Ordering::Relaxed);
+        self.slot(expected).state.load(Ordering::Acquire) == SLOT_READY
     }
 
     /// Drains the next contiguous expected sequence token if ready.
@@ -610,26 +672,36 @@ impl SlotEpochTracker {
     /// Consumer authority is serialized by `drain_lock`. The slot is cleared
     /// *before* `expected_epoch` advances, so a fast producer can never observe
     /// `expected + cap` inside the bounded window while the old epoch's slot is
-    /// still occupied or being cleared.
+    /// still occupied or being cleared. An empty poll returns without touching
+    /// `drain_lock`.
     pub(super) fn take_ready(&self) -> Option<CompletionRecord> {
+        if !self.has_ready() {
+            return None;
+        }
         while self
+            .expected_epoch
             .drain_lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             std::hint::spin_loop();
         }
-        let result = (|| {
-            let expected = self.expected_epoch.load(Ordering::Acquire);
-            let record = self.try_complete(expected)?;
-            self.slot(expected).clear();
-            // Release after clear() so any producer that observes the advanced window
-            // through its Acquire load of `expected_epoch` also sees the cleared slot.
-            self.expected_epoch
-                .store(expected.wrapping_add(1), Ordering::Release);
-            Some(record)
-        })();
-        self.drain_lock.store(false, Ordering::Release);
+        let expected = self.expected_epoch.seq.load(Ordering::Acquire);
+        let result = match self.slot(expected).try_complete(expected) {
+            Some(record) => {
+                self.slot(expected).clear();
+                // Release after clear() so any producer that observes the advanced window
+                // through its Acquire load of `expected_epoch` also sees the cleared slot.
+                self.expected_epoch
+                    .seq
+                    .store(expected.wrapping_add(1), Ordering::Release);
+                Some(record)
+            }
+            None => None,
+        };
+        self.expected_epoch
+            .drain_lock
+            .store(false, Ordering::Release);
         result
     }
 
@@ -646,15 +718,23 @@ impl SlotEpochTracker {
         count
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn expected_epoch(&self) -> u64 {
-        self.expected_epoch.load(Ordering::Acquire)
+        self.expected_epoch.seq.load(Ordering::Acquire)
     }
 
     /// True while published or reserved epochs have not yet been drained.
     #[inline]
     pub(super) fn has_pending(&self) -> bool {
-        self.next_epoch.load(Ordering::Acquire) != self.expected_epoch()
+        self.next_epoch.seq.load(Ordering::Acquire)
+            != self.expected_epoch.seq.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_epochs(&self, value: u64) {
+        self.next_epoch.seq.store(value, Ordering::Relaxed);
+        self.expected_epoch.seq.store(value, Ordering::Relaxed);
     }
 }
 
@@ -897,6 +977,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompletionSlot>() % 64, 0);
         assert_eq!(std::mem::align_of::<AlignedIndex>(), 64);
         assert_eq!(std::mem::size_of::<AlignedIndex>(), 64);
+        assert_eq!(std::mem::align_of::<ProducerEpoch>(), 64);
+        assert_eq!(std::mem::align_of::<ConsumerEpoch>(), 64);
+        assert_eq!(std::mem::size_of::<ConsumerEpoch>(), 64);
     }
 
     #[test]
@@ -1061,8 +1144,7 @@ mod tests {
         // Verify zero slot collision across u64::MAX -> 0 wrap with cap=4 and expected=MAX-2.
         let wrap = SlotEpochTracker::new(4);
         let start = u64::MAX - 2;
-        wrap.next_epoch.store(start, Ordering::Relaxed);
-        wrap.expected_epoch.store(start, Ordering::Relaxed);
+        wrap.set_epochs(start);
         let expected_seq = [u64::MAX - 2, u64::MAX - 1, u64::MAX, 0];
         for (i, &seq) in expected_seq.iter().enumerate() {
             assert_eq!(
@@ -1105,14 +1187,47 @@ mod tests {
         // Across the u64::MAX -> 0 wrap, stale epochs also remain rejected.
         let wrap = SlotEpochTracker::new(4);
         let start = u64::MAX - 1;
-        wrap.next_epoch.store(start, Ordering::Relaxed);
-        wrap.expected_epoch.store(start, Ordering::Relaxed);
+        wrap.set_epochs(start);
         for i in 0..3u64 {
             assert!(wrap.publish_next(CompletionRecord::new(i, 8, 0)).is_some());
         }
         assert_eq!(wrap.take_ready().unwrap().epoch, start);
         assert!(!wrap.publish(start.wrapping_sub(1), CompletionRecord::new(7, 8, 0)));
         assert_eq!(wrap.slot(start).state.load(Ordering::Acquire), SLOT_EMPTY);
+    }
+
+    #[test]
+    fn slot_epoch_empty_poll_skips_drain_lock_and_exact_ready_gate() {
+        let tracker = SlotEpochTracker::new(4);
+        assert!(!tracker.has_ready());
+        // Holding the drain lock must not block an empty poll: the fast path returns
+        // before touching the lock or producer cursor (regression test for empty CAS).
+        tracker
+            .expected_epoch
+            .drain_lock
+            .store(true, Ordering::Release);
+        let mut out = [CompletionRecord::default(); 4];
+        assert!(tracker.take_ready().is_none());
+        assert_eq!(tracker.drain_ready(&mut out), 0);
+        assert!(!tracker.has_pending());
+        tracker
+            .expected_epoch
+            .drain_lock
+            .store(false, Ordering::Release);
+
+        // Publishing a completion trips the ready gate; draining it advances exactly once
+        // and leaves the slot empty for the next producer cycle.
+        assert_eq!(
+            tracker.publish_next(CompletionRecord::new(7, 64, 0)),
+            Some(0)
+        );
+        assert!(tracker.has_ready());
+        assert_eq!(tracker.drain_ready(&mut out), 1);
+        assert_eq!(out[0].bytes, 64);
+        assert!(!tracker.has_ready());
+        assert_eq!(tracker.drain_ready(&mut out), 0);
+        assert!(!tracker.has_pending());
+        assert_eq!(tracker.slot(0).state.load(Ordering::Acquire), SLOT_EMPTY);
     }
 
     #[test]
@@ -1124,8 +1239,7 @@ mod tests {
         const TOTAL: u64 = 50_000;
         let tracker = Arc::new(SlotEpochTracker::new(CAP));
         let start = u64::MAX - 37;
-        tracker.next_epoch.store(start, Ordering::Relaxed);
-        tracker.expected_epoch.store(start, Ordering::Relaxed);
+        tracker.set_epochs(start);
         let producer = {
             let tracker = tracker.clone();
             thread::spawn(move || {
