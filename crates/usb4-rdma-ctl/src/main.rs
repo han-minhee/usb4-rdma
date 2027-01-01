@@ -3,6 +3,7 @@ mod cli;
 mod doctor;
 mod init;
 mod monitor;
+mod output;
 mod raw;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ pub(crate) use usb4_rdma_ctl::common::{
     parse_byte_size, parse_byte_size_usize, resolve_optional_socket, resolve_socket,
 };
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
 use doctor::cmd_doctor;
 use init::{CoupleOpts, InitOpts, cmd_couple, cmd_init, cmd_teardown};
@@ -28,8 +29,7 @@ fn main() -> anyhow::Result<()> {
             sysfs,
             configfs,
             require_40g,
-            json,
-        } => cmd_doctor(&sysfs, &configfs, require_40g, as_json || json),
+        } => cmd_doctor(&sysfs, &configfs, require_40g, as_json),
         Command::Init {
             service,
             all,
@@ -44,9 +44,7 @@ fn main() -> anyhow::Result<()> {
             apply,
             configfs,
             sysfs,
-            json,
         } => {
-            let as_json = as_json || json;
             if teardown {
                 cmd_teardown(service, all, name, &configfs, &sysfs, apply, as_json)
             } else {
@@ -75,7 +73,6 @@ fn main() -> anyhow::Result<()> {
             teardown,
             apply,
             configfs,
-            json,
         } => cmd_couple(CoupleOpts {
             name,
             left,
@@ -84,13 +81,14 @@ fn main() -> anyhow::Result<()> {
             teardown,
             apply,
             configfs: &configfs,
-            as_json: as_json || json,
+            as_json,
         }),
-        Command::Monitor {
-            socket,
-            links,
-            json,
-        } => cmd_monitor(socket, links, as_json || json),
+        Command::Monitor { socket, links } => cmd_monitor(socket, links, as_json),
         Command::Topology(command) => cmd_topology(command, as_json),
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "usb4-rdma-ctl", &mut std::io::stdout());
+            Ok(())
+        }
     }
 }

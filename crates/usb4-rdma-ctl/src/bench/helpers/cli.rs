@@ -102,7 +102,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 10, help_heading = "Tuning")]
         idle_ms: u64,
         /// Optional path to write structured JSON results.
-        #[arg(short = 'o', long)]
-        json: Option<PathBuf>,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
     },
 }

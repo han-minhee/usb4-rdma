@@ -40,6 +40,7 @@ crc32fast = "1"
 zerocopy = { version = "0.8", features = ["derive"] }
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4.6"
 libloading = "0.9"
 
 [workspace.lints.rust]

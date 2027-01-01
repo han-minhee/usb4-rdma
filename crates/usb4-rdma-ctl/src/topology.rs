@@ -239,8 +239,7 @@ pub(super) fn cmd_topology(command: TopologyCommand, as_json: bool) -> anyhow::R
             cluster.validate()?;
             print!("{}", cluster.to_toml()?);
         }
-        TopologyCommand::Inspect { config, json } => {
-            let as_json = as_json || json;
+        TopologyCommand::Inspect { config } => {
             let cluster = usb4_rdma_core::config::Cluster::load(&config)?.expand_lanes()?;
             let routes = usb4_rdma_core::Routes::new(&cluster)?;
             let value = inspect_topology_value(&cluster, &routes)?;

@@ -3,16 +3,33 @@ use std::path::PathBuf;
 
 use super::bench;
 
+const AFTER_HELP: &str = "\
+Quick start:
+  usb4-rdma-ctl doctor --json               Inspect USB4/Thunderbolt topology & driver readiness
+  usb4-rdma-ctl init --apply                Provision USB4STREAM ConfigFS endpoints
+  usb4-rdma-ctl monitor --links             Query live daemon readiness and link counters
+  usb4-rdma-ctl topology generate chain --nodes 2
+  usb4-rdma-ctl completions bash            Generate shell completions
+";
+
 #[derive(Parser)]
 #[command(
     name = "usb4-rdma-ctl",
     version,
-    about = "USB4 RDMA link management, monitoring, and benchmarks"
+    about = "USB4 RDMA link management, monitoring, and benchmarks",
+    styles = super::output::clap_styles(),
+    after_help = AFTER_HELP,
 )]
 pub(super) struct Cli {
     /// Emit machine-readable JSON output where supported.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, global = true, default_value_t = false)]
     pub(super) json: bool,
+    /// Suppress non-essential output.
+    #[arg(short = 'q', long, global = true, default_value_t = false)]
+    pub(super) quiet: bool,
+    /// Increase diagnostic output verbosity.
+    #[arg(short = 'v', long, global = true, default_value_t = false)]
+    pub(super) verbose: bool,
     #[command(subcommand)]
     pub(super) command: Command,
 }
@@ -33,9 +50,6 @@ pub(super) enum Command {
         /// USB4STREAM ConfigFS root directory.
         #[arg(long, default_value = "/sys/kernel/config/thunderbolt/stream")]
         configfs: PathBuf,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
     /// Preview, apply, or tear down USB4STREAM ConfigFS endpoint provisioning.
     Init {
@@ -86,9 +100,6 @@ pub(super) enum Command {
             help_heading = "Advanced"
         )]
         sysfs: PathBuf,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
     /// Preview, apply, or tear down Linux 7.5+ USB4STREAM ConfigFS hardware-hop coupling.
     Couple {
@@ -116,9 +127,6 @@ pub(super) enum Command {
             help_heading = "Advanced"
         )]
         configfs: PathBuf,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
     /// Query live daemon readiness and frame/payload counters.
     Monitor {
@@ -128,13 +136,16 @@ pub(super) enum Command {
         /// Include per-link payload counters in local config link order.
         #[arg(short = 'l', long)]
         links: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
     /// Generate or inspect cluster topology files.
     #[command(subcommand)]
     Topology(TopologyCommand),
+    /// Generate shell completion scripts (bash, zsh, fish, powershell).
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -232,8 +243,5 @@ pub(super) enum TopologyCommand {
     Inspect {
         /// Cluster topology TOML file.
         config: PathBuf,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
 }

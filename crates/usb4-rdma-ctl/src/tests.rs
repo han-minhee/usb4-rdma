@@ -16,21 +16,23 @@ fn cli_shortcuts_and_subcommands() {
         Cli::try_parse_from(["usb4-rdma-ctl", "--json", "monitor", "-s", "n0.sock", "-l"]).unwrap(),
         Cli {
             json: true,
+            quiet: false,
+            verbose: false,
             command: Command::Monitor {
                 socket: Some(_),
                 links: true,
-                json: false,
             }
         }
     ));
     assert!(matches!(
         Cli::try_parse_from(["usb4-rdma-ctl", "monitor", "--json", "-s", "n0.sock", "-l"]).unwrap(),
         Cli {
-            json: false,
+            json: true,
+            quiet: false,
+            verbose: false,
             command: Command::Monitor {
                 socket: Some(_),
                 links: true,
-                json: true,
             }
         }
     ));
@@ -41,9 +43,10 @@ fn cli_shortcuts_and_subcommands() {
         Command::Monitor {
             socket: None,
             links: false,
-            json: false,
         }
     ));
+    assert!(Cli::try_parse_from(["usb4-rdma-ctl", "-q", "doctor", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["usb4-rdma-ctl", "completions", "bash"]).is_ok());
     assert!(matches!(
         Cli::try_parse_from([
             "usb4-rdma-ctl",
@@ -65,12 +68,15 @@ fn cli_shortcuts_and_subcommands() {
             "bench",
             "client",
             "198.51.100.2",
-            "--json",
+            "--output",
             "out.json",
         ])
         .unwrap()
         .command,
-        Command::Bench(bench::Command::Client { json: Some(_), .. })
+        Command::Bench(bench::Command::Client {
+            output: Some(_),
+            ..
+        })
     ));
     assert!(Cli::try_parse_from(["usb4-rdma-ctl", "teardown"]).is_err());
 }

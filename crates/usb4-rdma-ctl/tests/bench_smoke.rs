@@ -64,7 +64,7 @@ fn bench_client_server_smoke_emulated_and_tcp() {
             "524288",
             "--mr-bytes",
             "4194304",
-            "--json",
+            "--output",
             json_path.to_str().unwrap(),
         ])
         .status()
@@ -129,7 +129,7 @@ fn bench_extended_scenarios_smoke_emulated() {
             "rdma",
             "--mr-bytes",
             "8388608",
-            "--json",
+            "--output",
             json_path.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);

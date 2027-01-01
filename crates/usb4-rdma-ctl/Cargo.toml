@@ -30,6 +30,7 @@ usb4-stream-hal.workspace = true
 usb4-sim.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 sha2.workspace = true

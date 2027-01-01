@@ -74,6 +74,15 @@ Dual 40 Gbit/s USB4 vs 10 GbE TCP on two Ryzen AI Max+ 395 hosts (v0.1.0).
 
 `usb4-rdma` is the multi-node USB4 transport layer for [dubu-stack](https://github.com/han-minhee/dubu-stack), a pure-Rust local AI inference engine. See the [dubu-stack docs](https://han-minhee.github.io/dubu-stack/) and the [multi-node USB4 guide](https://han-minhee.github.io/dubu-stack/docs/usb4/) to split models across connected hosts.
 
+| Repo | Role |
+| --- | --- |
+| `usb4-rdma` | Userspace RDMA transport over USB4 and Thunderbolt (`usb4-rdmad`, `usb4-rdma-ctl`) |
+| `dubu-stack` | Pure-Rust inference runtime, OpenAI/Responses/Realtime/Media server, quantizer, catalog, cluster |
+| `dubu-kimchi` | Unified user app: coding agent, deep research, and WebUI/TUI studio |
+| `dubu-jjigae` | Pure-Rust Heretic / behavioral calibration and abliteration pipeline |
+| `dubu-elastic` | Python/PyTorch research lab: architecture, distillation, Engram grafting, macro benchmarks |
+| `dubu-verify` | Pure-Rust and Lean 4 kernel/CubeCL/runtime verification pipeline |
+
 ## Documentation
 
 | Topic | Guide |

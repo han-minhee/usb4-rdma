@@ -256,7 +256,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
             mixed_bulk_size,
             mixed_lat_sizes,
             idle_ms,
-            json,
+            output,
         } => {
             ensure!(lat_iters > 0, "latency iteration count must be positive");
             ensure!(
@@ -294,7 +294,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
                 mixed_bulk_size,
                 mixed_lat_sizes: &mixed_lat_sizes,
                 idle_ms,
-                json_out: json.as_ref(),
+                json_out: output.as_ref(),
             })
         }
     }
