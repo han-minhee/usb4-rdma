@@ -321,3 +321,71 @@ fn express_control_preempts_queued_bulk_frames() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn worker_drains_published_batch_and_observes_doorbell_sequence() {
+    // Keep the worker spinning so the batch stays staged until flush().
+    let (mut a, mut b) = spawn_stream_pair(5_000_000);
+    let payload = [0x6Bu8; 32];
+    let frames = 8usize;
+    for seq in 0..frames as u64 {
+        let mut hdr = FrameHeader::control(Kind::Data, 0, 1, 1);
+        hdr.request = seq;
+        hdr.total = payload.len() as u64;
+        hdr.length = payload.len() as u32;
+        assert!(
+            a.try_submit_with(&hdr, &mut |out| {
+                out.copy_from_slice(&payload);
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        );
+    }
+    a.flush().unwrap();
+    let RingKind::Direct(ra) = &a.mode else {
+        unreachable!();
+    };
+    let doorbell = ra.tx_tail.doorbell_seq.load(Ordering::Acquire);
+    assert!(doorbell >= 1);
+    assert!(
+        doorbell <= frames as u64,
+        "batch publication must coalesce frames, got {doorbell} doorbells for {frames} frames"
+    );
+    assert_eq!(ra.tx_tail.val.load(Ordering::Acquire), frames);
+    assert_eq!(ra.tx_tail.doorbell_seq.load(Ordering::Acquire), doorbell);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    while got.len() < frames {
+        assert!(Instant::now() < deadline, "batched worker drain timed out");
+        let _ = b
+            .poll_fast_batch(
+                8,
+                &mut |h, data| {
+                    assert_eq!(data, &payload);
+                    got.push(h.request);
+                    Ok(true)
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(got, (0..frames as u64).collect::<Vec<_>>());
+
+    // Worker completion epochs flow through SlotEpochTracker with no heap allocation.
+    while ra.tx_head.val.load(Ordering::Acquire) != frames {
+        assert!(Instant::now() < deadline, "tx_head did not advance");
+        std::thread::yield_now();
+    }
+    let mut completed = 0u64;
+    while completed == 0 {
+        completed += a.drain_completed_bytes();
+        if completed == 0 {
+            std::thread::yield_now();
+        }
+    }
+    assert!(completed >= (frames * payload.len()) as u64);
+    assert!(!a.tx_completions.has_pending());
+}

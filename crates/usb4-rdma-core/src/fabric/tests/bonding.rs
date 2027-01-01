@@ -1,9 +1,15 @@
 use super::super::*;
-use super::{bonded_pair_cluster, build_cluster_fabrics, link_pair, pair_cluster};
+use super::{
+    bonded_pair_cluster, build_cluster_fabrics, link_pair, pair_cluster, ready_bonded_pair,
+};
 use crate::config::{Link, Node};
 use crate::protocol::{CHUNK, FLAG_WITH_IMM};
 use std::os::unix::net::UnixStream;
-use usb4_stream_hal::{LinkCapabilities, TransportKind, stream::StreamLink};
+use usb4_stream_hal::{
+    LinkCapabilities, TransportKind,
+    memory::{DUAL_STRIPE_CHUNK, DUAL_STRIPE_THRESHOLD, StripeSchedule},
+    stream::StreamLink,
+};
 
 #[test]
 fn small_messages_balance_across_equal_parallel_links() {
@@ -474,4 +480,84 @@ fn mixed_speed_bond_stripes_proportionally_and_pins_ordered_control() {
         counts[1].0 > 0,
         "slow link should carry proportional bulk chunks"
     );
+}
+
+#[test]
+fn single_one_mib_write_stripes_64k_round_robin_across_dual_links() {
+    let mut c = bonded_pair_cluster(2000);
+    c.queue_depth = 24;
+    let (mut f0, mut f1, base) = ready_bonded_pair(&c);
+    let total = DUAL_STRIPE_THRESHOLD;
+    let schedule = StripeSchedule::new(total, 2);
+    assert!(schedule.is_striped());
+    assert_eq!(schedule.chunk_count(), 16);
+
+    let mut sent = 0usize;
+    let mut received = 0usize;
+    let mut reconstructed = vec![0u8; total];
+    let mut seen = [false; 16];
+    let mut imm_values = Vec::new();
+    for step in 0..4000 {
+        let t = base + Duration::from_millis(200 + step);
+        while sent < schedule.chunk_count() {
+            let chunk = schedule.chunk_at(sent).unwrap();
+            assert_eq!(chunk.len, DUAL_STRIPE_CHUNK);
+            assert_eq!(chunk.link, sent % 2);
+            let mut h = FrameHeader::control(Kind::RdmaWrite, 0, 1, c.epoch);
+            h.connection = 7;
+            h.request = 77;
+            h.offset = chunk.offset as u64;
+            h.total = total as u64;
+            h.flags = FLAG_WITH_IMM;
+            h.aux = total as u64;
+            h.tag_or_imm = 0xABCD_1234;
+            let off = chunk.offset;
+            if f0
+                .try_send_direct_at(h, chunk.len, t, &mut |b| {
+                    for (i, byte) in b.iter_mut().enumerate() {
+                        *byte = ((off + i) % 251) as u8;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+            {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        f0.poll_at(t).unwrap();
+        f0.flush_tx().unwrap();
+        f1.poll_and_deliver_at(t, |h, payload| {
+            assert_eq!(h.total, total as u64);
+            assert_eq!(h.flags & FLAG_WITH_IMM, FLAG_WITH_IMM);
+            assert_eq!(h.aux, total as u64);
+            assert_eq!(h.tag_or_imm, 0xABCD_1234);
+            let off = h.offset as usize;
+            assert_eq!(payload.len(), DUAL_STRIPE_CHUNK);
+            assert_eq!(off % DUAL_STRIPE_CHUNK, 0);
+            let idx = off / DUAL_STRIPE_CHUNK;
+            assert!(!seen[idx], "duplicate stripe chunk {idx}");
+            seen[idx] = true;
+            reconstructed[off..off + payload.len()].copy_from_slice(payload);
+            imm_values.push(h.tag_or_imm);
+            received += 1;
+            Ok(())
+        })
+        .unwrap();
+        f1.flush_tx().unwrap();
+        if received == schedule.chunk_count() {
+            break;
+        }
+    }
+    assert_eq!(received, schedule.chunk_count());
+    assert!(seen.iter().all(|&s| s));
+    assert_eq!(imm_values.len(), schedule.chunk_count());
+    assert!(imm_values.iter().all(|&imm| imm == 0xABCD_1234));
+    for (i, byte) in reconstructed.iter().enumerate() {
+        assert_eq!(*byte, (i % 251) as u8, "byte mismatch at {i}");
+    }
+    let tx: Vec<(u64, u64)> = f0.link_payload_bytes().collect();
+    assert_eq!(tx[0].0, (total / 2) as u64);
+    assert_eq!(tx[1].0, (total / 2) as u64);
 }

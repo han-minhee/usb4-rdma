@@ -29,6 +29,7 @@ pub struct ThreadedLink {
     cached_ctrl_tx_head: Cell<usize>,
     next_tx_id: u64,
     pool: usb4_proto::protocol::PacketPool,
+    tx_completions: Arc<SlotEpochTracker>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -81,6 +82,7 @@ impl ThreadedLink {
             cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            tx_completions: Arc::new(SlotEpochTracker::new(TX_RING_CAP * 2)),
             handle: Some(handle),
         })
     }
@@ -110,6 +112,8 @@ impl ThreadedLink {
     ) -> Result<Self> {
         let rings = Self::alloc_direct_rings(RX_SLAB_BYTES)?;
         let r = rings.clone();
+        let completions = Arc::new(SlotEpochTracker::new(TX_RING_CAP * 2));
+        let worker_completions = completions.clone();
         let handle = thread::Builder::new()
             .name(format!("u4rd-link-{}", caps.peer))
             .spawn(move || {
@@ -121,7 +125,9 @@ impl ThreadedLink {
                 if let Some(cpu) = pin_core {
                     crate::affinity::pin_current_thread(cpu);
                 }
-                if let Err(e) = stream_worker_loop(&file, &r, spin_us, poll_ready, false) {
+                if let Err(e) =
+                    stream_worker_loop(&file, &r, &worker_completions, spin_us, poll_ready, false)
+                {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
                     r.rx_wake.wake();
@@ -134,6 +140,7 @@ impl ThreadedLink {
             cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            tx_completions: completions,
             handle: Some(handle),
         })
     }
@@ -221,6 +228,8 @@ impl ThreadedLink {
     ) -> Result<Self> {
         let rings = Self::alloc_direct_rings_with_ctrl(RX_SLAB_BYTES, Some(CTRL_RX_SLAB_BYTES))?;
         let r = rings.clone();
+        let completions = Arc::new(SlotEpochTracker::new(TX_RING_CAP * 2));
+        let worker_completions = completions.clone();
         let handle = thread::Builder::new()
             .name(format!("u4rd-tcp-{}", caps.peer))
             .spawn(move || {
@@ -234,7 +243,9 @@ impl ThreadedLink {
                 } else {
                     crate::affinity::promote_realtime_qos();
                 }
-                if let Err(e) = dual_tcp_worker_loop(&bulk_file, &ctrl_file, &r, spin_us) {
+                if let Err(e) =
+                    dual_tcp_worker_loop(&bulk_file, &ctrl_file, &r, &worker_completions, spin_us)
+                {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
                     r.rx_wake.wake();
@@ -247,6 +258,7 @@ impl ThreadedLink {
             cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            tx_completions: completions,
             handle: Some(handle),
         })
     }
@@ -259,6 +271,8 @@ impl ThreadedLink {
     ) -> Result<Self> {
         let rings = Self::alloc_direct_rings(RX_SLAB_BYTES)?;
         let r = rings.clone();
+        let completions = Arc::new(SlotEpochTracker::new(TX_RING_CAP * 2));
+        let worker_completions = completions.clone();
         let handle = thread::Builder::new()
             .name(format!("u4rd-tcp-{}", caps.peer))
             .spawn(move || {
@@ -272,7 +286,9 @@ impl ThreadedLink {
                 } else {
                     crate::affinity::promote_realtime_qos();
                 }
-                if let Err(e) = stream_worker_loop(&file, &r, spin_us, true, true) {
+                if let Err(e) =
+                    stream_worker_loop(&file, &r, &worker_completions, spin_us, true, true)
+                {
                     *r.cause.lock().unwrap() = Some(e);
                     r.error.store(true, Ordering::Release);
                     r.rx_wake.wake();
@@ -285,6 +301,7 @@ impl ThreadedLink {
             cached_ctrl_tx_head: Cell::new(0),
             next_tx_id: 1,
             pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+            tx_completions: completions,
             handle: Some(handle),
         })
     }
@@ -365,6 +382,7 @@ impl ThreadedLink {
                 cached_ctrl_tx_head: Cell::new(0),
                 next_tx_id: 1,
                 pool: usb4_proto::protocol::PacketPool::new(RING_CAP),
+                tx_completions: Arc::new(SlotEpochTracker::new(TX_RING_CAP * 2)),
                 handle: Some(handle),
             }),
             Ok(Err(e)) => {

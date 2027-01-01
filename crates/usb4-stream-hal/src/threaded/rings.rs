@@ -415,7 +415,6 @@ pub(super) struct CompletionRecord {
     pub(super) imm: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl CompletionRecord {
     #[inline]
     pub(super) const fn new(wr_id: u64, bytes: u64, imm: u64) -> Self {
@@ -428,7 +427,6 @@ impl CompletionRecord {
     }
 }
 
-#[allow(dead_code)]
 impl CompletionSlot {
     pub(super) const fn new() -> Self {
         Self {
@@ -466,6 +464,7 @@ impl CompletionSlot {
     }
 
     /// Overwrites metadata with a writing-state bracket (for single-slot tests).
+    #[cfg(test)]
     #[inline]
     pub(super) fn publish(&self, epoch: u64, record: CompletionRecord) {
         self.state.store(SLOT_WRITING, Ordering::Release);
@@ -503,11 +502,6 @@ impl CompletionSlot {
     pub(super) fn clear(&self) {
         self.state.store(SLOT_EMPTY, Ordering::Release);
     }
-
-    #[inline]
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
 }
 
 /// Pre-allocated ring of monotonic slot-epoch completion flags supporting
@@ -521,9 +515,11 @@ pub(super) struct SlotEpochTracker {
     mask: usize,
     next_epoch: AtomicU64,
     expected_epoch: AtomicU64,
+    /// Serializes consumers so clearing a slot and advancing `expected_epoch`
+    /// form one atomic ownership transition with respect to producers.
+    drain_lock: AtomicBool,
 }
 
-#[allow(dead_code)]
 impl SlotEpochTracker {
     pub(super) fn new(cap: usize) -> Self {
         assert!(
@@ -539,12 +535,8 @@ impl SlotEpochTracker {
             mask: cap - 1,
             next_epoch: AtomicU64::new(0),
             expected_epoch: AtomicU64::new(0),
+            drain_lock: AtomicBool::new(false),
         }
-    }
-
-    #[inline]
-    pub(super) fn capacity(&self) -> usize {
-        self.slots.len()
     }
 
     #[inline]
@@ -595,6 +587,14 @@ impl SlotEpochTracker {
         if self.publish(epoch, record) {
             Some(epoch)
         } else {
+            // Roll back the reservation if publication was rejected so a gap can never
+            // block the contiguous prefix drained by consumers.
+            let _ = self.next_epoch.compare_exchange(
+                epoch.wrapping_add(1),
+                epoch,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
             None
         }
     }
@@ -606,25 +606,31 @@ impl SlotEpochTracker {
     }
 
     /// Drains the next contiguous expected sequence token if ready.
-    /// Uses CAS on `expected_epoch` so concurrent drainers never double-consume.
+    ///
+    /// Consumer authority is serialized by `drain_lock`. The slot is cleared
+    /// *before* `expected_epoch` advances, so a fast producer can never observe
+    /// `expected + cap` inside the bounded window while the old epoch's slot is
+    /// still occupied or being cleared.
     pub(super) fn take_ready(&self) -> Option<CompletionRecord> {
-        loop {
-            let expected = self.expected_epoch.load(Ordering::Acquire);
-            let record = self.slot(expected).try_complete(expected)?;
-            if self
-                .expected_epoch
-                .compare_exchange_weak(
-                    expected,
-                    expected.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                self.slot(expected).clear();
-                return Some(record);
-            }
+        while self
+            .drain_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
         }
+        let result = (|| {
+            let expected = self.expected_epoch.load(Ordering::Acquire);
+            let record = self.try_complete(expected)?;
+            self.slot(expected).clear();
+            // Release after clear() so any producer that observes the advanced window
+            // through its Acquire load of `expected_epoch` also sees the cleared slot.
+            self.expected_epoch
+                .store(expected.wrapping_add(1), Ordering::Release);
+            Some(record)
+        })();
+        self.drain_lock.store(false, Ordering::Release);
+        result
     }
 
     /// Drains up to `out.len()` contiguous completions into `out`.
@@ -643,6 +649,12 @@ impl SlotEpochTracker {
     #[inline]
     pub(super) fn expected_epoch(&self) -> u64 {
         self.expected_epoch.load(Ordering::Acquire)
+    }
+
+    /// True while published or reserved epochs have not yet been drained.
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        self.next_epoch.load(Ordering::Acquire) != self.expected_epoch()
     }
 }
 
@@ -689,7 +701,7 @@ impl AlignedIndex {
             return false;
         }
         self.val.store(staged, Ordering::Release);
-        self.doorbell_seq.fetch_add(1, Ordering::Relaxed);
+        self.doorbell_seq.fetch_add(1, Ordering::Release);
         true
     }
 }
@@ -1065,6 +1077,101 @@ mod tests {
             assert_eq!(rec.wr_id, 10 + i as u64);
         }
         assert_eq!(wrap.expected_epoch(), 1);
+    }
+
+    #[test]
+    fn slot_epoch_clear_before_advance_and_stale_publisher_rejected() {
+        let tracker = SlotEpochTracker::new(4);
+        for i in 0..4u64 {
+            assert_eq!(
+                tracker.publish_next(CompletionRecord::new(i, 64, 0)),
+                Some(i)
+            );
+        }
+        let rec = tracker.take_ready().unwrap();
+        assert_eq!(rec.epoch, 0);
+        // `clear()` must have completed before `expected_epoch` advanced.
+        assert_eq!(tracker.slot(0).state.load(Ordering::Acquire), SLOT_EMPTY);
+        assert_eq!(tracker.expected_epoch(), 1);
+        // A stale publisher cannot resurrect a consumed epoch after wraparound.
+        assert!(!tracker.publish(0, CompletionRecord::new(99, 1, 0)));
+        assert!(!tracker.publish(0u64.wrapping_sub(1), CompletionRecord::new(99, 1, 0)));
+        assert_eq!(
+            tracker.publish_next(CompletionRecord::new(4, 64, 0)),
+            Some(4)
+        );
+        assert_eq!(tracker.take_ready().unwrap().wr_id, 1);
+
+        // Across the u64::MAX -> 0 wrap, stale epochs also remain rejected.
+        let wrap = SlotEpochTracker::new(4);
+        let start = u64::MAX - 1;
+        wrap.next_epoch.store(start, Ordering::Relaxed);
+        wrap.expected_epoch.store(start, Ordering::Relaxed);
+        for i in 0..3u64 {
+            assert!(wrap.publish_next(CompletionRecord::new(i, 8, 0)).is_some());
+        }
+        assert_eq!(wrap.take_ready().unwrap().epoch, start);
+        assert!(!wrap.publish(start.wrapping_sub(1), CompletionRecord::new(7, 8, 0)));
+        assert_eq!(wrap.slot(start).state.load(Ordering::Acquire), SLOT_EMPTY);
+    }
+
+    #[test]
+    fn slot_epoch_concurrent_producer_consumer_stress_across_wrap() {
+        use std::sync::Arc;
+        use std::thread;
+
+        const CAP: usize = 8;
+        const TOTAL: u64 = 50_000;
+        let tracker = Arc::new(SlotEpochTracker::new(CAP));
+        let start = u64::MAX - 37;
+        tracker.next_epoch.store(start, Ordering::Relaxed);
+        tracker.expected_epoch.store(start, Ordering::Relaxed);
+        let producer = {
+            let tracker = tracker.clone();
+            thread::spawn(move || {
+                let mut produced = 0u64;
+                while produced < TOTAL {
+                    let seq = start.wrapping_add(produced);
+                    let record = CompletionRecord::new(seq, produced * 3 + 1, 0);
+                    if tracker.publish_next(record).is_some() {
+                        produced += 1;
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        let consumer = {
+            let tracker = tracker.clone();
+            thread::spawn(move || {
+                let mut records = Vec::with_capacity(TOTAL as usize);
+                while records.len() < TOTAL as usize {
+                    if let Some(rec) = tracker.take_ready() {
+                        records.push(rec);
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                records
+            })
+        };
+        producer.join().unwrap();
+        let records = consumer.join().unwrap();
+        for (i, rec) in records.iter().enumerate() {
+            let seq = start.wrapping_add(i as u64);
+            assert_eq!(rec.epoch, seq);
+            assert_eq!(rec.wr_id, seq);
+            assert_eq!(rec.bytes, (i as u64) * 3 + 1);
+        }
+        assert_eq!(tracker.expected_epoch(), start.wrapping_add(TOTAL));
+        assert!(!tracker.has_pending());
+        assert!(tracker.take_ready().is_none());
+        assert!(
+            tracker
+                .slots
+                .iter()
+                .all(|s| s.state.load(Ordering::Acquire) == SLOT_EMPTY)
+        );
     }
 
     #[test]

@@ -19,6 +19,8 @@ mod ops;
 use ops::*;
 
 mod run;
+#[cfg(test)]
+mod stripe_tests;
 mod tick;
 
 pub struct Service {

@@ -107,6 +107,14 @@ impl Fabric {
         self.ports.len()
     }
 
+    /// Count ready, healthy physical links currently usable to reach `peer`.
+    pub fn healthy_peer_links(&self, peer: NodeId) -> usize {
+        self.ports
+            .iter()
+            .filter(|port| port.peer == peer && port.ready)
+            .count()
+    }
+
     #[inline]
     fn apply_checksum_flag(&self, header: &mut FrameHeader) {
         if self.checksum_mode == ChecksumMode::HeaderOnly

@@ -6,6 +6,7 @@ use crate::{
     rdma::AccessFlags,
 };
 use std::time::Instant;
+use usb4_stream_hal::memory::{DUAL_STRIPE_CHUNK, DUAL_STRIPE_THRESHOLD, StripeSchedule};
 
 impl ServiceState {
     pub(in crate::service) fn advance_read_responders(
@@ -201,11 +202,27 @@ impl ServiceState {
                 j.mr_pinned = true;
                 self.clients[ci].as_mut().unwrap().set_job(si, Some(j));
             }
-            // Stream up to 32 chunks per tick directly to the remote MR (1 RTT, no RTS/Grant)
-            // so 4 links can fill 8 chunks each while priority-0 latency ops run first.
-            for _ in 0..32 {
+            // A single client WR >= 1 MiB is striped internally into 64 KiB chunks
+            // round-robin across active healthy links, keeping one client WR and one
+            // immediate completion. Smaller windows stream 64 KiB chunks as before.
+            let healthy_links = fabric.healthy_peer_links(d.peer);
+            let stripe = (window >= DUAL_STRIPE_THRESHOLD && healthy_links >= 2)
+                .then(|| StripeSchedule::new(window, healthy_links));
+            let max_chunks = stripe
+                .as_ref()
+                .map_or(32, |plan| plan.chunk_count().min(32));
+            for _ in 0..max_chunks {
                 let n = if window == 0 {
                     0
+                } else if let Some(plan) = stripe {
+                    let idx = j.progress / DUAL_STRIPE_CHUNK;
+                    let chunk = plan
+                        .chunk_at(idx)
+                        .ok_or(Error::Protocol("RDMA write stripe plan"))?;
+                    if chunk.offset != j.progress {
+                        return Err(Error::Protocol("RDMA write stripe offset"));
+                    }
+                    chunk.len
                 } else {
                     (window - j.progress).min(CHUNK)
                 };

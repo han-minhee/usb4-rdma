@@ -1,5 +1,7 @@
 use super::super::*;
-use super::io::{RxTarget, drain_bulk_tx, drain_ctrl_tx, drain_rx_slabs};
+use super::io::{
+    RxTarget, drain_bulk_tx, drain_ctrl_tx, drain_rx_slabs, publish_tx_completion, published_index,
+};
 use super::wait::{WaitOutcome, WaitSpec, wait_for_work};
 use crate::os::wake_fd;
 use std::{
@@ -12,6 +14,7 @@ use usb4_proto::{Result, framer::Framer, protocol::MAX_FRAME};
 pub(in crate::threaded) fn stream_worker_loop(
     file: &std::fs::File,
     r: &DirectRings,
+    completions: &SlotEpochTracker,
     spin_us: u64,
     poll_ready: bool,
     is_tcp: bool,
@@ -40,9 +43,9 @@ pub(in crate::threaded) fn stream_worker_loop(
         // Drain express control TX strictly before bulk TX unless a bulk frame is mid-write,
         // preventing partial-frame interleaving while keeping latency frames ahead of bulk queues.
         let mut ctrl_tx_h = r.ctrl_tx_head.val.load(Ordering::Relaxed);
-        let ctrl_tx_t = r.ctrl_tx_tail.val.load(Ordering::Acquire);
+        let (ctrl_tx_t, ctrl_doorbell) = published_index(&r.ctrl_tx_tail);
         let mut tx_h = r.tx_head.val.load(Ordering::Relaxed);
-        let tx_t = r.tx_tail.val.load(Ordering::Acquire);
+        let (tx_t, tx_doorbell) = published_index(&r.tx_tail);
         let mut tx_blocked = false;
         let mut completed_bytes: u64 = 0;
 
@@ -87,8 +90,7 @@ pub(in crate::threaded) fn stream_worker_loop(
             )?;
         }
         if completed_bytes > 0 {
-            r.tx_completed_bytes
-                .fetch_add(completed_bytes, Ordering::Release);
+            publish_tx_completion(completions, r, completed_bytes);
             r.tx_head.val.store(tx_h, Ordering::Release);
             fence(Ordering::SeqCst);
             if r.service_sleeping.load(Ordering::Relaxed) {
@@ -174,10 +176,12 @@ pub(in crate::threaded) fn stream_worker_loop(
                     let iters = if idle_spins >= 16 { 32 } else { 8 };
                     for _ in 0..iters {
                         std::hint::spin_loop();
-                        if !tx_blocked
-                            && (r.ctrl_tx_tail.val.load(Ordering::Acquire) != ctrl_tx_h
-                                || r.tx_tail.val.load(Ordering::Acquire) != tx_h)
-                        {
+                        let new_ctrl = r.ctrl_tx_tail.doorbell_seq.load(Ordering::Acquire)
+                            != ctrl_doorbell
+                            || r.ctrl_tx_tail.val.load(Ordering::Acquire) != ctrl_tx_h;
+                        let new_tx = r.tx_tail.doorbell_seq.load(Ordering::Acquire) != tx_doorbell
+                            || r.tx_tail.val.load(Ordering::Acquire) != tx_h;
+                        if !tx_blocked && (new_ctrl || new_tx) {
                             break;
                         }
                     }

@@ -22,7 +22,22 @@ impl StreamTransport for ThreadedLink {
     fn drain_completed_bytes(&mut self) -> u64 {
         match &self.mode {
             RingKind::Generic(_) => 0,
-            RingKind::Direct(r) => r.tx_completed_bytes.swap(0, Ordering::AcqRel),
+            RingKind::Direct(r) => {
+                let mut bytes = r.tx_completed_bytes.swap(0, Ordering::AcqRel);
+                let mut batch = [CompletionRecord::default(); 32];
+                loop {
+                    let n = self.tx_completions.drain_ready(&mut batch);
+                    if n == 0 {
+                        break;
+                    }
+                    bytes = bytes
+                        .saturating_add(batch[..n].iter().map(|record| record.bytes).sum::<u64>());
+                    if n < batch.len() {
+                        break;
+                    }
+                }
+                bytes
+            }
         }
     }
 
@@ -54,6 +69,7 @@ impl StreamTransport for ThreadedLink {
                         != r.ctrl_rx_tail.val.load(Ordering::SeqCst)
                     || r.rx_head.val.load(Ordering::Relaxed) != r.rx_tail.val.load(Ordering::SeqCst)
                     || r.tx_completed_bytes.load(Ordering::SeqCst) != 0
+                    || self.tx_completions.has_pending()
             }
         }
     }

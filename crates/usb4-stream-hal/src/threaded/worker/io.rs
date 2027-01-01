@@ -17,6 +17,36 @@ unsafe fn send_tcp_iovs(fd: RawFd, iovs: &[libc::iovec]) -> isize {
     unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) }
 }
 
+/// Observe a published ring tail and its monotonic batch doorbell with Acquire
+/// ordering so every slot below `tail` is visible before the worker drains it.
+#[inline]
+pub(super) fn published_index(index: &AlignedIndex) -> (usize, u64) {
+    let doorbell = index.doorbell_seq.load(Ordering::Acquire);
+    let tail = index.val.load(Ordering::Acquire);
+    (tail, doorbell)
+}
+
+/// Records completed TX bytes on the ordered slot-epoch tracker. If the bounded
+/// tracker window is temporarily full, falls back to the atomic byte counter
+/// so completed bytes are never lost and no heap allocation is needed.
+#[inline]
+pub(super) fn publish_tx_completion(
+    completions: &SlotEpochTracker,
+    r: &DirectRings,
+    completed_bytes: u64,
+) {
+    if completed_bytes == 0 {
+        return;
+    }
+    if completions
+        .publish_next(CompletionRecord::new(0, completed_bytes, 0))
+        .is_none()
+    {
+        r.tx_completed_bytes
+            .fetch_add(completed_bytes, Ordering::Release);
+    }
+}
+
 /// Write initialized `iovs` to `fd`, using `sendmsg(..., MSG_NOSIGNAL | MSG_DONTWAIT)` for
 /// Linux TCP sockets and `write`/`writev` elsewhere.
 #[inline]
