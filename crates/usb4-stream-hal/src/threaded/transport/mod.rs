@@ -27,6 +27,10 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn set_consumer_sleeping(&self, sleeping: bool) {
+        if sleeping {
+            // Ensure no deferred staged TX batch stays invisible while the service sleeps.
+            self.flush_pending_tx();
+        }
         let ord = if sleeping {
             Ordering::SeqCst
         } else {
@@ -63,21 +67,35 @@ impl StreamTransport for ThreadedLink {
     }
 
     fn can_submit_direct(&self) -> bool {
-        match &self.mode {
-            RingKind::Generic(_) => self.can_submit_with_limit(RING_CAP),
-            RingKind::Direct(_) => self.can_submit_with_limit(TX_RING_CAP),
+        let limit = match &self.mode {
+            RingKind::Generic(_) => RING_CAP,
+            RingKind::Direct(_) => TX_RING_CAP,
+        };
+        if self.has_staged_tx() {
+            self.can_submit_staged_with_limit(limit)
+        } else {
+            self.can_submit_with_limit(limit)
         }
     }
 
     fn can_submit_data(&self) -> bool {
-        match &self.mode {
-            RingKind::Generic(_) => self.can_submit_with_limit(RING_CAP - 8),
-            RingKind::Direct(_) => self.can_submit_with_limit(BULK_MAX_QUEUED),
+        let limit = match &self.mode {
+            RingKind::Generic(_) => RING_CAP - 8,
+            RingKind::Direct(_) => BULK_MAX_QUEUED,
+        };
+        if self.has_staged_tx() {
+            self.can_submit_staged_with_limit(limit)
+        } else {
+            self.can_submit_with_limit(limit)
         }
     }
 
     fn can_submit_control(&self) -> bool {
-        self.can_submit_ctrl()
+        if self.has_staged_ctrl() {
+            self.can_submit_ctrl_staged()
+        } else {
+            self.can_submit_ctrl()
+        }
     }
 
     fn try_submit(&mut self, p: &Packet) -> Result<Option<u64>> {
@@ -117,6 +135,7 @@ impl StreamTransport for ThreadedLink {
         &mut self,
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
     ) -> Result<FastPoll> {
+        self.flush_pending_tx();
         self.poll_fast_inner(on_rx)
     }
 
@@ -126,34 +145,17 @@ impl StreamTransport for ThreadedLink {
         on_rx: &mut dyn FnMut(FrameHeader, &[u8]) -> Result<bool>,
         on_event: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<usize> {
+        self.flush_pending_tx();
         self.poll_fast_batch_inner(max, on_rx, on_event)
     }
 
     fn flush(&mut self) -> Result<()> {
-        match &self.mode {
-            RingKind::Generic(r) => {
-                if r.worker_sleeping.load(Ordering::Acquire)
-                    && r.tx_head.val.load(Ordering::Acquire)
-                        != r.tx_tail.val.load(Ordering::Acquire)
-                {
-                    crate::os::wake_fd(r.tx_wake.write_fd());
-                }
-            }
-            RingKind::Direct(r) => {
-                if r.worker_sleeping.load(Ordering::Acquire)
-                    && (r.ctrl_tx_head.val.load(Ordering::Acquire)
-                        != r.ctrl_tx_tail.val.load(Ordering::Acquire)
-                        || r.tx_head.val.load(Ordering::Acquire)
-                            != r.tx_tail.val.load(Ordering::Acquire))
-                {
-                    crate::os::wake_fd(r.tx_wake.write_fd());
-                }
-            }
-        }
+        self.flush_pending_tx();
         Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {
+        self.flush_pending_tx();
         match &self.mode {
             RingKind::Generic(r) => {
                 r.stop.store(true, Ordering::Release);

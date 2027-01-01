@@ -165,6 +165,7 @@ impl ThreadedLink {
                         }
                     }
                 }
+                drop(guard);
                 Ok(count)
             }
             RingKind::Direct(r) => {
@@ -296,6 +297,7 @@ impl ThreadedLink {
                         }
                     }
                 }
+                drop(guard);
                 Ok(count)
             }
         }
