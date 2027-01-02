@@ -4,7 +4,7 @@ use crate::{
     transport::{LinkGeneration, RdmaTransportDescriptor},
 };
 use std::mem::{align_of, offset_of, size_of};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 
 #[test]
 fn guid_constants_match_ndprov_and_ndspi_headers() {
@@ -255,6 +255,7 @@ fn candidate_paths_include_default_and_bare_dll() {
 #[cfg(not(target_os = "windows"))]
 #[test]
 fn non_windows_probe_and_connect_fail_gracefully() {
+    use std::net::SocketAddrV4;
     let rep = probe_nd2();
     assert!(!rep.available);
     assert!(!rep.dll_loaded);

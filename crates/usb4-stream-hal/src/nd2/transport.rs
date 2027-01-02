@@ -689,7 +689,7 @@ mod win {
         ) -> Result<Self> {
             let (provider, adapter, cq, mr, qp, connector, ov_file, mr_token, ring) =
                 Self::init_common(local_ip, layout)?;
-            let mut inner = Self::finish_init(
+            let inner = Self::finish_init(
                 provider, adapter, connector, cq, mr, qp, ov_file, mr_token, ring, layout,
             )?;
             let local_sin = SockAddrIn::new(local_ip, 0);
