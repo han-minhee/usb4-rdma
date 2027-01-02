@@ -11,6 +11,7 @@ pub mod rdma;
 
 pub use usb4_proto::{Error, NodeId, Result, protocol, reassembly};
 pub use usb4_stream_hal::TransportKind;
+pub use usb4_stream_hal::transport::{LinkGeneration, RdmaTransport, RdmaTransportDescriptor};
 
 mod context;
 mod fabric;

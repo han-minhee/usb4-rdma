@@ -7,6 +7,7 @@ pub mod power;
 pub mod rdma_verbs;
 pub mod stream;
 pub mod threaded;
+pub mod transport;
 #[cfg(all(target_os = "linux", feature = "uring"))]
 pub mod uring;
 pub mod usb4_ip;
