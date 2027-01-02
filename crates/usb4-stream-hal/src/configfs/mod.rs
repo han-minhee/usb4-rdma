@@ -290,6 +290,25 @@ pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    let mut notes = vec![
+        "Link rates are per direction; raw ceilings exclude framing and protocol overhead".into(),
+        "Physical throughput requires hardware qualification on the target link pair".into(),
+        "ConfigFS mount and thunderbolt-stream module loading are explicit host prerequisites"
+            .into(),
+    ];
+    for s in &streams {
+        if s.busy_poll == Some(false) {
+            notes.push(format!(
+                "{}: busy_poll=0; set `echo 1 | sudo tee {}/busy_poll` and run `usb4-rdmad --backend usb4-busy-poll` for lowest AllReduce latency",
+                s.endpoint, s.endpoint
+            ));
+        } else if s.busy_poll.is_none() {
+            notes.push(format!(
+                "{}: busy_poll attribute missing (kernel thunderbolt_stream omits it); run without --busy-poll using --backend uring --threaded (or --backend usb4 --threaded)",
+                s.endpoint
+            ));
+        }
+    }
     Ok(Doctor {
         linux: cfg!(target_os = "linux"),
         configfs_available: configfs.exists(),
@@ -301,12 +320,6 @@ pub fn doctor(sysfs: &Path, configfs: &Path) -> Result<Doctor> {
         streams,
         memlock_soft: limit.rlim_cur,
         memlock_hard: limit.rlim_max,
-        notes: vec![
-            "Link rates are per direction; raw ceilings exclude framing and protocol overhead"
-                .into(),
-            "Physical throughput requires hardware qualification on the target link pair".into(),
-            "ConfigFS mount and thunderbolt-stream module loading are explicit host prerequisites"
-                .into(),
-        ],
+        notes,
     })
 }

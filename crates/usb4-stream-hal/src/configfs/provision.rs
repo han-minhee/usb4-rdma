@@ -54,9 +54,21 @@ impl Provision {
         fs::create_dir_all(&dir)?;
         let polling = dir.join("busy_poll");
         if busy_poll {
-            let current = fs::read_to_string(&polling).map_err(|err| {
-                Error::Config(format!("cannot read {}: {err}", polling.display()))
-            })?;
+            let current = match fs::read_to_string(&polling) {
+                Ok(v) => v,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Config(format!(
+                        "{} not found: kernel thunderbolt_stream lacks busy_poll; re-run without --busy-poll and use --backend uring --threaded (or --backend usb4 --threaded)",
+                        polling.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(Error::Config(format!(
+                        "cannot read {}: {err}",
+                        polling.display()
+                    )));
+                }
+            };
             if current.trim() != "1" {
                 fs::write(&polling, "1")?;
             }

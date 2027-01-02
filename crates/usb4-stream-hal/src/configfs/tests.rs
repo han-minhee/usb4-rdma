@@ -208,3 +208,30 @@ fn parses_router_depth_and_directional_speeds() {
     assert_eq!(asym.router_depth, Some(2));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn apply_with_busy_poll_reports_missing_kernel_attr() {
+    let root = std::env::temp_dir().join(format!(
+        "u4rd-no-busypoll-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ep_dir = root.join("0-2.1").join("u4rd0");
+    fs::create_dir_all(&ep_dir).unwrap();
+    let p = Provision {
+        service: "0-2.1".into(),
+        name: "u4rd0".into(),
+        in_hopid: 12,
+        out_hopid: 13,
+        ring_size: 256,
+        throttling_ns: 0,
+    };
+    let err = p.apply_with_busy_poll(&root, true).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("lacks busy_poll"), "unexpected error: {msg}");
+    assert!(msg.contains("--backend uring"), "unexpected error: {msg}");
+    let _ = fs::remove_dir_all(&root);
+}
