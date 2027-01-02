@@ -310,6 +310,37 @@ mod win {
 
     const REQ_RECV_TAG: usize = 1usize << 63;
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+
+    // SAFETY: Win32 kernel handle with exclusive ownership.
+    unsafe impl Send for OwnedHandle {}
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Handle was returned by `CreateOverlappedFile` and is owned exclusively.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    unsafe fn deregister_wait(mr: *mut IND2MemoryRegion) {
+        if !mr.is_null() {
+            let mut ov = Overlapped::default();
+            // SAFETY: Caller ensures `mr` is live; `wait_overlapped` keeps `ov` valid until completion.
+            let hr = unsafe { ((*(*mr).vtbl).deregister)(mr, &mut ov) };
+            let _ = unsafe { wait_overlapped(mr.cast::<c_void>(), &mut ov, hr) };
+        }
+    }
+
     struct PageAlignedBuf {
         ptr: *mut u8,
         layout: Layout,
@@ -387,6 +418,7 @@ mod win {
         cq: *mut IND2CompletionQueue,
         mr: *mut IND2MemoryRegion,
         qp: *mut IND2QueuePair,
+        _ov_file: OwnedHandle,
         mr_token: u32,
         ring: PageAlignedBuf,
         layout: Nd2RingLayout,
@@ -410,6 +442,7 @@ mod win {
             *mut IND2MemoryRegion,
             *mut IND2QueuePair,
             *mut IND2Connector,
+            OwnedHandle,
             u32,
             PageAlignedBuf,
         )> {
@@ -437,7 +470,7 @@ mod win {
             let mut ov_file: *mut c_void = std::ptr::null_mut();
             // SAFETY: `adapter` is live.
             let hr = unsafe { ((*(*adapter).vtbl).create_overlapped_file)(adapter, &mut ov_file) };
-            if !hr_is_ok(hr) {
+            if !hr_is_ok(hr) || ov_file.is_null() {
                 unsafe { com_release(adapter_raw) };
                 return Err(Error::Config(format!(
                     "IND2Adapter::CreateOverlappedFile failed: {} (0x{:08X})",
@@ -445,6 +478,7 @@ mod win {
                     hr as u32
                 )));
             }
+            let ov_handle = OwnedHandle(ov_file);
 
             let cq_depth = (layout.send_depth + layout.recv_depth) as u32;
             let mut cq_raw: *mut c_void = std::ptr::null_mut();
@@ -547,8 +581,7 @@ mod win {
             };
             if !hr_is_ok(hr) || qp_raw.is_null() {
                 unsafe {
-                    let mut dov = Overlapped::default();
-                    let _ = ((*(*mr).vtbl).deregister)(mr, &mut dov);
+                    deregister_wait(mr);
                     com_release(mr_raw);
                     com_release(cq_raw);
                     com_release(adapter_raw);
@@ -574,8 +607,7 @@ mod win {
             if !hr_is_ok(hr) || conn_raw.is_null() {
                 unsafe {
                     com_release(qp_raw);
-                    let mut dov = Overlapped::default();
-                    let _ = ((*(*mr).vtbl).deregister)(mr, &mut dov);
+                    deregister_wait(mr);
                     com_release(mr_raw);
                     com_release(cq_raw);
                     com_release(adapter_raw);
@@ -588,7 +620,9 @@ mod win {
             }
             let connector = conn_raw.cast::<IND2Connector>();
 
-            Ok((provider, adapter, cq, mr, qp, connector, mr_token, ring))
+            Ok((
+                provider, adapter, cq, mr, qp, connector, ov_handle, mr_token, ring,
+            ))
         }
 
         fn post_recv_slot(&mut self, slot: usize) -> Result<()> {
@@ -613,6 +647,7 @@ mod win {
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn finish_init(
             provider: LoadedNd2Provider,
             adapter: *mut IND2Adapter,
@@ -620,6 +655,7 @@ mod win {
             cq: *mut IND2CompletionQueue,
             mr: *mut IND2MemoryRegion,
             qp: *mut IND2QueuePair,
+            ov_file: OwnedHandle,
             mr_token: u32,
             ring: PageAlignedBuf,
             layout: Nd2RingLayout,
@@ -631,6 +667,7 @@ mod win {
                 cq,
                 mr,
                 qp,
+                _ov_file: ov_file,
                 mr_token,
                 ring,
                 layout,
@@ -650,10 +687,10 @@ mod win {
             remote: SocketAddrV4,
             layout: Nd2RingLayout,
         ) -> Result<Self> {
-            let (provider, adapter, cq, mr, qp, connector, mr_token, ring) =
+            let (provider, adapter, cq, mr, qp, connector, ov_file, mr_token, ring) =
                 Self::init_common(local_ip, layout)?;
             let mut inner = Self::finish_init(
-                provider, adapter, connector, cq, mr, qp, mr_token, ring, layout,
+                provider, adapter, connector, cq, mr, qp, ov_file, mr_token, ring, layout,
             )?;
             let local_sin = SockAddrIn::new(local_ip, 0);
             // SAFETY: Valid connector and sockaddr.
@@ -697,29 +734,65 @@ mod win {
         }
 
         pub(super) fn accept(local: SocketAddrV4, layout: Nd2RingLayout) -> Result<Self> {
-            let (provider, adapter, cq, mr, qp, connector, mr_token, ring) =
+            let (provider, adapter, cq, mr, qp, connector, ov_file, mr_token, ring) =
                 Self::init_common(*local.ip(), layout)?;
-            let mut ov_file: *mut c_void = std::ptr::null_mut();
+            let mut listener_ov_raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: `adapter` is live.
-            let hr = unsafe { ((*(*adapter).vtbl).create_overlapped_file)(adapter, &mut ov_file) };
-            if !hr_is_ok(hr) {
+            let hr = unsafe {
+                ((*(*adapter).vtbl).create_overlapped_file)(adapter, &mut listener_ov_raw)
+            };
+            if !hr_is_ok(hr) || listener_ov_raw.is_null() {
+                // Ensure `init_common` resources release cleanly via `WinNd2Inner::drop`.
+                let _cleanup = Self {
+                    provider,
+                    adapter,
+                    connector,
+                    cq,
+                    mr,
+                    qp,
+                    _ov_file: ov_file,
+                    mr_token,
+                    ring,
+                    layout,
+                    free_send_slots: VecDeque::new(),
+                    next_sub_id: 1,
+                    inflight_tx: Vec::new(),
+                    closed: true,
+                };
                 return Err(Error::Config(format!(
                     "IND2Adapter::CreateOverlappedFile (listener) failed: {} (0x{:08X})",
                     hr_name(hr),
                     hr as u32
                 )));
             }
+            let _listener_ov = OwnedHandle(listener_ov_raw);
             let mut listener_raw: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `adapter` and `ov_file` are live.
+            // SAFETY: `adapter` and `listener_ov_raw` are live.
             let hr = unsafe {
                 ((*(*adapter).vtbl).create_listener)(
                     adapter,
                     &IID_IND2_LISTENER,
-                    ov_file,
+                    listener_ov_raw,
                     &mut listener_raw,
                 )
             };
             if !hr_is_ok(hr) || listener_raw.is_null() {
+                let _cleanup = Self {
+                    provider,
+                    adapter,
+                    connector,
+                    cq,
+                    mr,
+                    qp,
+                    _ov_file: ov_file,
+                    mr_token,
+                    ring,
+                    layout,
+                    free_send_slots: VecDeque::new(),
+                    next_sub_id: 1,
+                    inflight_tx: Vec::new(),
+                    closed: true,
+                };
                 return Err(Error::Config(format!(
                     "IND2Adapter::CreateListener failed: {} (0x{:08X})",
                     hr_name(hr),
@@ -728,10 +801,10 @@ mod win {
             }
             let listener = listener_raw.cast::<IND2Listener>();
             let sin = SockAddrIn::new(*local.ip(), local.port());
-            let inner = Self::finish_init(
-                provider, adapter, connector, cq, mr, qp, mr_token, ring, layout,
-            )?;
-            let res = (|| -> Result<()> {
+            let res = (|| -> Result<Self> {
+                let inner = Self::finish_init(
+                    provider, adapter, connector, cq, mr, qp, ov_file, mr_token, ring, layout,
+                )?;
                 // SAFETY: Valid listener and sockaddr.
                 let hr = unsafe {
                     ((*(*listener).vtbl).bind)(
@@ -780,12 +853,11 @@ mod win {
                     )
                 };
                 unsafe { wait_overlapped(inner.connector.cast::<c_void>(), &mut aov, hr)? };
-                Ok(())
+                Ok(inner)
             })();
-            // SAFETY: Listener is no longer needed after accepting or failing.
+            // SAFETY: Listener is always released before `_listener_ov` drops.
             unsafe { com_release(listener_raw) };
-            res?;
-            Ok(inner)
+            res
         }
 
         pub(super) fn try_submit_bytes(&mut self, payload: &[u8]) -> Result<Option<u64>> {
@@ -804,6 +876,10 @@ mod win {
             }
             .encode();
             let total_len = Nd2FrameHeader::SIZE + payload.len();
+            if total_len > self.layout.slot_bytes {
+                self.free_send_slots.push_front(slot);
+                return Err(Error::Protocol("ND2 frame exceeds slot size"));
+            }
             let offset = self.layout.send_offset(slot);
             // SAFETY: `slot` is exclusively owned while absent from `free_send_slots`.
             let dst =
@@ -891,8 +967,9 @@ mod win {
             }
             self.closed = true;
             let mut ov = Overlapped::default();
-            // SAFETY: `connector` is live.
-            let _ = unsafe { ((*(*self.connector).vtbl).disconnect)(self.connector, &mut ov) };
+            // SAFETY: `connector` is live; `wait_overlapped` keeps `ov` valid until completion.
+            let hr = unsafe { ((*(*self.connector).vtbl).disconnect)(self.connector, &mut ov) };
+            let _ = unsafe { wait_overlapped(self.connector.cast::<c_void>(), &mut ov, hr) };
             // SAFETY: `qp` is live.
             let _ = unsafe { ((*(*self.qp).vtbl).flush)(self.qp) };
             Ok(())
@@ -902,14 +979,12 @@ mod win {
     impl Drop for WinNd2Inner {
         fn drop(&mut self) {
             let _ = self.shutdown();
-            // SAFETY: Strict reverse creation order before `PageAlignedBuf` and `LoadedNd2Provider` drop.
+            // SAFETY: Strict reverse creation order before `PageAlignedBuf`, `OwnedHandle`,
+            // and `LoadedNd2Provider` drop.
             unsafe {
                 com_release(self.qp.cast::<c_void>());
-                if !self.mr.is_null() {
-                    let mut ov = Overlapped::default();
-                    let _ = ((*(*self.mr).vtbl).deregister)(self.mr, &mut ov);
-                    com_release(self.mr.cast::<c_void>());
-                }
+                deregister_wait(self.mr);
+                com_release(self.mr.cast::<c_void>());
                 com_release(self.cq.cast::<c_void>());
                 com_release(self.connector.cast::<c_void>());
                 com_release(self.adapter.cast::<c_void>());
