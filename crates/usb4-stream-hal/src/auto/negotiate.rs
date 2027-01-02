@@ -30,8 +30,12 @@ pub fn negotiate_over_tcp_ex(
         0
     };
     let local_ip = stream.local_addr().ok().map(|a| a.ip());
+    let nd2_local = matches!(mode, NegotiateMode::Auto | NegotiateMode::Nd2Only)
+        && cfg!(target_os = "windows")
+        && crate::nd2::probe_nd2().available;
+    let nd2_flag = if nd2_local { CAP_WINDOWS_ND2 } else { 0 };
     let pending = match mode {
-        NegotiateMode::Usb4IpOnly => None,
+        NegotiateMode::Usb4IpOnly | NegotiateMode::Nd2Only => None,
         NegotiateMode::RdmaOnly => Some(RdmaPendingEndpoint::prepare_for_local_ip(
             rdma_dev, local_ip, true,
         )?),
@@ -49,7 +53,8 @@ pub fn negotiate_over_tcp_ex(
                     CAP_TB_RDMA
                 } else {
                     CAP_IB_RDMA
-                } | express_flag,
+                } | express_flag
+                    | nd2_flag,
                 qpn: m.qpn,
                 psn: m.psn,
                 lid: m.lid,
@@ -64,7 +69,7 @@ pub fn negotiate_over_tcp_ex(
         }
         None => LinkNegotiation {
             mode,
-            flags: express_flag,
+            flags: express_flag | nd2_flag,
             qpn: 0,
             psn: 0,
             lid: 0,
@@ -101,6 +106,13 @@ pub fn negotiate_over_tcp_ex(
     stream.read_exact(&mut in_bytes)?;
     let peer_neg = LinkNegotiation::decode(&in_bytes)?;
 
+    let both_nd2 = (local_neg.flags & peer_neg.flags & CAP_WINDOWS_ND2) != 0;
+    if mode == NegotiateMode::Nd2Only && !both_nd2 {
+        return Err(Error::Config(
+            "Windows NDv2 (windows-usb4-rdma) is not available on both peers".into(),
+        ));
+    }
+
     let same_rdma = (local_neg.flags & peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0;
     let explicit_cross_rdma = (rdma_dev.is_some()
         || mode == NegotiateMode::RdmaOnly
@@ -108,8 +120,11 @@ pub fn negotiate_over_tcp_ex(
         && (local_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0
         && (peer_neg.flags & (CAP_TB_RDMA | CAP_IB_RDMA)) != 0;
     let compatible_rdma = (same_rdma || explicit_cross_rdma)
-        && mode != NegotiateMode::Usb4IpOnly
-        && peer_neg.mode != NegotiateMode::Usb4IpOnly;
+        && !matches!(mode, NegotiateMode::Usb4IpOnly | NegotiateMode::Nd2Only)
+        && !matches!(
+            peer_neg.mode,
+            NegotiateMode::Usb4IpOnly | NegotiateMode::Nd2Only
+        );
 
     if compatible_rdma && let Some(p) = pending {
         let local_rdma = p.connect(&peer_neg.to_metadata(), caps, rx_cap);

@@ -87,10 +87,19 @@ pub(crate) fn resolve_serve_cluster(
             }
             EndpointSpec::Usb4Ip { addr, iface, role } => {
                 anyhow::ensure!(
-                    !matches!(backend, Backend::Rdma),
-                    "usb4-ip:// peer cannot be used with --backend rdma"
+                    !matches!(backend, Backend::Rdma | Backend::Nd2),
+                    "usb4-ip:// peer cannot be used with --backend {}",
+                    backend.label()
                 );
                 (addr, NegotiateMode::Usb4IpOnly, None, iface, role)
+            }
+            EndpointSpec::Nd2 { addr, iface, role } => {
+                anyhow::ensure!(
+                    !matches!(backend, Backend::Rdma | Backend::Usb4Ip),
+                    "nd2:// peer cannot be used with --backend {}",
+                    backend.label()
+                );
+                (addr, NegotiateMode::Nd2Only, None, iface, role)
             }
         };
         let is_v6 = peer_addr.starts_with('[');
@@ -209,7 +218,11 @@ pub(crate) fn resolve_serve_cluster(
                     anyhow::ensure!(
                         !matches!(
                             backend,
-                            Backend::Usb4 | Backend::Usb4BusyPoll | Backend::Uring | Backend::Rdma
+                            Backend::Usb4
+                                | Backend::Usb4BusyPoll
+                                | Backend::Uring
+                                | Backend::Rdma
+                                | Backend::Nd2
                         ),
                         "usb4-ip:// endpoint {addr} cannot be used with --backend {}",
                         backend.label()
@@ -231,10 +244,40 @@ pub(crate) fn resolve_serve_cluster(
                         },
                     });
                 }
+                EndpointSpec::Nd2 { addr, iface, role } => {
+                    anyhow::ensure!(
+                        !matches!(
+                            backend,
+                            Backend::Usb4
+                                | Backend::Usb4BusyPoll
+                                | Backend::Uring
+                                | Backend::Rdma
+                                | Backend::Usb4Ip
+                        ),
+                        "nd2:// endpoint {addr} cannot be used with --backend {}",
+                        backend.label()
+                    );
+                    let is_listen = match role {
+                        Some(LinkRole::Listen) => true,
+                        Some(LinkRole::Connect) => false,
+                        None => node == 0,
+                    };
+                    out.push(LocalEndpoint {
+                        controller: iface.clone().unwrap_or_else(|| format!("nd2-{idx}")),
+                        target: LocalTarget::Network {
+                            bind: is_listen.then(|| addr.clone()),
+                            peer: (!is_listen).then_some(addr),
+                            mode: NegotiateMode::Nd2Only,
+                            rdma_dev: None,
+                            iface,
+                            role,
+                        },
+                    });
+                }
             }
         }
         out
-    } else if !matches!(backend, Backend::Rdma | Backend::Usb4Ip) {
+    } else if !matches!(backend, Backend::Rdma | Backend::Nd2 | Backend::Usb4Ip) {
         let discovered = discover_configfs_endpoints(configfs)?;
         if !discovered.is_empty() {
             discovered

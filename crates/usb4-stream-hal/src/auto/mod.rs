@@ -37,6 +37,8 @@ pub const CAP_TB_RDMA: u8 = 1 << 0;
 pub const CAP_IB_RDMA: u8 = 1 << 1;
 /// Peer supports paired express TCP sockets per USB4-IP lane (`U4LN` flag `0x80`).
 pub const CAP_USB4_IP_EXPRESS: u8 = 1 << 2;
+/// Peer supports Windows 11 `windows-usb4-rdma` NDv2 (`ndprov.dll`).
+pub const CAP_WINDOWS_ND2: u8 = 1 << 3;
 
 /// Explicit TCP bootstrap role override for URI-based links (helpful across firewalls).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,11 @@ pub enum EndpointSpec {
         role: Option<LinkRole>,
     },
     Usb4Ip {
+        addr: String,
+        iface: Option<String>,
+        role: Option<LinkRole>,
+    },
+    Nd2 {
         addr: String,
         iface: Option<String>,
         role: Option<LinkRole>,
@@ -170,6 +177,14 @@ pub fn parse_endpoint(raw: &str) -> Result<EndpointSpec> {
             role: q.role,
         });
     }
+    if let Some(rest) = s.strip_prefix("nd2://") {
+        let (addr, q) = split_addr_and_query(rest, false)?;
+        return Ok(EndpointSpec::Nd2 {
+            addr,
+            iface: q.iface,
+            role: q.role,
+        });
+    }
     if s.is_empty() {
         return Err(Error::Config("empty endpoint".into()));
     }
@@ -182,6 +197,7 @@ pub enum NegotiateMode {
     Auto = 1,
     RdmaOnly = 2,
     Usb4IpOnly = 3,
+    Nd2Only = 4,
 }
 
 impl NegotiateMode {
@@ -190,6 +206,7 @@ impl NegotiateMode {
             1 => Ok(Self::Auto),
             2 => Ok(Self::RdmaOnly),
             3 => Ok(Self::Usb4IpOnly),
+            4 => Ok(Self::Nd2Only),
             _ => Err(Error::Protocol("invalid link negotiation mode")),
         }
     }

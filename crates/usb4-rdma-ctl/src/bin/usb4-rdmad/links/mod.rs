@@ -82,7 +82,8 @@ pub(super) fn network_remote_addr(cfg_remote_ep: &str, link_id: &str) -> anyhow:
     match parse_endpoint(cfg_remote_ep)? {
         EndpointSpec::Auto { addr, .. }
         | EndpointSpec::Rdma { addr, .. }
-        | EndpointSpec::Usb4Ip { addr, .. } => Ok(addr),
+        | EndpointSpec::Usb4Ip { addr, .. }
+        | EndpointSpec::Nd2 { addr, .. } => Ok(addr),
         EndpointSpec::Usb4Stream(_) => {
             anyhow::bail!("cannot mix ConfigFS and network URI on link {link_id}")
         }

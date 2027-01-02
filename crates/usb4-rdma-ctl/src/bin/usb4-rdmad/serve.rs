@@ -53,6 +53,7 @@ pub(super) fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
             | Backend::Usb4BusyPoll
             | Backend::Uring
             | Backend::Rdma
+            | Backend::Nd2
             | Backend::Usb4Ip
     ));
     let ccd_cores = if pin_cores {
@@ -73,7 +74,7 @@ pub(super) fn cmd_serve(opts: ServeOpts<'_>) -> anyhow::Result<()> {
         && !matches!(backend, Backend::Emulated | Backend::EmulatedUring)
         && endpoints.is_empty()
         && (single_peer.is_some()
-            || matches!(backend, Backend::Rdma | Backend::Usb4Ip)
+            || matches!(backend, Backend::Rdma | Backend::Nd2 | Backend::Usb4Ip)
             || (matches!(backend, Backend::Auto)
                 && cluster::discover_configfs_endpoints(configfs)?.is_empty()));
     let (c, effective_backend, spin_us, active_probe_us, links) = if multi_peer_mode {

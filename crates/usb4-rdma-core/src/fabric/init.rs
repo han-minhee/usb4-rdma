@@ -64,6 +64,7 @@ impl Fabric {
             let tier_num: u128 = match caps.transport_kind {
                 usb4_stream_hal::TransportKind::Usb4Ip => 2_000_000,
                 usb4_stream_hal::TransportKind::ThunderboltRdma
+                | usb4_stream_hal::TransportKind::WindowsNd2
                 | usb4_stream_hal::TransportKind::Usb4Stream
                 | usb4_stream_hal::TransportKind::Emulated
                 | _ => 1_000_000,

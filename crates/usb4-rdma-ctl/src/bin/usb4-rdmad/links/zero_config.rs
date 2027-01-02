@@ -95,10 +95,19 @@ fn parse_zero_config_peer(
         }
         EndpointSpec::Usb4Ip { addr, iface, role } => {
             anyhow::ensure!(
-                !matches!(backend, Backend::Rdma),
-                "usb4-ip:// peer cannot be used with --backend rdma"
+                !matches!(backend, Backend::Rdma | Backend::Nd2),
+                "usb4-ip:// peer cannot be used with --backend {}",
+                backend.label()
             );
             Ok((addr, NegotiateMode::Usb4IpOnly, None, iface, role))
+        }
+        EndpointSpec::Nd2 { addr, iface, role } => {
+            anyhow::ensure!(
+                !matches!(backend, Backend::Rdma | Backend::Usb4Ip),
+                "nd2:// peer cannot be used with --backend {}",
+                backend.label()
+            );
+            Ok((addr, NegotiateMode::Nd2Only, None, iface, role))
         }
     }
 }

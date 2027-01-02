@@ -48,6 +48,7 @@ pub fn transport_kind_to_u8(kind: usb4_stream_hal::TransportKind) -> u8 {
         usb4_stream_hal::TransportKind::ThunderboltRdma => 2,
         usb4_stream_hal::TransportKind::Usb4Ip => 3,
         usb4_stream_hal::TransportKind::Emulated => 4,
+        usb4_stream_hal::TransportKind::WindowsNd2 => 5,
         _ => 0,
     }
 }
@@ -57,6 +58,7 @@ pub fn transport_kind_from_u8(code: u8) -> usb4_stream_hal::TransportKind {
         1 => usb4_stream_hal::TransportKind::Usb4Stream,
         2 => usb4_stream_hal::TransportKind::ThunderboltRdma,
         3 => usb4_stream_hal::TransportKind::Usb4Ip,
+        5 => usb4_stream_hal::TransportKind::WindowsNd2,
         _ => usb4_stream_hal::TransportKind::Emulated,
     }
 }

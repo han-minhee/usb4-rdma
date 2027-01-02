@@ -184,8 +184,9 @@ pub(super) fn parse_multi_peer_spec(
         }
         EndpointSpec::Usb4Ip { addr, iface, role } => {
             anyhow::ensure!(
-                !matches!(backend, Backend::Rdma),
-                "usb4-ip:// peer cannot be used with --backend rdma"
+                !matches!(backend, Backend::Rdma | Backend::Nd2),
+                "usb4-ip:// peer cannot be used with --backend {}",
+                backend.label()
             );
             let is_listen = match role {
                 Some(LinkRole::Listen) => true,
@@ -198,6 +199,29 @@ pub(super) fn parse_multi_peer_spec(
                     bind: is_listen.then(|| addr.clone()),
                     peer: (!is_listen).then_some(addr),
                     mode: NegotiateMode::Usb4IpOnly,
+                    rdma_dev: None,
+                    iface,
+                    role,
+                },
+            }
+        }
+        EndpointSpec::Nd2 { addr, iface, role } => {
+            anyhow::ensure!(
+                !matches!(backend, Backend::Rdma | Backend::Usb4Ip),
+                "nd2:// peer cannot be used with --backend {}",
+                backend.label()
+            );
+            let is_listen = match role {
+                Some(LinkRole::Listen) => true,
+                Some(LinkRole::Connect) => false,
+                None => default_listen,
+            };
+            LocalEndpoint {
+                controller: iface.clone().unwrap_or_else(|| format!("nd2-p{peer_id}")),
+                target: LocalTarget::Network {
+                    bind: is_listen.then(|| addr.clone()),
+                    peer: (!is_listen).then_some(addr),
+                    mode: NegotiateMode::Nd2Only,
                     rdma_dev: None,
                     iface,
                     role,
@@ -263,6 +287,7 @@ pub(super) fn discover_configfs_endpoints(configfs: &Path) -> anyhow::Result<Vec
 pub(super) fn mode_for_backend(backend: Backend) -> NegotiateMode {
     match backend {
         Backend::Rdma => NegotiateMode::RdmaOnly,
+        Backend::Nd2 => NegotiateMode::Nd2Only,
         Backend::Usb4Ip => NegotiateMode::Usb4IpOnly,
         _ => NegotiateMode::Auto,
     }

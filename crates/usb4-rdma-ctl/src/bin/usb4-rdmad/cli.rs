@@ -58,6 +58,8 @@ pub(super) enum Backend {
     Usb4BusyPoll,
     /// Native RDMA Verbs (macOS Thunderbolt RDMA via `librdma`, or Linux `libibverbs`).
     Rdma,
+    /// Windows 11 `microsoft/windows-usb4-rdma` NDv2 (`ndprov.dll`) two-sided RDMA.
+    Nd2,
     /// TCP over USB4-IP / Thunderbolt Bridge (`thunderbolt-net` <-> macOS Thunderbolt Bridge).
     Usb4Ip,
     /// Software emulation over Unix sockets.
@@ -75,6 +77,7 @@ impl Backend {
             Self::Usb4 => "usb4",
             Self::Usb4BusyPoll => "usb4-busy-poll",
             Self::Rdma => "rdma",
+            Self::Nd2 => "nd2",
             Self::Usb4Ip => "usb4-ip",
             Self::Emulated => "emulated (software only)",
             Self::Uring => "uring",
@@ -84,7 +87,7 @@ impl Backend {
 
     pub(super) const fn defaults(self) -> (u64, u64, bool) {
         match self {
-            Self::Auto | Self::Rdma | Self::Usb4Ip => (200, 200, true),
+            Self::Auto | Self::Rdma | Self::Nd2 | Self::Usb4Ip => (200, 200, true),
             Self::Usb4 | Self::Uring => (200, 100, true),
             Self::Usb4BusyPoll => (500, 50, true),
             Self::Emulated | Self::EmulatedUring => (0, 1000, false),

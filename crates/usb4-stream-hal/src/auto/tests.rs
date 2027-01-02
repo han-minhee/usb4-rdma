@@ -30,6 +30,14 @@ fn parses_endpoint_uris_and_legacy_paths() {
             role: None,
         }
     );
+    assert_eq!(
+        parse_endpoint("nd2://192.168.10.2:19400?role=connect").unwrap(),
+        EndpointSpec::Nd2 {
+            addr: "192.168.10.2:19400".into(),
+            iface: None,
+            role: Some(LinkRole::Connect),
+        }
+    );
     assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?dev=rdma_en1").is_err());
     assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?iface=bad/name").is_err());
     assert!(parse_endpoint("usb4-ip://169.254.1.2:19400?role=invalid").is_err());

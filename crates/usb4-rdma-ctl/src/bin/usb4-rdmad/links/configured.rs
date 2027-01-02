@@ -448,7 +448,11 @@ fn resolve_config_endpoint(
             anyhow::ensure!(
                 !matches!(
                     backend,
-                    Backend::Usb4 | Backend::Usb4BusyPoll | Backend::Uring | Backend::Rdma
+                    Backend::Usb4
+                        | Backend::Usb4BusyPoll
+                        | Backend::Uring
+                        | Backend::Rdma
+                        | Backend::Nd2
                 ),
                 "usb4-ip:// endpoint {addr} on link {link_id} cannot be used with --backend {}",
                 backend.label()
@@ -465,6 +469,38 @@ fn resolve_config_endpoint(
                     bind,
                     peer: (!is_listen).then_some(remote_addr),
                     mode: NegotiateMode::Usb4IpOnly,
+                    rdma_dev: None,
+                    iface,
+                    role,
+                },
+                controller: cfg_controller.to_string(),
+            })
+        }
+        EndpointSpec::Nd2 { addr, iface, role } => {
+            anyhow::ensure!(
+                !matches!(
+                    backend,
+                    Backend::Usb4
+                        | Backend::Usb4BusyPoll
+                        | Backend::Uring
+                        | Backend::Rdma
+                        | Backend::Usb4Ip
+                ),
+                "nd2:// endpoint {addr} on link {link_id} cannot be used with --backend {}",
+                backend.label()
+            );
+            let remote_addr = network_remote_addr(cfg_remote_ep, link_id)?;
+            let is_listen = match role {
+                Some(LinkRole::Listen) => true,
+                Some(LinkRole::Connect) => false,
+                None => default_is_listener,
+            };
+            let bind = (is_listen || addr != remote_addr).then_some(addr);
+            Ok(LocalEndpoint {
+                target: LocalTarget::Network {
+                    bind,
+                    peer: (!is_listen).then_some(remote_addr),
+                    mode: NegotiateMode::Nd2Only,
                     rdma_dev: None,
                     iface,
                     role,

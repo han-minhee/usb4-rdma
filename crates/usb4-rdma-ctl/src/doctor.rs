@@ -28,6 +28,7 @@ pub(super) fn cmd_doctor(
     });
     let usb4_ip_interfaces = usb4_stream_hal::usb4_ip::discover_interfaces();
     let thunderbolt_rdma = usb4_stream_hal::rdma_verbs::discover_rdma_devices();
+    let windows_nd2 = usb4_stream_hal::nd2::probe_nd2();
     let has_active_rdma = thunderbolt_rdma.devices.iter().any(|d| d.port_active);
     let has_up_usb4_ip = usb4_ip_interfaces
         .iter()
@@ -37,6 +38,8 @@ pub(super) fn cmd_doctor(
         && report.services.iter().any(|s| s.supported)
     {
         "usb4"
+    } else if cfg!(target_os = "windows") && windows_nd2.available {
+        "windows-nd2"
     } else if has_active_rdma {
         "thunderbolt-rdma"
     } else if has_up_usb4_ip {
@@ -52,6 +55,7 @@ pub(super) fn cmd_doctor(
     value["usb4_ip_interfaces"] = serde_json::to_value(&usb4_ip_interfaces)?;
     value["usb4_ip_tuning"] = serde_json::to_value(&usb4_ip_tuning)?;
     value["thunderbolt_rdma"] = serde_json::to_value(&thunderbolt_rdma)?;
+    value["windows_nd2"] = serde_json::to_value(&windows_nd2)?;
     value["two_lane_40g"] = two_lane_40g.into();
     value["usb4_v2_80g"] = usb4_v2_80g.into();
     value["usb4_v2_asymmetric_120g"] = usb4_v2_asymmetric_120g.into();
@@ -104,6 +108,18 @@ pub(super) fn cmd_doctor(
             }
         }
         println!("Memlock sufficient for io_uring: {sufficient}");
+        if cfg!(target_os = "windows") || windows_nd2.available {
+            println!(
+                "Windows NDv2 (windows-usb4-rdma): available={} dll_loaded={} addrs={:?}",
+                windows_nd2.available, windows_nd2.dll_loaded, windows_nd2.adapter_addresses
+            );
+            for w in &windows_nd2.analysis.warnings {
+                println!("  warning: {w}");
+            }
+            for h in &windows_nd2.hints {
+                println!("  hint: {h}");
+            }
+        }
         for hint in &usb4_ip_tuning {
             println!("USB4-IP tuning: {hint}");
         }

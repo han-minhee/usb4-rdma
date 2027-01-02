@@ -64,7 +64,9 @@ impl RdmaTransportDescriptor {
         };
         let hardware_doorbell = matches!(
             caps.transport_kind,
-            crate::TransportKind::ThunderboltRdma | crate::TransportKind::Usb4Stream
+            crate::TransportKind::ThunderboltRdma
+                | crate::TransportKind::WindowsNd2
+                | crate::TransportKind::Usb4Stream
         );
         let max_inline_bytes = if verbs_rdma { 512 } else { 256 };
         Self {

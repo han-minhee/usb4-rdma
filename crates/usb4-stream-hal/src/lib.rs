@@ -2,6 +2,7 @@ pub mod affinity;
 pub mod auto;
 pub mod configfs;
 pub mod memory;
+pub mod nd2;
 pub mod os;
 pub mod power;
 pub mod rdma_verbs;
@@ -22,6 +23,7 @@ use usb4_proto::{
 pub enum TransportKind {
     Usb4Stream,
     ThunderboltRdma,
+    WindowsNd2,
     Usb4Ip,
     Emulated,
 }
@@ -30,7 +32,7 @@ impl TransportKind {
     /// Preference rank used by automatic path selection (higher is lower latency / preferred).
     pub const fn priority(self) -> u8 {
         match self {
-            Self::ThunderboltRdma => 4,
+            Self::ThunderboltRdma | Self::WindowsNd2 => 4,
             Self::Usb4Stream => 3,
             Self::Usb4Ip => 2,
             Self::Emulated => 1,
@@ -41,6 +43,7 @@ impl TransportKind {
         match self {
             Self::Usb4Stream => "usb4-stream",
             Self::ThunderboltRdma => "thunderbolt-rdma",
+            Self::WindowsNd2 => "windows-nd2",
             Self::Usb4Ip => "usb4-ip",
             Self::Emulated => "emulated",
         }
